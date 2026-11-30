@@ -126,6 +126,7 @@ go_test(
         "//pkg/state",
         "//pkg/state/statefile",
         "//pkg/state/wire",
+        "//pkg/sync",
         "//pkg/syserr",
         "//pkg/urpc",
         "//pkg/usermem",
