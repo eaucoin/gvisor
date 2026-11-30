@@ -190,39 +190,80 @@ func TestAsyncLoadTwoFaultsAtOnce(t *testing.T) {
 }
 
 // TestAsyncImageLoadHotSetFirst checks that the hot set of an image is read
-// before any other page that no one waits for, whichever layer holds it: with
-// a working set in the parent layer alone, its pages are read before either
-// layer's other pages. Before, each layer's loader read its own pages from the
-// start, the working set only once its first reads had completed.
+// before the other pages that no one waits for, whichever layer holds it,
+// which load at half of the budget meanwhile: with a working set in the
+// parent layer alone, scattered so that its reads are short, the parent reads
+// the set before its other pages, and the top layer's pages hold half of the
+// budget, not all of it, nor none. Before, each layer's loader read its own
+// pages from the start, at a budget of its own, the working set only once its
+// first reads had completed.
 func TestAsyncImageLoadHotSetFirst(t *testing.T) {
-	const n = 4096
+	const (
+		n        = 4096
+		parallel = 4
+		readSize = 256 << 10
+	)
 	tf, ti := twoLayerImage(t, n, func(i uint64) bool { return i < n/2 })
-	// The working set: 1 MiB of the parent's pages, three quarters in.
-	setOff := uint64(3*n/4) * page
-	set := memmap.FileRange{Start: tf.fr.Start + setOff, End: tf.fr.Start + setOff + 1<<20}
+	// The working set: 12 pages of the parent's, 512 KiB apart, more than the
+	// parent's reads that may be in flight at once, each a short read.
+	setOff := uint64(n/2) * page
+	var set []memmap.FileRange
+	for i := uint64(0); i < 12; i++ {
+		start := tf.fr.Start + setOff + i*(512<<10)
+		set = append(set, memmap.FileRange{Start: start, End: start + page})
+	}
 	ti.img.Proto = proto.Clone(ti.img.Proto).(*pgallocpb.ImageProto)
-	ti.img.Proto.WorkingSet = workingSetOf(64*kib, set)
+	ti.img.Proto.WorkingSet = workingSetOf(64*kib, set...)
 	opts := testPagesFileOpts{
-		maxReadBytes:  256 << 10,
+		maxReadBytes:  readSize,
 		maxRanges:     64,
 		maxParallel:   8,
 		channels:      8,
 		bandwidth:     64 << 20,
 		latency:       time.Millisecond,
-		parallelReads: 4,
+		parallelReads: parallel,
+		manual:        true,
 	}
 	top := newTestPagesFile(t, ti.layers[0], opts)
 	parent := newTestPagesFile(t, ti.layers[1], opts)
 	restored := loadImageAsOne(t, ti, PrefetchAuto, top, parent)
 	t.Cleanup(func() { releaseAll(t, restored) })
-	waitLoaded(t, restored)
-	checkSameContents(t, restored, tf.f, tf.fr)
 
 	// The parent's pages file holds every page of the image it was saved as,
 	// in MemoryFile order.
 	inSet := func(rd testRead) bool {
-		return uint64(rd.off) < setOff+uint64(set.Length()) && setOff < uint64(rd.off)+rd.len
+		for _, fr := range set {
+			off := fr.Start - tf.fr.Start
+			if uint64(rd.off) < off+fr.Length() && off < uint64(rd.off)+rd.len {
+				return true
+			}
+		}
+		return false
 	}
+	// Until the test lets reads complete, the parent's background reads read
+	// the set, and the top layer's pages hold at most half of the budget's 4
+	// full-size reads.
+	var hot, other int
+	for deadline := time.Now().Add(200 * time.Millisecond); time.Now().Before(deadline); time.Sleep(time.Millisecond) {
+		hot, other = 0, len(top.readsSnapshot())
+		for _, rd := range parent.readsSnapshot() {
+			if inSet(rd) {
+				hot++
+			} else {
+				other++
+			}
+		}
+	}
+	if hot == 0 {
+		t.Errorf("no read of the working set in flight")
+	}
+	if other == 0 || other > parallel/2 {
+		t.Errorf("%d full-size reads of other pages in flight while the working set has reads left, want some, at most %d, half of the budget", other, parallel/2)
+	}
+	top.finish()
+	parent.finish()
+	waitLoaded(t, restored)
+	checkSameContents(t, restored, tf.f, tf.fr)
 	var lastSet, firstOther uint64
 	firstOther = ^uint64(0)
 	for _, rd := range parent.readsSnapshot() {
@@ -232,14 +273,56 @@ func TestAsyncImageLoadHotSetFirst(t *testing.T) {
 			firstOther = min(firstOther, rd.seq)
 		}
 	}
-	for _, rd := range top.readsSnapshot() {
-		firstOther = min(firstOther, rd.seq)
-	}
-	if lastSet == 0 {
-		t.Fatalf("no read of the working set")
-	}
 	if lastSet > firstOther {
-		t.Errorf("a read of a page outside the working set was submitted before the last read of the set, in the parent layer: want the set first")
+		t.Errorf("the parent read a page outside its working set before the last of the set's: want the set first")
+	}
+}
+
+// TestAsyncLoadHotReadsLoadBetween checks that a read of the hot set that
+// reaches the set's next range through a gap short enough loads the pages of
+// the layer in between, rather than reading them through as a gap and
+// dropping them, to read them again later. Before, the hot set's reads
+// dropped them.
+func TestAsyncLoadHotReadsLoadBetween(t *testing.T) {
+	const n = 4096
+	tf, ti := twoLayerImage(t, n, func(i uint64) bool { return i < n/2 })
+	// The working set: ranges of 64 KiB of the parent's pages, 512 KiB apart,
+	// closer than the store's bandwidth-delay product of 1.6 MB.
+	setOff := uint64(n/2) * page
+	var set []memmap.FileRange
+	for off := setOff; off+64*kib <= uint64(n)*page; off += 512 << 10 {
+		set = append(set, memmap.FileRange{Start: tf.fr.Start + off, End: tf.fr.Start + off + 64*kib})
+	}
+	ti.img.Proto = proto.Clone(ti.img.Proto).(*pgallocpb.ImageProto)
+	ti.img.Proto.WorkingSet = workingSetOf(64*kib, set...)
+	opts := testPagesFileOpts{
+		maxReadBytes: 4 << 20,
+		maxRanges:    1024,
+		maxParallel:  4,
+		channels:     4,
+		bandwidth:    160_000_000,
+		latency:      10 * time.Millisecond,
+		timed:        true,
+	}
+	top := newTestPagesFile(t, ti.layers[0], opts)
+	parent := &registeringPagesFile{testPagesFile: newTestPagesFile(t, ti.layers[1], opts)}
+	restored := loadImageAsOne(t, ti, PrefetchAuto, top, parent)
+	t.Cleanup(func() { releaseAll(t, restored) })
+	waitLoaded(t, restored)
+	checkSameContents(t, restored, tf.f, tf.fr)
+
+	parent.mu.Lock()
+	discarded := parent.discarded
+	parent.mu.Unlock()
+	var read uint64
+	for _, rd := range parent.readsSnapshot() {
+		read += rd.len
+	}
+	t.Logf("the parent's %d bytes read in %d reads, %d bytes of them dropped", read, len(parent.readsSnapshot()), discarded)
+	// The sweep may read through a range of the set that its read loaded,
+	// once, but no read drops the pages between them.
+	if limit := uint64(len(set)) * 64 * kib; discarded > limit {
+		t.Errorf("dropped %d bytes of the parent's pages, more than the %d bytes of its working set that the sweep may read through", discarded, limit)
 	}
 }
 

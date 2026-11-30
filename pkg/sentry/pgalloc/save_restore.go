@@ -2280,7 +2280,11 @@ type aplOp struct {
 	// background is true for background reads, of pages that had no waiters
 	// when the read was enqueued, and false for awaited reads. Either holds a
 	// reference on the pages in frs that it loads, dropped after completion.
+	// hot is true for background reads of the image's hot set, and the pages
+	// between its ranges that they read on through (see
+	// enqueuePrefetchLocked).
 	background bool
+	hot        bool
 
 	// issued is the value of aplNanotime() when the read was enqueued,
 	// bgInflight the number of bytes of background reads of every layer of
@@ -3299,17 +3303,17 @@ func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
 	return apfl.qavail > 0
 }
 
-// mayStartBackgroundRead returns true if a new background read may be
-// started: if background reads leave demandReads slots free for awaited
-// reads, so that an awaited read never waits for a slot, and a full-size read
-// more stays within the budget of every layer's background reads, or none is
-// in flight.
+// mayStartBackgroundRead returns true if a new background read, of the hot
+// set if hot is true, may be started: if background reads leave demandReads
+// slots free for awaited reads, so that an awaited read never waits for a
+// slot, and the image's budget lets a full-size read more start (see
+// AsyncImageLoad.mayStartBackgroundRead).
 //
 // Preconditions:
 // - apfl.canEnqueue() == true.
 // - apfl.curOp == nil.
-func (apfl *AsyncPagesFileLoad) mayStartBackgroundRead() bool {
-	return apfl.qavail > apfl.demandReads && apfl.img.mayStartBackgroundRead(apfl, apfl.maxReadBytes)
+func (apfl *AsyncPagesFileLoad) mayStartBackgroundRead(hot bool) bool {
+	return apfl.qavail > apfl.demandReads && apfl.img.mayStartBackgroundRead(apfl, apfl.maxReadBytes, hot)
 }
 
 // Preconditions: apfl.canEnqueue() == true.
@@ -3328,7 +3332,7 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 	apfl.qavail--
 	apfl.curOp = nil
 	op.issued = aplNanotime()
-	op.bgInflight, op.awaitedInflight = apfl.img.issued(op.total, op.background)
+	op.bgInflight, op.awaitedInflight = apfl.img.issued(op)
 	if apfl.kinds != nil {
 		kind := stateio.ReadAwaited
 		if op.background {
@@ -3352,10 +3356,10 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 // - apfl.canEnqueue() == true.
 // - fr.Length() > 0.
 // - fr must be page-aligned.
-func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, background bool) uint64 {
+func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, background, hot bool) uint64 {
 	for {
 		if apfl.curOp == nil {
-			if background && !apfl.mayStartBackgroundRead() {
+			if background && !apfl.mayStartBackgroundRead(hot) {
 				return 0
 			}
 			id, err := apfl.opsBusy.FirstZero(0)
@@ -3371,7 +3375,7 @@ func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memma
 			apfl.curOp = op
 			apfl.curOpID = id
 		}
-		n := apfl.combine(amfl, fr, off, background)
+		n := apfl.combine(amfl, fr, off, background, hot)
 		if n > 0 {
 			return n
 		}
@@ -3389,11 +3393,16 @@ func (apfl *AsyncPagesFileLoad) enqueueRange(amfl *asyncMemoryFileLoad, fr memma
 // Preconditions:
 // - fr.Length() > 0.
 // - fr must be page-aligned.
-func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, background bool) uint64 {
+func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.FileRange, off uint64, background, hot bool) uint64 {
 	op := apfl.curOp
 	if op.total != 0 {
 		if op.amfl != amfl {
 			// Differing MemoryFile.
+			return 0
+		}
+		if op.hot != hot {
+			// The hot set's reads and the sweep's are bounded apart (see
+			// AsyncImageLoad.mayStartBackgroundRead).
 			return 0
 		}
 		if op.background != background {
@@ -3470,6 +3479,7 @@ func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.Fil
 	op.end += n
 	op.total += n
 	op.background = background
+	op.hot = hot
 	if len(op.frs) > 0 && op.frs[len(op.frs)-1].End == fr.Start {
 		op.frs[len(op.frs)-1].End = fr.End
 	} else {
@@ -3585,12 +3595,15 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// those of the reads that ar.Close() stopped in flight. Only now that
 		// their pages are no longer started may they become waste, as
 		// dropping the last reference on them makes them (cancelWasteLoad).
-		var bgStopped uint64
+		var bgStopped, sweepStopped uint64
 		awaitedStopped := 0
 		apfl.opsBusy.ForEach(0, uint32(len(apfl.ops)), func(id uint32) bool {
 			op := &apfl.ops[id]
 			if op.background {
 				bgStopped += op.total
+				if !op.hot {
+					sweepStopped += op.total
+				}
 			} else {
 				awaitedStopped++
 			}
@@ -3603,7 +3616,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		})
 		dropDelayedDecRefs()
 		// The other layers' loaders no longer count this one's reads.
-		apfl.img.ended(apfl, bgStopped, awaitedStopped)
+		apfl.img.ended(apfl, bgStopped, sweepStopped, awaitedStopped)
 		activeLoads.remove(apfl)
 		if apfl.doneCallback != nil {
 			apfl.doneCallback(apfl.err())
@@ -3722,7 +3735,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 						ulseg = ulseg.NextSegment()
 						continue
 					}
-					n := apfl.enqueueRange(fr.amfl, ulFR, ul.off, false /* background */)
+					n := apfl.enqueueRange(fr.amfl, ulFR, ul.off, false /* background */, false /* hot */)
 					if n == 0 {
 						// Try again in the next iteration of the main loop,
 						// when we have space in the queue again.
@@ -3764,12 +3777,11 @@ func (apfl *AsyncPagesFileLoad) main() {
 			for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 				amfl.f.mu.Lock()
 				apfl.mu.Lock()
-				// The image's hot set first, then, once every layer has
-				// issued its part, the rest of each layer's pages.
+				// The image's hot set first, then the rest of each layer's
+				// pages, which hold at most half of the image's budget
+				// while any layer's part of the hot set has reads left to
+				// issue.
 				full := apfl.enqueuePrefetchLocked(amfl)
-				if !full && amfl.sweepIndex < len(amfl.sweep) && !apfl.img.maySweep(apfl) {
-					full = true
-				}
 				for !full && amfl.sweepIndex < len(amfl.sweep) {
 					e := &amfl.sweep[amfl.sweepIndex]
 					ulseg := amfl.unloaded.LowerBoundSegment(max(e.Start, amfl.sweepNext))
@@ -3787,9 +3799,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 						var n uint64
 						if throttled && apfl.curOp != nil {
 							// Only extend the single throttled read.
-							n = apfl.combine(amfl, ulFR, ul.off, true /* background */)
+							n = apfl.combine(amfl, ulFR, ul.off, true /* background */, false /* hot */)
 						} else {
-							n = apfl.enqueueRange(amfl, ulFR, ul.off, true /* background */)
+							n = apfl.enqueueRange(amfl, ulFR, ul.off, true /* background */, false /* hot */)
 						}
 						if n == 0 {
 							full = true
@@ -4042,8 +4054,20 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 			}
 			ulFR := ulseg.Range().Intersect(pfr)
 			ulseg = amfl.unloaded.Isolate(ulseg, ulFR)
+			// A read of the hot set that reaches this range through a gap
+			// short enough reads the pages of the layer in between too,
+			// rather than dropping them, as the sweep would read them later.
+			if op := apfl.curOp; op != nil && op.amfl == amfl && op.hot {
+				if off := ulseg.ValuePtr().off; off > op.end && off-op.end <= apfl.gapBytes {
+					if apfl.enqueueBetweenLocked(amfl, op.end, off) {
+						return true
+					}
+					// Pages in between, which ulFR's are not, were split.
+					ulseg = amfl.unloaded.Isolate(amfl.unloaded.FindSegment(ulFR.Start), ulFR)
+				}
+			}
 			// As in the sweep, take page references during reading.
-			n := apfl.enqueueRange(amfl, ulFR, ulseg.ValuePtr().off, true /* background */)
+			n := apfl.enqueueRange(amfl, ulFR, ulseg.ValuePtr().off, true /* background */, true /* hot */)
 			if n == 0 {
 				return true
 			}
@@ -4064,6 +4088,44 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 		amfl.prefetchNext = 0
 	}
 	amfl.hotIssuedLocked()
+	return false
+}
+
+// enqueueBetweenLocked enqueues, as reads of the hot set, background reads of
+// the pages of amfl that its pages file holds in [from, to) and that are not
+// being loaded: those that a read of the hot set reaches past on to the next
+// of its ranges, which the sweep would read later. It returns true if it
+// could not enqueue all of them.
+//
+// Preconditions: As for enqueuePrefetchLocked.
+func (apfl *AsyncPagesFileLoad) enqueueBetweenLocked(amfl *asyncMemoryFileLoad, from, to uint64) bool {
+	sweep := amfl.sweep
+	i := sort.Search(len(sweep), func(i int) bool { return sweep[i].off+sweep[i].Length() > from })
+	for ; i < len(sweep) && sweep[i].off < to; i++ {
+		e := sweep[i]
+		a, b := max(from, e.off), min(to, e.off+e.Length())
+		between := memmap.FileRange{Start: e.Start + (a - e.off), End: e.Start + (b - e.off)}
+		for ulseg := amfl.unloaded.LowerBoundSegment(between.Start); ulseg.Ok() && ulseg.Start() < between.End; {
+			if ulseg.ValuePtr().started {
+				ulseg = ulseg.NextSegment()
+				continue
+			}
+			ulFR := ulseg.Range().Intersect(between)
+			ulseg = amfl.unloaded.Isolate(ulseg, ulFR)
+			n := apfl.enqueueRange(amfl, ulFR, ulseg.ValuePtr().off, true /* background */, true /* hot */)
+			if n == 0 {
+				return true
+			}
+			ulFR.End = ulFR.Start + n
+			ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
+			ulseg.ValuePtr().started = true
+			amfl.f.incRefLocked(ulFR)
+			if !apfl.canEnqueue() {
+				return true
+			}
+			ulseg = ulseg.NextSegment()
+		}
+	}
 	return false
 }
 

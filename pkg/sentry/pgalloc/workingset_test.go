@@ -298,7 +298,7 @@ func TestAsyncLoadPrefetchCoalesced(t *testing.T) {
 // working set first, from an object store that delivers all pages in less
 // than its first read takes alone with the reads it serves in parallel, costs
 // loading little: it is read in the pages file's order, through the gaps that
-// reads read through, while the rest of the reads go on.
+// reads read through, while the rest of the pages load at half of the budget.
 func TestAsyncLoadPrefetchParallelPagesFile(t *testing.T) {
 	const size = 64 << 20
 	took := make(map[PrefetchPolicy]time.Duration)
@@ -332,8 +332,8 @@ func TestAsyncLoadPrefetchParallelPagesFile(t *testing.T) {
 		}
 	}
 	t.Logf("loading took %v with the working set first, %v without", took[PrefetchAuto], took[PrefetchOff])
-	if took[PrefetchAuto] > took[PrefetchOff]*11/10 {
-		t.Errorf("loading took %v with the working set first, over 10%% longer than %v without", took[PrefetchAuto], took[PrefetchOff])
+	if took[PrefetchAuto] > took[PrefetchOff]*6/5 {
+		t.Errorf("loading took %v with the working set first, over a fifth longer than %v without", took[PrefetchAuto], took[PrefetchOff])
 	}
 }
 

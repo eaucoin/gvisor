@@ -1052,8 +1052,9 @@ from the start of loading, while faults still come first, unless
 fault never waits for a read of the set. An incremental image without a working
 set has the pages of its top layer read first, which the last save wrote. The
 layers' pages files are read as one image's: the reads of every layer that no
-one waits for are bounded together, as they reach one store, and no layer reads
-the rest of its pages before every layer's part of the set has been asked for.
+one waits for are bounded together, as they reach one store, and the rest of
+the pages load at half of that bound until every layer's part of the set has
+been asked for.
 Rewriting the image with `--working-set-first` makes reading it one sequential
 read of the head of `pages.img`, which matters on object stores, where every
 read is a request.

@@ -33,13 +33,15 @@ import (
 // another's load for queueing: a chain of layers kept up to a floor of reads
 // in flight per layer, and the reads of the state file, which the restore of
 // the kernel waits for, queued behind them all. And the reads that no one
-// waits for follow one order across the layers: the image's hot set first,
-// its working set or, without one, the top layer's pages, which the last save
-// wrote, then each layer's other pages in its pages file's order (see
-// asyncMemoryFileLoads.planHotSet).
+// waits for follow one plan across the layers: the image's hot set first, its
+// working set or, without one, the top layer's pages, which the last save
+// wrote, each layer's part in its pages file's order, while the other pages
+// load at half of the budget (see mayStartBackgroundRead), then the other
+// pages at all of it (see asyncMemoryFileLoads.planHotSet).
 //
 // A loader that the budget or the plan holds back, with pages to read, is
-// woken as another layer's completions make room or the plan lets it go on.
+// woken as another layer's completions make room or the hot set's last reads
+// are issued.
 type AsyncImageLoad struct {
 	mu apliMutex
 
@@ -51,18 +53,21 @@ type AsyncImageLoad struct {
 	started bool
 
 	// budget bounds bgInflight, the bytes of background reads in flight
-	// across the layers. awaitedInflight is the number of awaited reads in
-	// flight across the layers. unloaded is the number of bytes left to
-	// load across them, the sum of their loaders' imgUnloaded. These fields
-	// are protected by mu.
+	// across the layers, sweepInflight of them those of reads of pages not in
+	// the hot set. awaitedInflight is the number of awaited reads in flight
+	// across the layers. unloaded is the number of bytes left to load across
+	// them, the sum of their loaders' imgUnloaded. These fields are protected
+	// by mu.
 	budget          aplBackgroundBudget
 	bgInflight      uint64
+	sweepInflight   uint64
 	awaitedInflight int
 	unloaded        uint64
 
 	// hot is the number of the layers' MemoryFile loads whose part of the hot
-	// set has reads left to issue (asyncMemoryFileLoad.hot): no loader reads
-	// the other pages of its layer before hot is 0. hot is protected by mu.
+	// set has reads left to issue (asyncMemoryFileLoad.hot): until it is 0,
+	// reads of the other pages hold at most half of the budget. hot is
+	// protected by mu.
 	hot int
 }
 
@@ -94,30 +99,28 @@ func (img *AsyncImageLoad) start(now int64, readBytes, maxBytes, parallelReads u
 }
 
 // mayStartBackgroundRead returns true if apfl may start a background read of
-// readBytes more: if the image's budget has room for it, or no background read
-// of any layer is in flight. Otherwise apfl is held until another layer's
-// completions make room.
-func (img *AsyncImageLoad) mayStartBackgroundRead(apfl *AsyncPagesFileLoad, readBytes uint64) bool {
+// readBytes more, of the hot set if hot is true: if the image's budget has
+// room for it, or no background read of any layer is in flight; and, for a
+// read of other pages while the hot set has reads left to issue, if reads of
+// other pages hold at most half of the budget with it, or none is in flight.
+// The hot set's reads go first, wherever its pages are, and the other pages
+// load at half the budget meanwhile, rather than not at all: a hot set
+// scattered across a layer is read a read per range or so, each taking the
+// store's latency, at a rate bound by the reads in flight more than the
+// store's bandwidth. Otherwise apfl is held until another layer's completions
+// make room, or the hot set's last reads are issued.
+func (img *AsyncImageLoad) mayStartBackgroundRead(apfl *AsyncPagesFileLoad, readBytes uint64, hot bool) bool {
 	img.mu.Lock()
 	defer img.mu.Unlock()
-	if img.bgInflight == 0 || img.bgInflight+readBytes <= img.budget.bytes {
-		return true
+	if img.bgInflight != 0 && img.bgInflight+readBytes > img.budget.bytes {
+		apfl.imgHeld = true
+		return false
 	}
-	apfl.imgHeld = true
-	return false
-}
-
-// maySweep returns true if apfl may read the pages of its layer that are not
-// in the hot set: once no layer's part of the hot set has reads left to issue.
-// Otherwise apfl is held until then.
-func (img *AsyncImageLoad) maySweep(apfl *AsyncPagesFileLoad) bool {
-	img.mu.Lock()
-	defer img.mu.Unlock()
-	if img.hot == 0 {
-		return true
+	if !hot && img.hot != 0 && img.sweepInflight != 0 && img.sweepInflight+readBytes > img.budget.bytes/2 {
+		apfl.imgHeld = true
+		return false
 	}
-	apfl.imgHeld = true
-	return false
+	return true
 }
 
 // addHot records that a layer's MemoryFile load has a part of the hot set to
@@ -140,18 +143,21 @@ func (img *AsyncImageLoad) hotIssued() {
 	}
 }
 
-// issued records that apfl issued a read of total bytes, in the background or
-// awaited, and returns the bytes of background reads and the number of
-// awaited reads of every layer in flight then, the read's own included if it
-// is a background read and excluded if it is an awaited one.
-func (img *AsyncImageLoad) issued(total uint64, background bool) (bgInflight uint64, awaitedInflight int) {
+// issued records that a loader issued op's read, and returns the bytes of
+// background reads and the number of awaited reads of every layer in flight
+// then, the read's own included if it is a background read and excluded if it
+// is an awaited one.
+func (img *AsyncImageLoad) issued(op *aplOp) (bgInflight uint64, awaitedInflight int) {
 	img.mu.Lock()
 	defer img.mu.Unlock()
-	if background {
-		img.bgInflight += total
+	if op.background {
+		img.bgInflight += op.total
+		if !op.hot {
+			img.sweepInflight += op.total
+		}
 	}
 	bgInflight, awaitedInflight = img.bgInflight, img.awaitedInflight
-	if !background {
+	if !op.background {
 		img.awaitedInflight++
 	}
 	return bgInflight, awaitedInflight
@@ -164,6 +170,9 @@ func (img *AsyncImageLoad) readCompleted(now int64, c *stateio.Completion, op *a
 	defer img.mu.Unlock()
 	if op.background {
 		img.bgInflight -= op.total
+		if !op.hot {
+			img.sweepInflight -= op.total
+		}
 	} else {
 		img.awaitedInflight--
 	}
@@ -187,14 +196,15 @@ func (img *AsyncImageLoad) update(now int64, apfl *AsyncPagesFileLoad, unloaded 
 }
 
 // ended records that apfl will issue no more reads, since its loading ended,
-// with bgStopped bytes of background reads and awaitedStopped awaited reads
-// in flight, which its end stopped: neither they nor its bytes left to load
-// count for the other layers' loaders any more, which it wakes if that makes
-// room for their reads.
-func (img *AsyncImageLoad) ended(apfl *AsyncPagesFileLoad, bgStopped uint64, awaitedStopped int) {
+// with bgStopped bytes of background reads, sweepStopped of them not of the
+// hot set, and awaitedStopped awaited reads in flight, which its end stopped:
+// neither they nor its bytes left to load count for the other layers' loaders
+// any more, which it wakes if that makes room for their reads.
+func (img *AsyncImageLoad) ended(apfl *AsyncPagesFileLoad, bgStopped, sweepStopped uint64, awaitedStopped int) {
 	img.mu.Lock()
 	defer img.mu.Unlock()
 	img.bgInflight -= bgStopped
+	img.sweepInflight -= sweepStopped
 	img.awaitedInflight -= awaitedStopped
 	img.unloaded -= apfl.imgUnloaded
 	img.budget.unloaded = img.unloaded
