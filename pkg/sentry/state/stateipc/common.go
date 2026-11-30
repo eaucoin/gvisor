@@ -18,6 +18,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
@@ -290,6 +292,17 @@ type ioCompletion struct {
 	// error are likely present in the server's logs.) For reads, if Errno is
 	// -1, the read terminated at EOF.
 	Errno int32
+
+	// FirstByteUs and TransferUs are a read's stateio.Completion.FirstByte
+	// and Transfer, in microseconds (see ioMicroseconds).
+	FirstByteUs uint32
+	TransferUs  uint32
+}
+
+// ioMicroseconds returns d in microseconds, as an ioCompletion carries it: at
+// most math.MaxUint32 (71 minutes), and 0 for no time or none said.
+func ioMicroseconds(d time.Duration) uint32 {
+	return uint32(min(max(d.Microseconds(), 0), math.MaxUint32))
 }
 
 // ioErrnoFromError converts an error to an int32 errno communicated via I/O

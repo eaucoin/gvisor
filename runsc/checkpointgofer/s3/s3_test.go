@@ -429,6 +429,31 @@ func TestReadWaitOr(t *testing.T) {
 	}
 }
 
+// TestReadTimes checks that a read's completion says how long its GET took to
+// the store's answer and to transfer its bytes.
+func TestReadTimes(t *testing.T) {
+	const delay = 50 * time.Millisecond
+	s := s3test.NewStore(t)
+	obj := testObject(64 << 10)
+	s.SetObject(checkpointfiles.PagesFileName, obj)
+	s.Fault = func(w http.ResponseWriter, r *http.Request, op string, i int) bool {
+		if op == "GetObject" {
+			time.Sleep(delay)
+		}
+		return false
+	}
+	r := openRead(t, newTestFileServer(t, s, FileServerOptions{AllowCheckpointReads: true}), checkpointfiles.PagesFileName)
+	start := time.Now()
+	c := read(t, r, 0, make([]byte, len(obj)))
+	took := time.Since(start)
+	if c.N != uint64(len(obj)) || c.Err != nil {
+		t.Fatalf("read: %d bytes, %v; want all bytes, nil", c.N, c.Err)
+	}
+	if c.FirstByte < delay || c.Transfer <= 0 || c.FirstByte+c.Transfer > took {
+		t.Errorf("the read took %v to its first byte and %v to transfer, in %v: want at least the store's %v to the first byte, then some", c.FirstByte, c.Transfer, took, delay)
+	}
+}
+
 // awayFor returns a Store fault that fails the first n GetObjects as a store
 // that is away does, its connections reset before any response.
 func awayFor(t *testing.T, n int) func(w http.ResponseWriter, r *http.Request, op string, i int) bool {

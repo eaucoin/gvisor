@@ -340,28 +340,31 @@ func (r *Reader) workerMain(ctx context.Context, worker int) {
 		case <-ctx.Done():
 			return
 		case sub := <-r.subs:
-			n, err := r.read(ctx, &sub, worker)
+			n, t, err := r.read(ctx, &sub, worker)
 			r.cmps <- stateio.Completion{
-				ID:  sub.id,
-				N:   n,
-				Err: err,
+				ID:        sub.id,
+				N:         n,
+				Err:       err,
+				FirstByte: t.firstByte,
+				Transfer:  t.transfer,
 			}
 		}
 	}
 }
 
-// read reads the bytes of sub and returns their number. The client retries
-// each GET until it gets a response; if the response's body ends early, read
-// continues with a GET of the rest, until retry.maxAttempts GETs in a row
-// deliver nothing.
+// read reads the bytes of sub and returns their number, and the times of the
+// last GET that delivered some of them. The client retries each GET until it
+// gets a response; if the response's body ends early, read continues with a
+// GET of the rest, until retry.maxAttempts GETs in a row deliver nothing.
 //
 // If r.whileRunning, a GET that fails as one may that would succeed later (its
 // connection failing, its time running out, the store failing or throttling
 // it) or that delivers nothing is made again after a backoff (backoffBefore),
 // for as long as ctx lasts, rather than failing the read: a store that is away
 // for a while delays the read, rather than failing it for good.
-func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uint64, error) {
+func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uint64, getTimes, error) {
 	var done uint64
+	var times getTimes
 	dst := sub.dst
 	s := &readState{r: r}
 	defer s.set(false)
@@ -370,10 +373,14 @@ func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uin
 		// in parallel: once the store has said where the object ends, a read
 		// past it ends there.
 		if size := r.size.Load(); size >= 0 && sub.off+int64(done) >= size {
-			return done, io.EOF
+			return done, times, io.EOF
 		}
-		n, err := r.readOnce(ctx, sub.off+int64(done), sub.total-done, &dst, s, sub.kind, worker)
+		var t getTimes
+		n, err := r.readOnce(ctx, sub.off+int64(done), sub.total-done, &dst, s, sub.kind, worker, &t)
 		done += n
+		if n != 0 {
+			times = t
+		}
 		if r.whileRunning && transient(err) {
 			if n != 0 {
 				failures = 0
@@ -386,7 +393,7 @@ func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uin
 				s.set(true)
 				select {
 				case <-ctx.Done():
-					return done, mapError(err, "GetObject", r.obj)
+					return done, times, mapError(err, "GetObject", r.obj)
 				case <-time.After(backoffBefore(failures)):
 				}
 			}
@@ -395,14 +402,14 @@ func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uin
 		}
 		switch {
 		case err == nil || err == io.EOF:
-			return done, err
+			return done, times, err
 		case !errors.Is(err, errShortBody):
-			return done, mapError(err, "GetObject", r.obj)
+			return done, times, mapError(err, "GetObject", r.obj)
 		}
 		if n != 0 {
 			failures = 0
 		} else if failures++; failures == r.retry.maxAttempts {
-			return done, mapError(err, "GetObject", r.obj)
+			return done, times, mapError(err, "GetObject", r.obj)
 		}
 		dst = dst.DropFirst(n)
 	}
@@ -457,17 +464,25 @@ func transient(err error) bool {
 	return retry.IsErrorRetryables(retry.DefaultRetryables).IsErrorRetryable(err) == aws.TrueTernary
 }
 
+// getTimes are how long a GET took to the store's answer, its first byte, and
+// from then to the answer's last byte.
+type getTimes struct {
+	firstByte time.Duration
+	transfer  time.Duration
+}
+
 // readOnce reads up to total bytes at off into dst with one GET, for a read of
-// the given kind made by the given worker, which the trace names. It returns
-// io.EOF if the object ends before them. Its errors are the client's, which
-// read maps.
-func (r *Reader) readOnce(ctx context.Context, off int64, total uint64, dst *stateio.LocalClientRanges, s *readState, kind stateio.ReadKind, worker int) (n uint64, err error) {
+// the given kind made by the given worker, which the trace names, and sets t
+// to its times if the store answered it. It returns io.EOF if the object ends
+// before them. Its errors are the client's, which read maps.
+func (r *Reader) readOnce(ctx context.Context, off int64, total uint64, dst *stateio.LocalClientRanges, s *readState, kind stateio.ReadKind, worker int, t *getTimes) (n uint64, err error) {
 	ctx, cancel := context.WithTimeout(ctx, r.retry.deadline(total))
 	defer cancel()
-	// answered is when the store answered the GET, if it did.
+	// begun is when the GET was made, and answered when the store answered
+	// it, if it did.
+	begun := time.Now()
 	var answered time.Time
 	if r.trace {
-		begun := time.Now()
 		defer func() {
 			r.gets.Add(1)
 			r.bytes.Add(n)
@@ -509,6 +524,8 @@ func (r *Reader) readOnce(ctx context.Context, off int64, total uint64, dst *sta
 		return 0, err
 	}
 	r.learnSize(aws.ToString(out.ContentRange))
+	t.firstByte = answered.Sub(begun)
+	defer func() { t.transfer = time.Since(answered) }()
 	defer out.Body.Close()
 	body := io.Reader(out.Body)
 	if r.served != nil {

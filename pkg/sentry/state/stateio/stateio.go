@@ -17,6 +17,7 @@ package stateio
 
 import (
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -400,4 +401,11 @@ type Completion struct {
 	// submitted, Err is non-nil.
 	N   uint64
 	Err error
+
+	// FirstByte and Transfer are how long a read took to its first byte, its
+	// source's latency, and from then to its last byte, if its reader
+	// measures them, as a reader of an object store does; 0 otherwise. A read
+	// that took several requests says those of its last.
+	FirstByte time.Duration
+	Transfer  time.Duration
 }

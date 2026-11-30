@@ -468,9 +468,11 @@ func (f *readFile) readerMain() {
 		}
 		for _, c := range cs {
 			*f.ioep.scanCompletion() = ioCompletion{
-				ID:    uint32(c.ID),
-				N:     uint32(c.N),
-				Errno: ioErrnoFromError(c.Err, "read"),
+				ID:          uint32(c.ID),
+				N:           uint32(c.N),
+				Errno:       ioErrnoFromError(c.Err, "read"),
+				FirstByteUs: ioMicroseconds(c.FirstByte),
+				TransferUs:  ioMicroseconds(c.Transfer),
 			}
 			f.ids.clear(uint32(c.ID))
 			f.putSlices(f.slicesUsed[c.ID])

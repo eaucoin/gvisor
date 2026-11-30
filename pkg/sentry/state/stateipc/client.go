@@ -17,6 +17,7 @@ package stateipc
 import (
 	"fmt"
 	"os"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/eventfd"
@@ -481,9 +482,11 @@ func (rw *asyncReadWriter) wait(cs []stateio.Completion, minCompletions int, wak
 	for i := uint32(0); i < numCompletions; i++ {
 		cmp := rw.ioep.scanCompletion()
 		cs = append(cs, stateio.Completion{
-			ID:  int(cmp.ID),
-			N:   uint64(cmp.N),
-			Err: ioErrorFromErrno(cmp.Errno, "completion"),
+			ID:        int(cmp.ID),
+			N:         uint64(cmp.N),
+			Err:       ioErrorFromErrno(cmp.Errno, "completion"),
+			FirstByte: time.Duration(cmp.FirstByteUs) * time.Microsecond,
+			Transfer:  time.Duration(cmp.TransferUs) * time.Microsecond,
 		})
 	}
 	rw.numSubmissions = 0

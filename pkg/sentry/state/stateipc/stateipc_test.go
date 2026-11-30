@@ -1147,3 +1147,83 @@ func TestStopCancels(t *testing.T) {
 		t.Errorf("the client's Wait for the read in flight as it went returned nil, want an error")
 	}
 }
+
+// timedReader is an AsyncReader whose completions say the times that a
+// reader of an object store measures.
+type timedReader struct {
+	stateio.AsyncReader
+	firstByte, transfer time.Duration
+}
+
+// Wait implements stateio.AsyncReader.Wait.
+func (r timedReader) Wait(cs []stateio.Completion, minCompletions int) ([]stateio.Completion, error) {
+	n := len(cs)
+	cs, err := r.AsyncReader.Wait(cs, minCompletions)
+	for i := n; i < len(cs); i++ {
+		cs[i].FirstByte, cs[i].Transfer = r.firstByte, r.transfer
+	}
+	return cs, err
+}
+
+// testTimedServer serves a file whose reader says that each read took
+// firstByte to its first byte and transfer to transfer its bytes.
+type testTimedServer struct {
+	firstByte, transfer time.Duration
+}
+
+func (s *testTimedServer) Destroy() {}
+
+func (s *testTimedServer) OpenRead(path string) (stateio.AsyncReader, error) {
+	ar := stateio.NewIOReader(bytes.NewReader(make([]byte, 4096)), 4096, 1 /* maxRanges */, 1 /* maxParallel */)
+	return timedReader{ar, s.firstByte, s.transfer}, nil
+}
+
+func (s *testTimedServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
+	panic("unexpected call to OpenWrite")
+}
+
+// TestReadTimes checks that a client's completions say the times of the reads
+// that the server's reader says, to the microsecond.
+func TestReadTimes(t *testing.T) {
+	memfd, buf, err := stateio.CreateMappedMemoryFD("stateipc.TestReadTimes", 4096)
+	if err != nil {
+		t.Fatalf("failed to create destination file: %v", err)
+	}
+	defer unix.Close(int(memfd))
+	defer unix.Munmap(buf)
+	impl := &testTimedServer{firstByte: 37*time.Millisecond + 412*time.Microsecond, transfer: 5 * time.Second}
+	usrv := urpc.NewServer()
+	server, err := NewAsyncFileServer(impl)
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileServer: %v", err)
+	}
+	usrv.Register(server)
+	clientSock, serverSock, err := unet.SocketPair(false /* packet */)
+	if err != nil {
+		t.Fatalf("failed to create socketpair: %v", err)
+	}
+	client, err := NewAsyncFileClient(urpc.NewClient(clientSock))
+	if err != nil {
+		t.Fatalf("failed to create AsyncFileClient: %v", err)
+	}
+	defer client.DecRef()
+	usrv.StartHandling(serverSock)
+
+	ar, err := client.OpenRead("timed")
+	if err != nil {
+		t.Fatalf("failed to open remote file: %v", err)
+	}
+	defer ar.Close()
+	df, err := ar.RegisterDestinationFD(memfd, 4096, 0 /* discard */, nil)
+	if err != nil {
+		t.Fatalf("failed to register destination file: %v", err)
+	}
+	ar.AddRead(0 /* id */, 0 /* off */, df, memmap.FileRange{0, 4096}, buf)
+	cs, err := ar.Wait(nil, 1 /* minCompletions */)
+	if err != nil || len(cs) != 1 {
+		t.Fatalf("AsyncReader.Wait = %v, %v; want one completion", cs, err)
+	}
+	if c := cs[0]; c.FirstByte != impl.firstByte || c.Transfer != impl.transfer {
+		t.Errorf("completion says %v to the first byte and %v to transfer, want the server's %v and %v", c.FirstByte, c.Transfer, impl.firstByte, impl.transfer)
+	}
+}
