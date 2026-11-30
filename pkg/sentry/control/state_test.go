@@ -29,8 +29,33 @@ import (
 	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/state/wire"
+	gsync "gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/urpc"
 )
+
+// bootKernel boots a kernel for t, on the platform testutil.Boot starts, or
+// skips t under the race detector: there, the ptrace platform's first stub
+// process may fault on every system call the platform injects into it as it
+// starts, which the platform tries again forever, hanging the test binary
+// (as the race tier leaves out the other tests that start a platform).
+func bootKernel(t *testing.T) *kernel.Kernel {
+	t.Helper()
+	skipUnderRace(t)
+	k, err := testutil.Boot()
+	if err != nil {
+		t.Fatalf("testutil.Boot() failed: %v", err)
+	}
+	return k
+}
+
+// skipUnderRace skips t under the race detector, whose tests start no
+// platform (see bootKernel).
+func skipUnderRace(t *testing.T) {
+	t.Helper()
+	if gsync.RaceEnabled {
+		t.Skip("starts the ptrace platform, which may hang under the race detector")
+	}
+}
 
 func TestStateSaveGraphEngineOverride(t *testing.T) {
 	prevEngine := pkgstate.GraphEngineEnabled()
@@ -56,10 +81,7 @@ func TestStateSaveGraphEngineOverride(t *testing.T) {
 			pkgstate.EnableGraphEngine(tc.processDefault)
 			defer pkgstate.EnableGraphEngine(prevEngine)
 
-			k, err := testutil.Boot()
-			if err != nil {
-				t.Fatalf("testutil.Boot() failed: %v", err)
-			}
+			k := bootKernel(t)
 			defer k.Timekeeper().Destroy()
 			k.GlobalInit().Release(k.SupervisorContext())
 			k.TestOnlySetGlobalInit(nil)
@@ -120,10 +142,7 @@ func TestStateSaveGraphEngineOverride(t *testing.T) {
 // checkpoint, which preSave runs after both and so did not run for it: CUDA's
 // checkpoint state, as one before left it, is left as it is.
 func TestResumeAfterSaveRequestLeavesCuda(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
+	k := bootKernel(t)
 	defer k.Timekeeper().Destroy()
 	k.AddStateToCheckpoint(cudaCheckpointPathKey, "/cuda-checkpoint")
 	k.AddStateToCheckpoint(cudaCheckpointSequentialKey, false)
