@@ -66,6 +66,7 @@ var saveRestoreKernel struct {
 // anew.
 func newSaveRestoreKernel(t *testing.T) (*kernel.Kernel, *hookListener) {
 	t.Helper()
+	skipUnderRace(t)
 	saveRestoreKernel.once.Do(func() {
 		saveRestoreKernel.k, saveRestoreKernel.listener, saveRestoreKernel.err = bootSaveRestoreKernel()
 	})
