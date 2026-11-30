@@ -1046,9 +1046,14 @@ at the cost of a page fault for every page.
 
 Since what an application touches first after a restore varies little from
 one restore to the next, a background restore of an image that holds a working
-set (`--background`) reads the set's pages before the rest of `pages.img`,
-while faults still come first, unless `--working-set-prefetch=off`, or unless
-the image loads whole within 300 ms, when reading it first cannot help.
+set (`--background`) reads the set's pages before the rest of its pages files,
+from the start of loading, while faults still come first, unless
+`--working-set-prefetch=off`. Two reads are always left to faults, so that a
+fault never waits for a read of the set. An incremental image without a working
+set has the pages of its top layer read first, which the last save wrote. The
+layers' pages files are read as one image's: the reads of every layer that no
+one waits for are bounded together, as they reach one store, and no layer reads
+the rest of its pages before every layer's part of the set has been asked for.
 Rewriting the image with `--working-set-first` makes reading it one sequential
 read of the head of `pages.img`, which matters on object stores, where every
 read is a request.

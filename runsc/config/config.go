@@ -2465,8 +2465,8 @@ type WorkingSetPrefetch int
 // WorkingSetPrefetch values.
 const (
 	// WorkingSetPrefetchAuto loads the working set before the rest of the
-	// image's memory, unless the image would load whole quickly enough that
-	// prefetching cannot help.
+	// image's memory, from the start of loading, or, for an incremental image
+	// without one, the pages of its top layer.
 	WorkingSetPrefetchAuto WorkingSetPrefetch = iota
 
 	// WorkingSetPrefetchOff loads the image's memory in the order of its

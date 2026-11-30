@@ -348,6 +348,19 @@ type aplBackgroundBudget struct {
 	quickest      time.Duration
 	quickestKnown bool
 
+	// completed is true once a read completed.
+	completed bool
+
+	// firstByte is the minimum time to a first byte of the reads whose pages
+	// file said it (stateio.Completion.FirstByte), the pages file's latency,
+	// if firstByteKnown is true. rate is the rate at which the longest of
+	// them transferred its bytes after its first, and rateBytes its bytes,
+	// if rateBytes is not 0.
+	firstByte      time.Duration
+	firstByteKnown bool
+	rate           float64
+	rateBytes      uint64
+
 	// windowStart is the start of the current bandwidth window, and
 	// windowBytes the number of bytes of reads completed in it.
 	windowStart int64
@@ -529,6 +542,7 @@ func (b *aplBackgroundBudget) init(now int64, readBytes, maxBytes, parallelReads
 // flight, itself included if it is a background read, and, if it is an
 // awaited read, others other awaited reads.
 func (b *aplBackgroundBudget) readCompleted(now int64, n uint64, issued int64, kind aplReadKind, inflight uint64, others int) {
+	b.completed = true
 	b.windowBytes += n
 	latency := time.Duration(now - issued)
 	// An awaited read is judged against the quickest read before it.
@@ -562,6 +576,24 @@ func (b *aplBackgroundBudget) readCompleted(now int64, n uint64, issued int64, k
 		if b.probeSamples == aplProbeSamples {
 			b.endProbe(now)
 		}
+	}
+}
+
+// readTimed records that a read of n bytes took firstByte to its first byte
+// and transfer from then to its last, as its pages file said
+// (stateio.Completion), or 0 if it did not.
+func (b *aplBackgroundBudget) readTimed(n uint64, firstByte, transfer time.Duration) {
+	if firstByte <= 0 {
+		return
+	}
+	if !b.firstByteKnown || firstByte < b.firstByte {
+		b.firstByte, b.firstByteKnown = firstByte, true
+	}
+	if transfer <= 0 || n < b.rateBytes {
+		return
+	}
+	if rate := float64(n) / transfer.Seconds(); n > b.rateBytes || rate > b.rate {
+		b.rate, b.rateBytes = rate, n
 	}
 }
 
@@ -1016,14 +1048,26 @@ func (b *aplBackgroundBudget) setBandwidthDelayProduct(now int64) {
 
 // gapBytes returns the length of the longest gap in the pages file between
 // pages that a background read reads through, dropping its bytes, rather than
-// ending before it and leaving the pages past it to another read: what a
-// full-size read delivers in the latency of the quickest read, which a read of
-// the pages past the gap would take before delivering any. The quickest read
-// is mostly latency if it is short, as awaited reads are. Until one completes
-// in less time than a full-size read, a gap may be as long as a full-size
-// read, which then costs a read at the pages file's bandwidth.
+// ending before it and leaving the pages past it to another read: what the
+// pages file transfers in the time a read takes to its first byte, which a
+// read of the pages past the gap would take before delivering any, its
+// bandwidth-delay product. Where reads say their first byte and transfer
+// times (stateio.Completion), it is the least time to a first byte times the
+// rate of the longest read, known from the first read's completion. Otherwise
+// it is what a full-size read delivers in the latency of the quickest read,
+// which is mostly latency if it is short, as awaited reads are; until one
+// completes in less time than a full-size read, a gap may then be as long as
+// a full-size read, which costs a read at the pages file's bandwidth. Until a
+// read completes, no gap is read through: through gaps as long as a full-size
+// read, read before a quicker one completed, a 2-layer chain read 9-62 MB of
+// gaps in its first seconds from an S3-like store.
 func (b *aplBackgroundBudget) gapBytes() uint64 {
-	if !b.latencyKnown || b.minLatency == 0 {
+	switch {
+	case !b.completed:
+		return 0
+	case b.firstByteKnown && b.rateBytes != 0:
+		return hostarch.PageRoundDown(min(uint64(b.rate*b.firstByte.Seconds()), b.minBytes))
+	case !b.latencyKnown || b.minLatency == 0:
 		return b.minBytes
 	}
 	return hostarch.PageRoundDown(uint64(float64(b.minBytes) * b.quickest.Seconds() / b.minLatency.Seconds()))

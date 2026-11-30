@@ -423,7 +423,8 @@ func (mfl *AsyncMFLoader) backgroundGoroutine(image *checkpointimage.Image, page
 	})
 	defer cu.Clean()
 
-	// Start loading from the pages file of every layer.
+	// Start loading from the pages file of every layer, as one image's.
+	pageLoadOpts.Image = pgalloc.NewAsyncImageLoad()
 	opts := pgalloc.LoadOpts{
 		Image:      image.Proto,
 		PagesFiles: make([]*pgalloc.AsyncPagesFileLoad, len(pagesFiles)),

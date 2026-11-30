@@ -515,6 +515,11 @@ type testPagesFileOpts struct {
 	// once (stateio.ParallelAsyncReader): 0 (the default) says nothing.
 	parallelReads int
 
+	// If timed is true, each read's completion says how long it took to its
+	// first byte, latency, and to transfer its bytes (stateio.Completion), as
+	// an object store's reader does.
+	timed bool
+
 	// If manual is true, virtual time advances only when the test calls
 	// advance; otherwise Wait advances it to the completion it waits for.
 	manual bool
@@ -588,10 +593,18 @@ type testRead struct {
 	dst stateio.LocalClientRanges
 
 	// submitted and completed are the virtual times at which the read was
-	// submitted and completes.
+	// submitted and completes, and transfer how long it transfers its bytes.
 	submitted time.Duration
 	completed time.Duration
+	transfer  time.Duration
+
+	// seq orders the reads submitted to every testPagesFile, which have
+	// clocks of their own.
+	seq uint64
 }
+
+// testReadSeq is the seq of the last read submitted to any testPagesFile.
+var testReadSeq atomic.Uint64
 
 // newTestPagesFile returns a testPagesFile that reads data. Its methods that
 // wait for the loader fail t if it does not react within testWaitTimeout.
@@ -716,6 +729,8 @@ func (r *testPagesFile) submit(id int, off int64, length uint64, dst stateio.Loc
 		dst:       dst,
 		submitted: r.now,
 		completed: r.channelFree[ch] + r.opts.latency,
+		transfer:  transfer,
+		seq:       testReadSeq.Add(1),
 	}
 	i := len(r.inflight)
 	for i > 0 && r.inflight[i-1].completed > rd.completed {
@@ -800,6 +815,9 @@ func (r *testPagesFile) wait(cs []stateio.Completion, minCompletions int, wake <
 // Preconditions: r.mu must be locked.
 func (r *testPagesFile) complete(rd *testRead) stateio.Completion {
 	c := stateio.Completion{ID: rd.id}
+	if r.opts.timed {
+		c.FirstByte, c.Transfer = r.opts.latency, rd.transfer
+	}
 	off := rd.off
 	for _, m := range rd.dst.Mappings {
 		n := uint64(len(m))

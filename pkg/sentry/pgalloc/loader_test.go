@@ -365,7 +365,7 @@ func TestAsyncLoadProbesParallelPagesFile(t *testing.T) {
 	one := opts.transferTime(size) + opts.latency
 	parallel := float64(opts.maxParallel - 1)
 	all := time.Duration(float64(opts.transferTime(size))/math.Pow(parallel, 1-opts.contention)) + opts.latency
-	t.Logf("loading took %v: %v with one read at a time, %v with %v at once; %v", took, one, all, parallel, &l.apfl.bgBudget)
+	t.Logf("loading took %v: %v with one read at a time, %v with %v at once; %v", took, one, all, parallel, &l.apfl.img.budget)
 	// Without probing, the budget settled at one read after the slow start,
 	// and loading took 492 ms.
 	if took > 2*all {
@@ -416,7 +416,7 @@ func TestAsyncLoadParallelReads(t *testing.T) {
 		}
 		least = min(least, inflight)
 	}
-	t.Logf("at least %d reads in flight until the last was submitted; %v", least, &l.apfl.bgBudget)
+	t.Logf("at least %d reads in flight until the last was submitted; %v", least, &l.apfl.img.budget)
 	if least < parallel {
 		t.Errorf("as few as %d reads in flight before the last was submitted, want at least the %d that the pages file serves at once", least, parallel)
 	}
@@ -1123,10 +1123,10 @@ func TestAsyncLoadErrorWakesLoadedWaiters(t *testing.T) {
 	fr, gens, img := loaderTestImage(t, 2*hostarch.PageSize)
 	// Both reads complete at the same virtual time, so that the loader gets
 	// both completions from one Wait: first page 0's, then page 1's, which
-	// fails. (Background reads leave one of the three slots free.)
+	// fails. (Background reads leave two of the four slots free.)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
 		maxReadBytes: hostarch.PageSize,
-		maxParallel:  3,
+		maxParallel:  4,
 		latency:      time.Millisecond,
 		manual:       true,
 	})

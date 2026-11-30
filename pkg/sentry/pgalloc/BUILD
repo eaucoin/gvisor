@@ -15,6 +15,13 @@ declare_mutex(
 )
 
 declare_mutex(
+    name = "apli_mutex",
+    out = "apli_mutex.go",
+    package = "pgalloc",
+    prefix = "apli",
+)
+
+declare_mutex(
     name = "apfl_mutex",
     out = "apfl_mutex.go",
     package = "pgalloc",
@@ -166,6 +173,8 @@ go_library(
         "apfl_mutex.go",
         "apfs_mutex.go",
         "apl_unloaded_set.go",
+        "apli_mutex.go",
+        "async_image_load.go",
         "async_load_budget.go",
         "context.go",
         "debug.go",
@@ -225,6 +234,7 @@ go_test(
     srcs = [
         "async_load_budget_test.go",
         "dirty_test.go",
+        "image_load_test.go",
         "image_test.go",
         "loader_test.go",
         "pgalloc_64k_test.go",

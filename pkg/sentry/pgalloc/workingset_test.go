@@ -191,10 +191,9 @@ var testSlowDisk = testPagesFileOpts{
 }
 
 // TestAsyncLoadPrefetch checks the order in which a background restore reads
-// a MemoryFile whose image holds a working set: the set first, in the pages
-// file's order rather than the set's, then the rest of the pages file, unless
-// prefetching is off or the pages file loads whole too quickly for it to
-// matter.
+// a MemoryFile whose image holds a working set: the set first, from the start,
+// in the pages file's order rather than the set's, then the rest of the pages
+// file, unless prefetching is off.
 func TestAsyncLoadPrefetch(t *testing.T) {
 	const size = 16 << 20
 	for _, tc := range []struct {
@@ -207,7 +206,7 @@ func TestAsyncLoadPrefetch(t *testing.T) {
 	}{
 		{name: "auto", opts: testSlowDisk, prefetch: PrefetchAuto, first: true},
 		{name: "off", opts: testSlowDisk, prefetch: PrefetchOff},
-		{name: "auto on a fast disk", opts: testFastDisk, prefetch: PrefetchAuto},
+		{name: "auto on a fast disk", opts: testFastDisk, prefetch: PrefetchAuto, first: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fr, gens, img := loaderTestImage(t, size)
@@ -295,11 +294,11 @@ func TestAsyncLoadPrefetchCoalesced(t *testing.T) {
 	}
 }
 
-// TestAsyncLoadPrefetchParallelPagesFile checks that loading does not read
-// the working set first from an object store that delivers all pages within
-// aplPrefetchMinLoadTime with the reads it serves in parallel, although its
-// first read, alone, would take longer, and that loading then takes no
-// longer than without the set.
+// TestAsyncLoadPrefetchParallelPagesFile checks that reading a scattered
+// working set first, from an object store that delivers all pages in less
+// than its first read takes alone with the reads it serves in parallel, costs
+// loading little: it is read in the pages file's order, through the gaps that
+// reads read through, while the rest of the reads go on.
 func TestAsyncLoadPrefetchParallelPagesFile(t *testing.T) {
 	const size = 64 << 20
 	took := make(map[PrefetchPolicy]time.Duration)
@@ -325,16 +324,16 @@ func TestAsyncLoadPrefetchParallelPagesFile(t *testing.T) {
 		}
 		gens.checkPages(t, restored, fr)
 		releaseAll(t, restored)
-		if prefetch == PrefetchAuto && l.apfl.prefetched != 0 {
-			t.Errorf("loading read %d bytes of the working set first; want none, since all pages load within %v", l.apfl.prefetched, aplPrefetchMinLoadTime)
+		if prefetch == PrefetchAuto && l.apfl.prefetched != uint64(len(set))*64*kib {
+			t.Errorf("loading read %d bytes of the working set first, want all %d", l.apfl.prefetched, len(set)*64*kib)
 		}
 		for _, rd := range r.readsSnapshot() {
 			took[prefetch] = max(took[prefetch], rd.completed)
 		}
 	}
-	t.Logf("loading took %v with the working set first if worth it, %v without", took[PrefetchAuto], took[PrefetchOff])
-	if took[PrefetchAuto] > took[PrefetchOff] {
-		t.Errorf("loading took %v with the working set first if worth it, longer than %v without", took[PrefetchAuto], took[PrefetchOff])
+	t.Logf("loading took %v with the working set first, %v without", took[PrefetchAuto], took[PrefetchOff])
+	if took[PrefetchAuto] > took[PrefetchOff]*11/10 {
+		t.Errorf("loading took %v with the working set first, over 10%% longer than %v without", took[PrefetchAuto], took[PrefetchOff])
 	}
 }
 

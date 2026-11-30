@@ -1322,30 +1322,23 @@ type LoadOpts struct {
 
 	// If WorkingSet is true, the image's working set (Image.WorkingSet), if
 	// any, is the MemoryFile's (see MemoryFile.SetWorkingSet), and async page
-	// loading reads its pages before the other pages of each pages file, as
-	// Prefetch decides.
+	// loading reads the MemoryFile's hot set before its other pages, as
+	// Prefetch says (see asyncMemoryFileLoads.planHotSet).
 	WorkingSet bool
 	Prefetch   PrefetchPolicy
 }
 
-// PrefetchPolicy is how async page loading reads the working set of a
-// MemoryFile.
+// PrefetchPolicy is how async page loading reads the hot set of a MemoryFile:
+// its working set or, without one, the pages of its image's top layer.
 type PrefetchPolicy int
 
 const (
-	// PrefetchAuto reads the working set first, unless the pages file
-	// delivers all of its pages within aplPrefetchMinLoadTime.
+	// PrefetchAuto reads the hot set first, from the start of loading.
 	PrefetchAuto PrefetchPolicy = iota
 
 	// PrefetchOff reads the pages that no one waits for in pages file order.
 	PrefetchOff
 )
-
-// aplPrefetchMinLoadTime is the time to load a pages file below which
-// reading its working set first cannot shorten waits enough to be worth its
-// smaller, scattered reads: restores of images loading whole within
-// 0.15-0.35 s gained nothing from it (gvisor-work experiment 08).
-const aplPrefetchMinLoadTime = 300 * time.Millisecond
 
 // LoadFrom loads MemoryFile state from the given stream.
 func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) (err error) {
@@ -1528,8 +1521,8 @@ func (f *MemoryFile) LoadFrom(ctx context.Context, r io.Reader, opts *LoadOpts) 
 		amfl.pf.bytesTotal += fr.Length()
 		amfl.pf.mu.Unlock()
 	}
-	if ws := opts.Image.GetWorkingSet(); opts.WorkingSet && ws != nil && opts.Prefetch != PrefetchOff {
-		loads.setPrefetch(ws, pb.Extents)
+	if opts.WorkingSet && opts.Prefetch != PrefetchOff {
+		loads.planHotSet(opts.Image.GetWorkingSet(), pb.Extents)
 	}
 	// Let each layer's loader read the pages it holds in pages file order.
 	for _, amfl := range loads.amfls {
@@ -1698,35 +1691,33 @@ type AsyncPagesFileLoad struct {
 	// qavail is unused capacity in ar.
 	qavail int
 
-	// bgInflight is the number of bytes of background reads (reads of pages
-	// that had no waiters when they were enqueued) in flight. bgBudget bounds
-	// it.
-	bgInflight uint64
-	bgBudget   aplBackgroundBudget
+	// demandReads is the number of ops that background reads (reads of pages
+	// that had no waiters when they were enqueued) leave free for awaited
+	// reads (reads of pages that had waiters when they were enqueued), so
+	// that awaited reads, as the faults of a restored application's threads
+	// come at once, never wait for an op behind background reads.
+	// demandReads is immutable.
+	demandReads int
 
-	// awaitedInflight is the number of awaited reads (reads of pages that had
-	// waiters when they were enqueued) in flight.
-	awaitedInflight int
+	// img is the loading of the image whose layer's pages file ar is, which
+	// bounds the background reads of every layer in flight and orders them.
+	// img is immutable.
+	img *AsyncImageLoad
 
-	// prefetch is true once the loader decided to read the working sets of
-	// the MemoryFiles first (see decidePrefetch), and prefetched is the
-	// number of bytes of background reads of working sets.
-	prefetch   bool
+	// imgUnloaded is the number of bytes left to load from the pages file,
+	// as the loader last told img, and imgHeld is true while img holds the
+	// loader, which has pages to read (see AsyncImageLoad). These fields are
+	// protected by img.mu.
+	imgUnloaded uint64
+	imgHeld     bool
+
+	// prefetched is the number of bytes of background reads of working sets.
 	prefetched uint64
 
-	// The first round is the background reads issued before one of them
-	// completed: firstRoundReads of them, the first issued at
-	// firstRoundStart, of which firstRoundDone, totalling firstRoundBytes,
-	// have completed. firstRoundClosed is true once one of them completed.
-	// Their bytes over the time they took are the bandwidth of the pages file
-	// with as many reads in flight as loading starts with, which decides
-	// whether to read working sets first (see decidePrefetch). These fields
-	// are exclusive to the async page loader goroutine.
-	firstRoundReads  uint64
-	firstRoundDone   uint64
-	firstRoundBytes  uint64
-	firstRoundStart  int64
-	firstRoundClosed bool
+	// gapBytes is the longest gap between pages that background reads read
+	// through, as img's budget said at the start of the main loop's
+	// iteration (see combine).
+	gapBytes uint64
 
 	// gapBytesRead is the number of bytes of gaps that completed reads read
 	// through and dropped.
@@ -1829,12 +1820,22 @@ type asyncMemoryFileLoad struct {
 	// loads. done is protected by pf.mu.
 	done bool
 
-	// prefetch holds the ranges of the MemoryFile's working set whose pages
-	// are in this pages file, in pages file order. The async page loader
-	// reads their pages that are not awaited before the other pages of the
-	// sweep. prefetch is set at most once, by MemoryFile.LoadFrom() before
-	// it sets sweep; it is protected by pf.mu.
+	// prefetch holds the ranges of the MemoryFile's hot set whose pages are
+	// in this pages file, in pages file order (see planHotSet). The async
+	// page loader reads their pages that are not awaited before the other
+	// pages of the sweep, and the loaders of the other layers before theirs.
+	// prefetch is set at most once, by MemoryFile.LoadFrom() before it sets
+	// sweep; it is protected by pf.mu.
 	prefetch []memmap.FileRange
+
+	// workingSet is true if prefetch holds pages of the MemoryFile's working
+	// set, rather than the pages of the image's top layer. workingSet is set
+	// with prefetch.
+	workingSet bool
+
+	// hot is true while prefetch has pages whose reads have not been issued,
+	// counted in pf.img's hot set. hot is protected by pf.mu.
+	hot bool
 
 	// sweep holds the extents of the MemoryFile in this pages file, merged
 	// and sorted by pages file offset. The async page loader reads pages
@@ -1994,7 +1995,21 @@ func (loads *asyncMemoryFileLoads) lfDone() {
 func (amfl *asyncMemoryFileLoad) completeLocked() {
 	amfl.minUnloaded.Store(math.MaxUint64)
 	amfl.pf.amfls.Remove(amfl)
+	// Its pages were all loaded, the hot set's among them, some perhaps
+	// awaited before the loader reached them.
+	amfl.hotIssuedLocked()
 	amfl.doneLocked(nil)
+}
+
+// hotIssuedLocked records that no read of amfl's part of the hot set remains
+// to be issued, if it is part of it.
+//
+// Preconditions: amfl.pf.mu must be locked.
+func (amfl *asyncMemoryFileLoad) hotIssuedLocked() {
+	if amfl.hot {
+		amfl.hot = false
+		amfl.pf.img.hotIssued()
+	}
 }
 
 // doneLocked reports that loading from amfl's pages file has completed,
@@ -2061,14 +2076,7 @@ func (loads *asyncMemoryFileLoads) forEachLoadSlice(fr memmap.FileRange, fn func
 // startSweep sets amfl.sweep to the extents in amfl's pages file among
 // extents.
 func (amfl *asyncMemoryFileLoad) startSweep(extents []*pgallocpb.ExtentProto) {
-	var sweep []aplExtent
-	for _, e := range extents {
-		if amfl.loads.amfls[e.Layer] != amfl {
-			continue
-		}
-		sweep = append(sweep, aplExtent{memmap.FileRange{Start: e.Start, End: e.End}, e.Offset})
-	}
-	sort.Slice(sweep, func(i, j int) bool { return sweep[i].off < sweep[j].off })
+	sweep := amfl.extentsByOffset(extents)
 	// Merge extents that are contiguous in both the MemoryFile and the pages
 	// file, as amfl.unloaded merges their segments.
 	merged := sweep[:0]
@@ -2085,10 +2093,58 @@ func (amfl *asyncMemoryFileLoad) startSweep(extents []*pgallocpb.ExtentProto) {
 	amfl.pf.lfStatus.Notify(aplLFPending)
 }
 
+// planHotSet makes the async page loaders of the layers read the MemoryFile's
+// hot set, of its pages per its extents, before any other page that no one
+// waits for, each layer's part in the order of its pages file: the pages of
+// its working set ws, if it holds any; otherwise, if the image has layers
+// below its top one, the pages of its top layer, which the last save wrote,
+// as the pages most recently in use; otherwise none, the pages then read in
+// each pages file's order.
+func (loads *asyncMemoryFileLoads) planHotSet(ws *pgallocpb.WorkingSetProto, extents []*pgallocpb.ExtentProto) {
+	if loads.setPrefetch(ws, extents) {
+		return
+	}
+	top := loads.amfls[0]
+	if top == nil || loads.layers() < 2 {
+		return
+	}
+	var prefetch []memmap.FileRange
+	var prev aplExtent
+	for _, e := range top.extentsByOffset(extents) {
+		// Merge extents contiguous in both the MemoryFile and the pages
+		// file, as amfl.unloaded merges their segments.
+		if n := len(prefetch); n != 0 && prefetch[n-1].End == e.Start && prev.off+prev.Length() == e.off {
+			prefetch[n-1].End = e.End
+		} else {
+			prefetch = append(prefetch, e.FileRange)
+		}
+		prev = e
+	}
+	top.pf.mu.Lock()
+	top.prefetch = prefetch
+	top.hot = true
+	top.pf.img.addHot()
+	top.pf.mu.Unlock()
+	log.Infof("MemoryFile(%p): no working set; the image's top layer, of %d layers, is read first", loads.f, loads.layers())
+}
+
+// extentsByOffset returns the extents among extents in amfl's pages file,
+// sorted by pages file offset.
+func (amfl *asyncMemoryFileLoad) extentsByOffset(extents []*pgallocpb.ExtentProto) []aplExtent {
+	var byOffset []aplExtent
+	for _, e := range extents {
+		if amfl.loads.amfls[e.Layer] != amfl {
+			continue
+		}
+		byOffset = append(byOffset, aplExtent{memmap.FileRange{Start: e.Start, End: e.End}, e.Offset})
+	}
+	sort.Slice(byOffset, func(i, j int) bool { return byOffset[i].off < byOffset[j].off })
+	return byOffset
+}
+
 // setPrefetch makes the async page loader of each layer read the pages of the
-// working set ws that the layer holds, per the MemoryFile's extents, before
-// its other pages that no one waits for, in the order of the layer's pages
-// file.
+// working set ws that the layer holds, per the MemoryFile's extents, as its
+// part of the hot set, and returns true if it holds any.
 //
 // A working set is recorded in units of 64 KiB, in the order the application
 // first touched them, scattered across the MemoryFile. Read in that order,
@@ -2099,7 +2155,7 @@ func (amfl *asyncMemoryFileLoad) startSweep(extents []*pgallocpb.ExtentProto) {
 // on through the short gaps between them (see combine), as the sweep does, at
 // full-size reads; first-touch order matters less once the whole working set
 // loads within seconds.
-func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, extents []*pgallocpb.ExtentProto) {
+func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, extents []*pgallocpb.ExtentProto) bool {
 	type ranged struct {
 		memmap.FileRange
 		off uint64
@@ -2136,12 +2192,18 @@ func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, ex
 		}
 		amfl.pf.mu.Lock()
 		amfl.prefetch = prefetch[i]
+		amfl.workingSet = true
+		amfl.hot = true
+		amfl.pf.img.addHot()
 		for _, pfr := range prefetch[i] {
 			amfl.pf.prefetchTotal += pfr.Length()
 		}
 		amfl.pf.mu.Unlock()
 	}
-	log.Infof("MemoryFile(%p): the working set holds %d bytes of loaded pages, in %d ranges recorded over %v", loads.f, bytes, len(ws.GetExtents()), time.Duration(ws.GetWindowNs()))
+	if ws != nil {
+		log.Infof("MemoryFile(%p): the working set holds %d bytes of loaded pages, in %d ranges recorded over %v", loads.f, bytes, len(ws.GetExtents()), time.Duration(ws.GetWindowNs()))
+	}
+	return bytes != 0
 }
 
 // aplUnloadedInfo is the value type of asyncMemoryFileLoad.unloaded.
@@ -2221,16 +2283,13 @@ type aplOp struct {
 	background bool
 
 	// issued is the value of aplNanotime() when the read was enqueued,
-	// bgInflight the number of bytes of background reads in flight then, the
-	// read's own included if it is a background read, and awaitedInflight the
-	// number of awaited reads in flight then, the read's own excluded.
+	// bgInflight the number of bytes of background reads of every layer of
+	// the image in flight then, the read's own included if it is a
+	// background read, and awaitedInflight the number of their awaited reads
+	// in flight then, the read's own excluded.
 	issued          int64
 	bgInflight      uint64
 	awaitedInflight int
-
-	// firstRound is true if the read is one of the first round (see
-	// AsyncPagesFileLoad.firstRoundReads).
-	firstRound bool
 }
 
 func (op *aplOp) off() int64 {
@@ -2255,7 +2314,20 @@ type AsyncPagesFileLoadOpts struct {
 	// nanoseconds), the bytes of background reads in flight as it was issued,
 	// and the budget's bound, floor and drops then.
 	Trace bool
+
+	// Image, if not nil, is the loading of the image whose layer's pages
+	// file is loaded, which the loaders of its other layers join too: their
+	// background reads are bounded together, and ordered by one plan (see
+	// AsyncImageLoad). If Image is nil, the pages file is loaded alone.
+	Image *AsyncImageLoad
 }
+
+// aplDemandReads is the number of ops that background reads leave free for
+// awaited reads, of a pages file that serves more reads at once: two, so that
+// the faults of two of a restored application's threads, which come at once
+// as it resumes, are both read at once (Lean P6 L-4's bound holds for any
+// number of ops kept free).
+const aplDemandReads = 2
 
 // StartAsyncPagesFileLoad constructs asynchronous loading state for the pages
 // file ar. It takes ownership of ar, even if it returns a non-nil error.
@@ -2287,9 +2359,15 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		discard:          discard,
 		discardSlot:      discardSlot,
 		qavail:           maxParallel,
+		demandReads:      min(aplDemandReads, maxParallel-1),
+		img:              opts.Image,
 		opsBusy:          bitmap.New(uint32(maxParallel)),
 		ops:              make([]aplOp, maxParallel),
 	}
+	if apfl.img == nil {
+		apfl.img = NewAsyncImageLoad()
+	}
+	apfl.img.join(apfl)
 	apfl.waitOr, _ = ar.(stateio.WaitOrAsyncReader)
 	apfl.retrying, _ = ar.(stateio.RetryingAsyncReader)
 	apfl.kinds, _ = ar.(stateio.KindAsyncReader)
@@ -3222,16 +3300,16 @@ func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
 }
 
 // mayStartBackgroundRead returns true if a new background read may be
-// started: if a full-size read more stays within the background reads'
-// budget, or none is in flight, and background reads leave a slot free for
-// awaited reads, so that an awaited read never waits for a slot.
+// started: if background reads leave demandReads slots free for awaited
+// reads, so that an awaited read never waits for a slot, and a full-size read
+// more stays within the budget of every layer's background reads, or none is
+// in flight.
 //
 // Preconditions:
 // - apfl.canEnqueue() == true.
 // - apfl.curOp == nil.
 func (apfl *AsyncPagesFileLoad) mayStartBackgroundRead() bool {
-	withinBudget := apfl.bgInflight == 0 || apfl.bgInflight+apfl.maxReadBytes <= apfl.bgBudget.bytes
-	return withinBudget && (apfl.qavail > 1 || len(apfl.ops) == 1)
+	return apfl.qavail > apfl.demandReads && apfl.img.mayStartBackgroundRead(apfl, apfl.maxReadBytes)
 }
 
 // Preconditions: apfl.canEnqueue() == true.
@@ -3250,21 +3328,7 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 	apfl.qavail--
 	apfl.curOp = nil
 	op.issued = aplNanotime()
-	if op.background {
-		apfl.bgInflight += op.total
-	}
-	op.bgInflight = apfl.bgInflight
-	op.awaitedInflight = apfl.awaitedInflight
-	if !op.background {
-		apfl.awaitedInflight++
-	}
-	op.firstRound = op.background && !apfl.firstRoundClosed
-	if op.firstRound {
-		if apfl.firstRoundReads == 0 {
-			apfl.firstRoundStart = op.issued
-		}
-		apfl.firstRoundReads++
-	}
+	op.bgInflight, op.awaitedInflight = apfl.img.issued(op.total, op.background)
 	if apfl.kinds != nil {
 		kind := stateio.ReadAwaited
 		if op.background {
@@ -3345,16 +3409,15 @@ func (apfl *AsyncPagesFileLoad) combine(amfl *asyncMemoryFileLoad, fr memmap.Fil
 			// and drops its bytes: pages that another layer replaced, or that
 			// this pages file holds again later, scatter a layer's pages in
 			// its pages file, which reads of each run alone would cost a
-			// read's latency each. The first background read reads through
-			// no gap: short where pages are scattered, it takes about the
-			// pages file's latency, which bounds the gaps of later reads.
-			if !background || off < op.end || apfl.firstRoundReads == 0 {
+			// read's latency each. Until reads have measured the latency, no
+			// gap is short enough.
+			if !background || off < op.end {
 				return 0
 			}
 			gap := off - op.end
 			// The gap's ranges, then at least a page of fr.
 			ranges := int((gap + apfl.discardSlot - 1) / apfl.discardSlot)
-			if gap > apfl.bgBudget.gapBytes() || op.total+gap >= apfl.maxReadBytes || len(op.frs)+ranges >= cap(op.frs) || len(op.iovecs)+ranges >= cap(op.iovecs) {
+			if gap > apfl.gapBytes || op.total+gap >= apfl.maxReadBytes || len(op.frs)+ranges >= cap(op.frs) || len(op.iovecs)+ranges >= cap(op.iovecs) {
 				return 0
 			}
 			apfl.appendGap(gap)
@@ -3508,6 +3571,8 @@ func (apfl *AsyncPagesFileLoad) main() {
 				ul.waiters = nil
 				ulseg = ulseg.NextSegment()
 			}
+			// No read of its part of the hot set will be issued.
+			amfl.hotIssuedLocked()
 			amfl.doneLocked(apfl.err())
 		}
 		asyncLoadWaits.IncrementBy(uint64(apfl.totalWaiters))
@@ -3520,8 +3585,15 @@ func (apfl *AsyncPagesFileLoad) main() {
 		// those of the reads that ar.Close() stopped in flight. Only now that
 		// their pages are no longer started may they become waste, as
 		// dropping the last reference on them makes them (cancelWasteLoad).
+		var bgStopped uint64
+		awaitedStopped := 0
 		apfl.opsBusy.ForEach(0, uint32(len(apfl.ops)), func(id uint32) bool {
 			op := &apfl.ops[id]
+			if op.background {
+				bgStopped += op.total
+			} else {
+				awaitedStopped++
+			}
 			for _, fr := range op.frs {
 				if op.loads(fr) {
 					decRefs = append(decRefs, aplFileRange{op.amfl, fr})
@@ -3530,6 +3602,8 @@ func (apfl *AsyncPagesFileLoad) main() {
 			return true
 		})
 		dropDelayedDecRefs()
+		// The other layers' loaders no longer count this one's reads.
+		apfl.img.ended(apfl, bgStopped, awaitedStopped)
 		activeLoads.remove(apfl)
 		if apfl.doneCallback != nil {
 			apfl.doneCallback(apfl.err())
@@ -3538,17 +3612,15 @@ func (apfl *AsyncPagesFileLoad) main() {
 	}()
 
 	maxParallel := apfl.ar.MaxParallel()
-	// prefetchDecided is true once decidePrefetch was called.
-	prefetchDecided := false
 
 	// Don't start timing until we have pages to load.
 	apfl.lfStatus.Wait()
 	timeStart := aplNanotime()
 	// The trace's times are Unix nanoseconds: aplNanotime() plus wallOffset.
 	wallOffset := time.Now().UnixNano() - timeStart
-	// Background reads may use every slot but one, which is kept for awaited
-	// reads (see mayStartBackgroundRead).
-	apfl.bgBudget.init(timeStart, apfl.maxReadBytes, uint64(max(maxParallel-1, 1))*apfl.maxReadBytes, apfl.parallelReads)
+	// Background reads may use every slot but those kept for awaited reads
+	// (see mayStartBackgroundRead).
+	apfl.img.start(timeStart, apfl.maxReadBytes, uint64(maxParallel-apfl.demandReads)*apfl.maxReadBytes, apfl.parallelReads)
 	apfl.timeline.Reached("async page loading started")
 	if log.IsLogging(log.Debug) {
 		log.Debugf("Async page loading started")
@@ -3609,6 +3681,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
 		}
+		apfl.gapBytes = apfl.img.gapBytes()
 		// Prioritize reading pages with waiters. As for pages without waiters
 		// below, a reference is taken on the pages each read loads, and
 		// dropped once it completes: a waiter holds a reference on the pages
@@ -3691,7 +3764,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 			for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
 				amfl.f.mu.Lock()
 				apfl.mu.Lock()
-				full := apfl.prefetch && apfl.enqueuePrefetchLocked(amfl)
+				// The image's hot set first, then, once every layer has
+				// issued its part, the rest of each layer's pages.
+				full := apfl.enqueuePrefetchLocked(amfl)
+				if !full && amfl.sweepIndex < len(amfl.sweep) && !apfl.img.maySweep(apfl) {
+					full = true
+				}
 				for !full && amfl.sweepIndex < len(amfl.sweep) {
 					e := &amfl.sweep[amfl.sweepIndex]
 					ulseg := amfl.unloaded.LowerBoundSegment(max(e.Start, amfl.sweepNext))
@@ -3747,6 +3825,15 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.enqueueCurOp()
 		}
 
+		if apfl.qavail == maxParallel && apfl.img.held(apfl) {
+			// The image holds the pages left to read until other layers'
+			// reads make room for them, or the plan lets them be read; it
+			// notifies aplLFPending then.
+			if ev := apfl.lfStatus.WaitFor(aplLFPending | aplLFFail); ev&aplLFPending != 0 {
+				apfl.lfStatus.Ack(aplLFPending)
+			}
+			continue
+		}
 		if apfl.qavail == maxParallel {
 			// We are out of work to do.
 			ev := apfl.lfStatus.Wait()
@@ -3763,8 +3850,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 			if ev&aplLFDone != 0 {
 				// Successfully completed all loading for all MemoryFiles.
 				durTotal := time.Duration(aplNanotime() - timeStart)
+				budgetBytes, budget := apfl.img.describe()
 				apfl.mu.Lock()
-				log.Infof("Async page loading completed in %s (%d bytes, %.3f MB/s; %d bytes not read, freed or decommitted first); %d waiters waited %v~%v for %d bytes; background reads in flight bounded to %d bytes (%s); %d bytes of gaps between pages read through", durTotal.Round(time.Millisecond), apfl.bytesLoaded, float64(apfl.bytesLoaded)*1e-6/durTotal.Seconds(), apfl.bytesCanceled, apfl.totalWaiters, apfl.durWaitedOne.Round(time.Millisecond), apfl.durWaitedTotal.Round(time.Millisecond), apfl.bytesWaited, apfl.bgBudget.bytes, &apfl.bgBudget, apfl.gapBytesRead)
+				log.Infof("Async page loading completed in %s (%d bytes, %.3f MB/s; %d bytes not read, freed or decommitted first); %d waiters waited %v~%v for %d bytes; background reads of the image's layers in flight bounded to %d bytes (%s); %d bytes of gaps between pages read through", durTotal.Round(time.Millisecond), apfl.bytesLoaded, float64(apfl.bytesLoaded)*1e-6/durTotal.Seconds(), apfl.bytesCanceled, apfl.totalWaiters, apfl.durWaitedOne.Round(time.Millisecond), apfl.durWaitedTotal.Round(time.Millisecond), apfl.bytesWaited, budgetBytes, budget, apfl.gapBytesRead)
 				apfl.stats = AsyncPagesFileLoadStats{
 					Done:                     true,
 					Bytes:                    apfl.bytesLoaded,
@@ -3824,7 +3912,6 @@ func (apfl *AsyncPagesFileLoad) main() {
 		now := aplNanotime()
 		apfl.amflsMu.Lock()
 		apfl.mu.Lock()
-		apfl.bgBudget.unloaded = apfl.bytesTotal - apfl.bytesLoaded
 		failed := false
 		for _, c := range completions {
 			op := &apfl.ops[c.ID]
@@ -3837,20 +3924,10 @@ func (apfl *AsyncPagesFileLoad) main() {
 					kind = aplReadFullBackground
 				}
 			}
-			if !op.background {
-				apfl.awaitedInflight--
-			}
-			apfl.bgBudget.readCompleted(now, c.N, op.issued, kind, op.bgInflight, op.awaitedInflight)
+			apfl.img.readCompleted(now, &c, op, kind)
 			if apfl.trace {
-				log.Infof("Async page loading trace: loader %p op %d %s off %d bytes %d gap %d issued %d completed %d bg-inflight %d budget %d floor %d drops %d", apfl, c.ID, kind, op.off(), op.total, op.gap, op.issued+wallOffset, now+wallOffset, op.bgInflight, apfl.bgBudget.bytes, apfl.bgBudget.floor, apfl.bgBudget.drops)
-			}
-			if op.firstRound {
-				apfl.firstRoundClosed = true
-				apfl.firstRoundDone++
-				apfl.firstRoundBytes += c.N
-			}
-			if op.background {
-				apfl.bgInflight -= op.total
+				budget, floor, drops := apfl.img.traced()
+				log.Infof("Async page loading trace: loader %p op %d %s off %d bytes %d gap %d issued %d completed %d bg-inflight %d budget %d floor %d drops %d", apfl, c.ID, kind, op.off(), op.total, op.gap, op.issued+wallOffset, now+wallOffset, op.bgInflight, budget, floor, drops)
 			}
 			// Delay f.DecRef(fr) until after dropping locks. This is required
 			// to avoid lock recursion via dropping the last reference =>
@@ -3931,6 +4008,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 				}
 			}
 		}
+		unloaded := apfl.bytesTotal - apfl.bytesLoaded
 		apfl.mu.Unlock()
 		apfl.amflsMu.Unlock()
 		for _, w := range wakeups {
@@ -3941,40 +4019,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 			return
 		}
 		dropDelayedDecRefs()
-		apfl.bgBudget.update(now)
-		if !prefetchDecided && apfl.firstRoundClosed && apfl.firstRoundDone == apfl.firstRoundReads {
-			prefetchDecided = true
-			apfl.decidePrefetch(float64(apfl.firstRoundBytes) / time.Duration(now-apfl.firstRoundStart).Seconds())
-		}
+		apfl.img.update(now, apfl, unloaded)
 	}
 }
 
-// decidePrefetch decides, once the first round of background reads has
-// completed, whether to read the working sets of the MemoryFiles loading from
-// the pages file before their other pages: not if the pages file, delivering
-// bandwidth bytes per second as it did to the first round, would deliver all
-// of their pages within aplPrefetchMinLoadTime. The first round measures the
-// bandwidth of as many reads as loading starts with, in parallel on an
-// object store as in order on a disk: the first read alone delivers all of
-// a disk's bandwidth, but only a fraction of an object store's.
-func (apfl *AsyncPagesFileLoad) decidePrefetch(bandwidth float64) {
-	apfl.mu.Lock()
-	remaining, prefetchTotal := apfl.bytesTotal-apfl.bytesLoaded, apfl.prefetchTotal
-	apfl.mu.Unlock()
-	if prefetchTotal == 0 {
-		return
-	}
-	estimate := time.Duration(float64(remaining) / bandwidth * float64(time.Second))
-	if estimate < aplPrefetchMinLoadTime {
-		log.Infof("Async page loading: not reading working sets first, since the rest of the pages file loads in about %v", estimate.Round(time.Millisecond))
-		return
-	}
-	apfl.prefetch = true
-	log.Infof("Async page loading: reading working sets (%d bytes) first; the rest of the pages file loads in about %v", prefetchTotal, estimate.Round(time.Millisecond))
-}
-
-// enqueuePrefetchLocked enqueues background reads of the pages of amfl's
-// working set that are not being loaded, in pages file order, and returns
+// enqueuePrefetchLocked enqueues background reads of the pages of amfl's part
+// of the hot set that are not being loaded, in pages file order, and returns
 // true if it could not enqueue all of them.
 //
 // Preconditions:
@@ -4002,7 +4052,9 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 			ulseg.ValuePtr().started = true
 			amfl.prefetchNext = ulFR.End
 			amfl.f.incRefLocked(ulFR)
-			apfl.prefetched += n
+			if amfl.workingSet {
+				apfl.prefetched += n
+			}
 			if !apfl.canEnqueue() {
 				return true
 			}
@@ -4011,6 +4063,7 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 		amfl.prefetchIndex++
 		amfl.prefetchNext = 0
 	}
+	amfl.hotIssuedLocked()
 	return false
 }
 
