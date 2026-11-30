@@ -703,11 +703,37 @@ func saveRestoreExec(k *kernel.Kernel, mode SaveRestoreExecMode, detail string, 
 		tg.SendForcedSignal(&linux.SignalInfo{Signo: int32(linux.SIGKILL)})
 		return fmt.Errorf("%s waited for pages still loading past the save's load wait, killed: %w", argv[0], pgalloc.ErrLoadWaitExpired)
 	}
-	if tg.ExitStatus() != 0 {
-		return fmt.Errorf("%v exited with non-zero status %d", argv[0], tg.ExitStatus())
+	if status := tg.ExitStatus(); status != 0 {
+		err := fmt.Errorf("%v exited with status %d", argv[0], status.ExitStatus())
+		if status.Signaled() {
+			err = fmt.Errorf("%v was killed by %v", argv[0], status.TerminationSignal())
+		}
+		// What it said of why, which nothing else keeps once it failed.
+		if said := strings.TrimSpace(execOutput(execOut)); said != "" {
+			err = fmt.Errorf("%w, saying: %s", err, said)
+		}
+		return err
 	}
 	log.Debugf("save/restore binary %s output: %s", argv[0], execOut.String())
 	return nil
+}
+
+// saveRestoreExecOutputBytes is how much of what a save/restore binary that
+// failed wrote its failure says, at its end.
+const saveRestoreExecOutputBytes = 2048
+
+// execOutput is what the save/restore binary wrote to its stdout and stderr,
+// as far as out has read it, its last saveRestoreExecOutputBytes bytes; or
+// nothing, if out is nil, as where its pipe could not be made.
+func execOutput(out *fdcollector.Agent) string {
+	if out == nil {
+		return ""
+	}
+	said := out.String()
+	if len(said) > saveRestoreExecOutputBytes {
+		said = "..." + said[len(said)-saveRestoreExecOutputBytes:]
+	}
+	return said
 }
 
 // ConfigureSaveRestoreExec sets the configuration for the save/restore binary,

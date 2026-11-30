@@ -5918,6 +5918,55 @@ func TestCheckpointRestoreSaveRestoreSocket(t *testing.T) {
 	}
 }
 
+// TestCheckpointSaveRestoreBinaryFailureSaysWhy checks that a checkpoint whose
+// save/restore binary fails says how it ended and what it wrote of why, which
+// nothing else keeps.
+func TestCheckpointSaveRestoreBinaryFailureSaysWhy(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding dir: %q, %v", dir, err)
+	}
+	hookPath := filepath.Join(dir, "hook.sh")
+	if err := os.WriteFile(hookPath, []byte("#!/bin/sh\necho could not save: storage is gone >&2\nexit 3\n"), 0777); err != nil {
+		t.Fatalf("error writing hook: %v", err)
+	}
+	imagePath := filepath.Join(dir, "image")
+	if err := os.Mkdir(imagePath, 0777); err != nil {
+		t.Fatalf("os.Mkdir failed: %v", err)
+	}
+	spec, conf := sleepSpecConf(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	err = cont.Checkpoint(conf, imagePath, sandbox.CheckpointOpts{
+		Resume:                     true,
+		SaveRestoreExecArgv:        hookPath,
+		SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+		SaveRestoreExecContainerID: cont.ID,
+	})
+	if want := hookPath + " exited with status 3, saying: could not save: storage is gone"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("checkpoint with a failing save/restore binary: got %v, want an error saying %q", err, want)
+	}
+}
+
 // TestCheckpointSaveRestoreSocketSyncs checks that a checkpoint with
 // --save-restore-exec-sync tells the save/restore socket that it syncs the
 // sandbox's filesystems once the save request is answered, which one without
