@@ -222,7 +222,7 @@ func newPagesCache(fs *FileServer, dir *os.File) *pagesCache {
 		queue: make(chan cacheChunk, queued),
 		// Room for the buffers queued, being written, and being read into
 		// by each of the reads in flight.
-		free:      make(chan []byte, queued+cacheWriters+fs.opts.PagesFileReadParallel),
+		free:      make(chan []byte, queued+cacheWriters+pagesFileReadWorkers(fs.opts.PagesFileReadParallel)),
 		indexDone: make(chan struct{}),
 		files:     make(map[string]*cacheFile),
 	}

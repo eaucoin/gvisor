@@ -67,10 +67,16 @@ type Reader struct {
 	whileRunning bool
 	maxReadBytes uint64
 	maxRanges    int
-	subs         chan readSubmission
-	cmps         chan stateio.Completion
-	cancel       context.CancelCauseFunc
-	workers      sync.WaitGroup
+
+	// parallelReads is the number of reads that r says it serves at once,
+	// each at the rate of one alone (ParallelReads). r's workers, as many as
+	// its subs hold, may be more. parallelReads is immutable.
+	parallelReads int
+
+	subs    chan readSubmission
+	cmps    chan stateio.Completion
+	cancel  context.CancelCauseFunc
+	workers sync.WaitGroup
 
 	// retrying is the number of reads that failed and have delivered no byte
 	// since, as they wait to be made again (see read).
@@ -119,22 +125,24 @@ type readSubmission struct {
 }
 
 // newReader returns a Reader that reads, from fs, the file at path, held in
-// obj. If whileRunning, its reads retry what may succeed later for as long as
-// ctx lasts (see Reader.read).
-func newReader(ctx context.Context, fs *FileServer, path string, obj object, policy retryPolicy, whileRunning bool, maxReadBytes uint64, maxRanges, maxParallel int) *Reader {
+// obj, maxParallel reads at once, of which it says parallelReads are served at
+// the rate of one alone. If whileRunning, its reads retry what may succeed
+// later for as long as ctx lasts (see Reader.read).
+func newReader(ctx context.Context, fs *FileServer, path string, obj object, policy retryPolicy, whileRunning bool, maxReadBytes uint64, maxRanges, maxParallel, parallelReads int) *Reader {
 	ctx, cancel := context.WithCancelCause(ctx)
 	r := &Reader{
-		fs:           fs,
-		path:         path,
-		obj:          obj,
-		retry:        policy,
-		whileRunning: whileRunning,
-		maxReadBytes: maxReadBytes,
-		maxRanges:    maxRanges,
-		subs:         make(chan readSubmission, maxParallel),
-		cmps:         make(chan stateio.Completion, maxParallel),
-		cancel:       cancel,
-		kinds:        make([]stateio.ReadKind, maxParallel),
+		fs:            fs,
+		path:          path,
+		obj:           obj,
+		retry:         policy,
+		whileRunning:  whileRunning,
+		maxReadBytes:  maxReadBytes,
+		maxRanges:     maxRanges,
+		parallelReads: parallelReads,
+		subs:          make(chan readSubmission, maxParallel),
+		cmps:          make(chan stateio.Completion, maxParallel),
+		cancel:        cancel,
+		kinds:         make([]stateio.ReadKind, maxParallel),
 	}
 	r.size.Store(-1)
 	r.workers.Add(maxParallel)
@@ -281,9 +289,10 @@ func (r *Reader) MaxParallel() int {
 }
 
 // ParallelReads implements stateio.ParallelAsyncReader.ParallelReads: each of
-// r's workers makes its reads, a GET each, on a connection of its own.
+// r's workers makes its reads, a GET each, on a connection of its own, of
+// which r says parallelReads are served at the rate of one alone.
 func (r *Reader) ParallelReads() int {
-	return cap(r.subs)
+	return r.parallelReads
 }
 
 // SetReadKind implements stateio.KindAsyncReader.SetReadKind.

@@ -429,6 +429,33 @@ func TestBackgroundBudgetGapBytes(t *testing.T) {
 	}
 }
 
+// TestBackgroundBudgetGapBytesTypicalFirstByte checks that where reads say
+// their times to a first byte and to transfer, the gaps read through are as
+// long as the longest read transfers in the median of the last reads' times to
+// a first byte, not the least: a read of the pages past a gap waits as long as
+// reads meet the pages file, its load included.
+func TestBackgroundBudgetGapBytesTypicalFirstByte(t *testing.T) {
+	var b aplBackgroundBudget
+	b.init(0, testBudgetRead, testBudgetMax, 0)
+	ms := time.Millisecond
+	if got := b.gapBytes(); got != 0 {
+		t.Errorf("gapBytes() before any read completed = %d, want 0", got)
+	}
+	// A full-size read transfers its bytes in 64 ms after 10 ms to its first
+	// byte; short reads take 10, 40 and 50 ms to theirs.
+	b.readTimed(testBudgetRead, 10*ms, 64*ms)
+	b.readCompleted(int64(74*ms), testBudgetRead, 0, aplReadFullBackground, testBudgetRead, 0)
+	for _, firstByte := range []time.Duration{40 * ms, 50 * ms} {
+		b.readTimed(hostarch.PageSize, firstByte, ms/10)
+		b.readCompleted(int64(100*ms), hostarch.PageSize, int64(100*ms-firstByte), aplReadBackground, hostarch.PageSize, 0)
+	}
+	// The median first byte, 40 ms, at the full-size read's rate: 40/64 of
+	// it.
+	if got, want := b.gapBytes(), hostarch.PageRoundDown(uint64(testBudgetRead*40/64)); got != want {
+		t.Errorf("gapBytes() = %d, want %d", got, want)
+	}
+}
+
 // startParallelReads returns a budget for a pages file that serves reads
 // reads at once, as many as loading may have in flight, so that no probe
 // raises the budget above them, whose first reads, all issued at once, took
@@ -487,8 +514,8 @@ var testJitter = []time.Duration{
 // TestBackgroundBudgetParallelReadsJitter checks that awaited reads whose
 // latency varies by far more than aplQueueDelay, as much with the floor's
 // reads in flight as without them, keep the floor: the first judgement drains
-// the reads in flight to measure awaited reads alone, after which the floor
-// returns and stays. One awaited read 2 ms slower than the quickest dropped it
+// the reads in flight down to the bulk load's to measure awaited reads alone,
+// after which the floor returns and stays. One awaited read 2 ms slower than the quickest dropped it
 // for good before: restoring 3.25 GB from an S3-like store, loading then kept
 // one 16 MiB read in flight and took 35-48 s rather than ~17.
 func TestBackgroundBudgetParallelReadsJitter(t *testing.T) {
@@ -500,8 +527,8 @@ func TestBackgroundBudgetParallelReadsJitter(t *testing.T) {
 	inflight := func() uint64 { return min(b.bytes, reads*testBudgetRead) }
 	// The first judgement finds no awaited read alone, and drains.
 	testAwaited(b, &now, testJitter, inflight, aplAwaitedSamples, nil)
-	if !b.draining || b.floor != 0 || b.bytes != testBudgetRead || b.drops != 0 {
-		t.Fatalf("after %d awaited reads with the floor in flight: draining %t, floor %d, budget %d, %d drops; want a drain to one read", aplAwaitedSamples, b.draining, b.floor, b.bytes, b.drops)
+	if !b.draining || b.floor != 0 || b.bytes != b.bulkReads()*testBudgetRead || b.drops != 0 {
+		t.Fatalf("after %d awaited reads with the floor in flight: draining %t, floor %d, budget %d, %d drops; want a drain to the bulk load's %d reads", aplAwaitedSamples, b.draining, b.floor, b.bytes, b.drops, b.bulkReads())
 	}
 	// The drain ends once enough awaited reads were issued alone.
 	testAwaited(b, &now, testJitter, inflight, aplAwaitedSamples, nil)
@@ -518,10 +545,9 @@ func TestBackgroundBudgetParallelReadsJitter(t *testing.T) {
 
 // TestBackgroundBudgetParallelReadsSlowAwaited checks that awaited reads that
 // the floor's reads slow by more than aplAwaitedSlowdown at the median halve
-// the floor at each judgement, down to one read; that the floor then grows by
-// one read at each judgement while too few awaited reads are issued with
-// background reads in flight to judge it by; and that it halves again once they
-// are slowed.
+// the floor at each judgement, down to the bulk load's reads (bulkReads) and
+// never below them; and that the floor grows by one read at each judgement
+// once they are slowed by less.
 func TestBackgroundBudgetParallelReadsSlowAwaited(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
@@ -543,42 +569,35 @@ func TestBackgroundBudgetParallelReadsSlowAwaited(t *testing.T) {
 		}
 		return testBudgetRead
 	}
-	for _, want := range []uint64{7, 3, 1} {
+	bulk := b.bulkReads()
+	for _, want := range []uint64{7, bulk} {
 		testAwaited(b, &now, slowed, inflight, aplAwaitedSamples, nil)
 		if b.floor != want || b.floorReads != want {
 			t.Fatalf("floor %d (%d allowed), want %d", b.floor, b.floorReads, want)
 		}
 	}
-	// One read alone: nothing to judge the floor by, which grows by one
-	// read; with two, awaited reads are slowed again, and it halves.
-	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
-	if b.floor != 2 {
-		t.Fatalf("floor %d after %d awaited reads alone, want 2", b.floor, aplAwaitedSamples)
+	// Awaited reads issued with the bulk load's reads in flight count as
+	// alone: they judge nothing, and the floor grows by a read; slowed by it
+	// again, it falls back to the bulk load's reads, and never below.
+	least := b.floor
+	testAwaited(b, &now, slowed, inflight, 4*aplAwaitedSamples, func() bool { least = min(least, b.floor); return false })
+	if least != bulk {
+		t.Fatalf("floor as low as %d while awaited reads were slowed, want the bulk load's %d", least, bulk)
 	}
-	testAwaited(b, &now, slowed, inflight, aplAwaitedSamples, nil)
-	if b.floor != 1 {
-		t.Fatalf("floor %d after %d awaited reads slowed by 2 reads in flight, want 1", b.floor, aplAwaitedSamples)
-	}
-	// Until the hold that cut ends, judgements of awaited reads alone keep it
-	// at one read.
-	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
-	if b.floor != 1 || now >= b.heldUntil {
-		t.Fatalf("floor %d during the hold (until %v, now %v), want 1", b.floor, time.Duration(b.heldUntil), time.Duration(now))
-	}
-	now = b.heldUntil
+	now = max(now, b.heldUntil)
 	// Awaited reads 20% slower than alone, plus aplQueueDelay, let it grow
 	// by one read at each judgement.
 	within := []time.Duration{242 * time.Millisecond}
-	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
-	for want := uint64(3); want <= reads; want++ {
-		testAwaited(b, &now, within, inflight, aplAwaitedSamples, nil)
-		if b.floor != want {
-			t.Fatalf("floor %d, want %d", b.floor, want)
+	prev := b.floorReads
+	for i := 0; b.floor < reads; i++ {
+		if i == 2*reads {
+			t.Fatalf("floor %d after %d judgements of awaited reads within aplAwaitedSlowdown, want %d (%v)", b.floor, i, reads, b)
 		}
-	}
-	testAwaited(b, &now, within, inflight, aplAwaitedSamples, nil)
-	if b.floor != reads || b.drains != 1 {
-		t.Errorf("floor %d, %d drains; want %d reads and one drain", b.floor, b.drains, reads)
+		testAwaited(b, &now, within, inflight, aplAwaitedSamples, nil)
+		if b.floorReads > prev+1 {
+			t.Fatalf("floor grown from %d to %d by a judgement, want a read at a time", prev, b.floorReads)
+		}
+		prev = b.floorReads
 	}
 }
 
@@ -627,7 +646,7 @@ func TestBackgroundBudgetParallelReadsKnee(t *testing.T) {
 }
 
 // TestBackgroundBudgetParallelReadsQuiet checks that the floor that awaited
-// reads lowered grows for want of awaited reads only once none completed for
+// reads lowered, to the bulk load's reads at the least, grows for want of awaited reads only once none completed for
 // aplAwaitedSamples minimum latencies of a background read, and by one read
 // each minimum latency from then on.
 func TestBackgroundBudgetParallelReadsQuiet(t *testing.T) {
@@ -640,27 +659,28 @@ func TestBackgroundBudgetParallelReadsQuiet(t *testing.T) {
 		b.solo[i] = 100 * time.Millisecond
 	}
 	testAwaited(b, &now, []time.Duration{500 * time.Millisecond}, func() uint64 { return b.floor * testBudgetRead }, aplAwaitedSamples, nil)
-	if b.floor != 1 {
-		t.Fatalf("floor %d after awaited reads 5 times slower than alone, want 1", b.floor)
+	bulk := b.bulkReads()
+	if b.floor != bulk {
+		t.Fatalf("floor %d after awaited reads 5 times slower than alone, want the bulk load's %d", b.floor, bulk)
 	}
 	start := now
 	for ; now < start+int64((aplAwaitedSamples-1)*b.minLatency); now += int64(aplBandwidthWindow) {
 		b.update(now)
 	}
-	if b.floor != 1 {
-		t.Fatalf("floor %d after %d minimum latencies (%v) without awaited reads, want 1", b.floor, aplAwaitedSamples-1, b.minLatency)
+	if b.floor != bulk {
+		t.Fatalf("floor %d after %d minimum latencies (%v) without awaited reads, want %d", b.floor, aplAwaitedSamples-1, b.minLatency, bulk)
 	}
 	for ; now < start+int64((aplAwaitedSamples+3)*b.minLatency+b.minLatency/2); now += int64(aplBandwidthWindow) {
 		b.update(now)
 	}
-	if want := uint64(1 + 4); b.floor != want {
+	if want := bulk + 4; b.floor != want {
 		t.Errorf("floor %d after %d.5 minimum latencies (%v) without awaited reads, want %d", b.floor, aplAwaitedSamples+3, b.minLatency, want)
 	}
 }
 
 // TestBackgroundBudgetParallelReadsBetweenRequests checks that awaited reads
 // that come a few minimum latencies apart, as an application's requests'
-// page faults do, keep the floor that they halved: no quiet period between
+// page faults do, keep the floor that they cut: no quiet period between
 // them raises it.
 func TestBackgroundBudgetParallelReadsBetweenRequests(t *testing.T) {
 	const reads = 15
@@ -672,30 +692,30 @@ func TestBackgroundBudgetParallelReadsBetweenRequests(t *testing.T) {
 	}
 	inflight := func() uint64 { return max(b.floor, 1) * testBudgetRead }
 	// Awaited reads with the floor's reads in flight take 120 ms, four times
-	// as long as alone: the floor falls to two reads, then one.
+	// as long as alone: the floor falls to the bulk load's reads.
 	slowed := []time.Duration{120 * time.Millisecond}
-	for _, want := range []uint64{2, 1} {
-		testAwaited(b, &now, slowed, inflight, aplAwaitedSamples, nil)
-		if b.floor != want {
-			t.Fatalf("floor %d, want %d", b.floor, want)
-		}
+	bulk := b.bulkReads()
+	testAwaited(b, &now, slowed, inflight, aplAwaitedSamples, nil)
+	if b.floor != bulk {
+		t.Fatalf("floor %d, want the bulk load's %d", b.floor, bulk)
 	}
 	// Requests' awaited reads, each after a pause of three minimum latencies:
-	// the floor stays within two reads, judged up and halved again.
+	// the floor stays within a read of the bulk load's, judged up and cut
+	// again.
 	most := b.floor
 	for i := 0; i < 10*aplAwaitedSamples; i++ {
 		for end := now + int64(3*b.minLatency); now < end; now += int64(aplBandwidthWindow) {
 			b.update(now)
 		}
 		latency := []time.Duration{30 * time.Millisecond}
-		if b.floor > 1 {
+		if b.floor > bulk {
 			latency = slowed
 		}
 		testAwaited(b, &now, latency, inflight, 1, nil)
 		most = max(most, b.floor)
 	}
-	if most > 2 {
-		t.Errorf("floor as high as %d between requests' awaited reads, want at most 2 (%v)", most, b)
+	if most > bulk+1 {
+		t.Errorf("floor as high as %d between requests' awaited reads, want at most %d (%v)", most, bulk+1, b)
 	}
 }
 
@@ -704,7 +724,8 @@ func TestBackgroundBudgetParallelReadsBetweenRequests(t *testing.T) {
 // by them, are measured again once an awaited read issued with no other in
 // flight is quicker than they were by more than aplAwaitedSlowdown, after the
 // backoff of the drain that measured them; and that the floor is then judged
-// by awaited reads issued one at a time, which its reads slowed.
+// by awaited reads issued one at a time, which its reads slowed, down to the
+// bulk load's reads.
 func TestBackgroundBudgetParallelReadsBurst(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
@@ -741,8 +762,8 @@ func TestBackgroundBudgetParallelReadsBurst(t *testing.T) {
 		t.Fatalf("after awaited reads one at a time alone: draining %t, floor %d; want the floor of %d reads back", b.draining, b.floor, reads)
 	}
 	testAwaited(b, &now, slowed, inflight, aplAwaitedSamples, nil)
-	if b.floor != 1 {
-		t.Errorf("floor %d after awaited reads one at a time four times as slow as alone, want 1 (%v)", b.floor, b)
+	if bulk := b.bulkReads(); b.floor != bulk {
+		t.Errorf("floor %d after awaited reads one at a time four times as slow as alone, want the bulk load's %d (%v)", b.floor, bulk, b)
 	}
 }
 
@@ -754,6 +775,7 @@ func TestBackgroundBudgetParallelReadsCut(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
 	now := b.windowStart
+	bulk := b.bulkReads()
 	// Awaited reads of a page are judged less a page at the rate of a
 	// full-size read: 15 ms here, with 40 ms the quickest read.
 	b.quickest = 40 * time.Millisecond
@@ -763,27 +785,33 @@ func TestBackgroundBudgetParallelReadsCut(t *testing.T) {
 	}
 	inflight := func() uint64 { return max(b.floor, 1) * testBudgetRead }
 	// 15 reads in flight slow awaited reads to 120 ms, 105 ms judged: to
-	// 1 + 0.25 * 14 / 3.1 reads.
+	// 1 + 0.25 * 14 / 3.1 reads, the bulk load's at the least.
 	testAwaited(b, &now, []time.Duration{120 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-	if b.floor != 2 || b.heldReads != reads {
-		t.Fatalf("floor %d, held at %d, after awaited reads three times as slow as alone with %d reads in flight; want 2, %d", b.floor, b.heldReads, reads, reads)
+	if b.floor != bulk || b.heldReads != reads {
+		t.Fatalf("floor %d, held at %d, after awaited reads three times as slow as alone with %d reads in flight; want %d, %d", b.floor, b.heldReads, reads, bulk, reads)
 	}
-	// Two slow them to 51 ms, 36 ms judged, 36% slower beyond aplQueueDelay:
-	// one read, held below two.
+	// Awaited reads issued with the bulk load's reads in flight count as
+	// alone, and judge nothing: the floor grows by a read.
+	alone := []time.Duration{40 * time.Millisecond}
+	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
+	if b.floor != bulk+1 {
+		t.Fatalf("floor %d after awaited reads alone, want %d", b.floor, bulk+1)
+	}
+	// A read more than the bulk load's slows them to 51 ms, 36 ms judged, 36%
+	// slower beyond aplQueueDelay: back to the bulk load's, held below.
 	testAwaited(b, &now, []time.Duration{51 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-	if b.floor != 1 || b.heldReads != 2 || b.heldUntil == math.MaxInt64 {
-		t.Fatalf("floor %d, held at %d until %v, after awaited reads 36%% slower with 2 reads in flight; want 1, 2, for a while", b.floor, b.heldReads, time.Duration(b.heldUntil))
+	if b.floor != bulk || b.heldReads != bulk+1 || b.heldUntil == math.MaxInt64 {
+		t.Fatalf("floor %d, held at %d until %v, after awaited reads 36%% slower with %d reads in flight; want %d, %d, for a while", b.floor, b.heldReads, time.Duration(b.heldUntil), bulk+1, bulk, bulk+1)
 	}
 	first := time.Duration(b.heldUntil - now)
-	alone := []time.Duration{40 * time.Millisecond}
-	testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != 1 })
+	testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != bulk })
 	if now < b.heldUntil {
 		t.Fatalf("floor %d at %v, before the hold's end at %v", b.floor, time.Duration(now), time.Duration(b.heldUntil))
 	}
-	// Two again, as slow: one read, held twice as long.
+	// As slow again: the bulk load's, held twice as long.
 	testAwaited(b, &now, []time.Duration{51 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-	if second := time.Duration(b.heldUntil - now); b.floor != 1 || second != 2*first {
-		t.Fatalf("floor %d, held for %v after a hold of %v; want 1, twice as long", b.floor, second, first)
+	if second := time.Duration(b.heldUntil - now); b.floor != bulk || second != 2*first {
+		t.Fatalf("floor %d, held for %v after a hold of %v; want %d, twice as long", b.floor, second, first, bulk)
 	}
 	// After the hold, reads that slow awaited reads to 44 ms, 29 ms judged,
 	// within 25% of alone, are kept, and the hold is no more: the floor
@@ -791,8 +819,8 @@ func TestBackgroundBudgetParallelReadsCut(t *testing.T) {
 	now = b.heldUntil
 	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
 	testAwaited(b, &now, []time.Duration{44 * time.Millisecond}, inflight, 3*aplAwaitedSamples, nil)
-	if b.floor != 5 || b.heldReads != 0 {
-		t.Errorf("floor %d, held at %d, after judgements that kept it; want 5, none (%v)", b.floor, b.heldReads, b)
+	if want := bulk + 4; b.floor != want || b.heldReads != 0 {
+		t.Errorf("floor %d, held at %d, after judgements that kept it; want %d, none (%v)", b.floor, b.heldReads, want, b)
 	}
 }
 
@@ -805,6 +833,7 @@ func TestBackgroundBudgetParallelReadsSlowedTwice(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
 	now := b.windowStart
+	bulk := b.bulkReads()
 	b.quickest = 40 * time.Millisecond
 	b.soloCount = aplAwaitedSamples
 	for i := range b.solo {
@@ -812,22 +841,23 @@ func TestBackgroundBudgetParallelReadsSlowedTwice(t *testing.T) {
 	}
 	inflight := func() uint64 { return max(b.floor, 1) * testBudgetRead }
 	testAwaited(b, &now, []time.Duration{120 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-	// Two slow them to 64 ms, 49 ms judged, 88% slower: one read, held below
-	// two for good.
-	testAwaited(b, &now, []time.Duration{64 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-	if b.floor != 1 || b.heldReads != 2 || b.heldUntil != math.MaxInt64 {
-		t.Fatalf("floor %d, held at %d until %v, after awaited reads 88%% slower with 2 reads in flight; want 1, 2, for good", b.floor, b.heldReads, time.Duration(b.heldUntil))
-	}
 	alone := []time.Duration{40 * time.Millisecond}
-	if n := testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != 1 }); n != 1000 {
-		t.Fatalf("floor %d after %d awaited reads alone, want 1", b.floor, n)
+	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
+	// A read more than the bulk load's slows them to 64 ms, 49 ms judged, 88%
+	// slower: the bulk load's, held below a read more for good.
+	testAwaited(b, &now, []time.Duration{64 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
+	if b.floor != bulk || b.heldReads != bulk+1 || b.heldUntil != math.MaxInt64 {
+		t.Fatalf("floor %d, held at %d until %v, after awaited reads 88%% slower with %d reads in flight; want %d, %d, for good", b.floor, b.heldReads, time.Duration(b.heldUntil), bulk+1, bulk, bulk+1)
+	}
+	if n := testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != bulk }); n != 1000 {
+		t.Fatalf("floor %d after %d awaited reads alone, want %d", b.floor, n, bulk)
 	}
 	// A pause in awaited reads grows it again.
 	for start := now; now < start+int64((aplAwaitedSamples+2)*b.minLatency); now += int64(aplBandwidthWindow) {
 		b.update(now)
 	}
-	if b.floor < 2 {
-		t.Errorf("floor %d after %d minimum latencies without awaited reads, want 2 or more", b.floor, aplAwaitedSamples+2)
+	if b.floor <= bulk {
+		t.Errorf("floor %d after %d minimum latencies without awaited reads, want more than %d", b.floor, aplAwaitedSamples+2, bulk)
 	}
 }
 
@@ -1056,6 +1086,7 @@ func TestBackgroundBudgetParallelReadsHoldBackoff(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
 	now := b.windowStart
+	bulk := b.bulkReads()
 	first := aplBandwidthWindows * b.minLatency
 	b.quickest = 40 * time.Millisecond
 	b.soloCount = aplAwaitedSamples
@@ -1063,20 +1094,21 @@ func TestBackgroundBudgetParallelReadsHoldBackoff(t *testing.T) {
 		b.solo[i] = 25 * time.Millisecond
 	}
 	inflight := func() uint64 { return max(b.floor, 1) * testBudgetRead }
-	// As in TestBackgroundBudgetParallelReadsCut: 15 reads cut to 2, then 2
-	// to one, and, once each hold is over and the floor grows back to 2, to
-	// one again.
+	// As in TestBackgroundBudgetParallelReadsCut: 15 reads cut to the bulk
+	// load's, grown by a read, cut back to the bulk load's, and, once each
+	// hold is over and the floor grows back, cut again.
 	testAwaited(b, &now, []time.Duration{120 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
 	alone := []time.Duration{40 * time.Millisecond}
+	testAwaited(b, &now, alone, inflight, aplAwaitedSamples, nil)
 	for i, want := range []time.Duration{2, 4, 8, 16, 16, 16} {
 		testAwaited(b, &now, []time.Duration{51 * time.Millisecond}, inflight, aplAwaitedSamples, nil)
-		if hold := time.Duration(b.heldUntil - now); b.floor != 1 || hold != want*first {
-			t.Fatalf("cut %d: floor %d, held for %v; want 1, %v", i+2, b.floor, hold, want*first)
+		if hold := time.Duration(b.heldUntil - now); b.floor != bulk || hold != want*first {
+			t.Fatalf("cut %d: floor %d, held for %v; want %d, %v", i+2, b.floor, hold, bulk, want*first)
 		}
 		now = b.heldUntil
-		testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != 1 })
-		if b.floor != 2 {
-			t.Fatalf("floor %d after the hold, want 2", b.floor)
+		testAwaited(b, &now, alone, inflight, 1000, func() bool { return b.floor != bulk })
+		if b.floor != bulk+1 {
+			t.Fatalf("floor %d after the hold, want %d", b.floor, bulk+1)
 		}
 	}
 }

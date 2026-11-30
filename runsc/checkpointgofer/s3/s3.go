@@ -84,6 +84,19 @@ const (
 	contentType = "application/octet-stream"
 )
 
+// pagesFileReadWorkers returns the number of reads that a reader of a pages
+// file serves at once, where parallel is the number it says it serves at the
+// rate of one alone (FileServerOptions.PagesFileReadParallel): twice as many.
+// Reads of a few pages, awaited ones and those of a hot set scattered across a
+// layer, go at the rate that the reads in flight and the store's latency
+// allow, not its bandwidth; the loader keeps as many full-size reads in flight
+// as the reader says it serves, and short reads take the rest, so that a hot
+// set of many small ranges neither waits behind the bulk load nor holds the
+// workers it needs.
+func pagesFileReadWorkers(parallel int) int {
+	return 2 * parallel
+}
+
 // retryMaxBackoff is the maximum delay between attempts of a request. It is a
 // variable for tests.
 var retryMaxBackoff = 20 * time.Second
@@ -387,7 +400,7 @@ func NewFileServer(ctx context.Context, opts *FileServerOptions) (*FileServer, e
 		}
 	}
 
-	maxConns := manifestFileMaxReadParallel + 2*miscFileMaxReadParallel + o.PagesFileReadParallel
+	maxConns := manifestFileMaxReadParallel + 2*miscFileMaxReadParallel + pagesFileReadWorkers(o.PagesFileReadParallel)
 	maxConns = max(maxConns, 2*miscFileMaxParallelParts+o.PagesFileWriteParallel)
 	cfgOpts := []func(*config.LoadOptions) error{
 		config.WithRetryer(func() aws.Retryer {
@@ -549,11 +562,12 @@ func (s *FileServer) OpenRead(path string) (stateio.AsyncReader, error) {
 		name = layerFile
 	}
 	var (
-		allowed      bool
-		maxReadBytes uint64
-		maxRanges    = 1
-		maxParallel  int
-		whileRunning bool
+		allowed       bool
+		maxReadBytes  uint64
+		maxRanges     = 1
+		maxParallel   int
+		parallelReads int
+		whileRunning  bool
 	)
 	switch name {
 	case checkpointfiles.StateFileName:
@@ -573,7 +587,8 @@ func (s *FileServer) OpenRead(path string) (stateio.AsyncReader, error) {
 		// Provision one range per page, which is the most that
 		// pgalloc.MemoryFile restore can require. Since Reader doesn't (can't)
 		// use readv, we aren't subject to UIO_MAXIOV.
-		maxReadBytes, maxParallel = s.opts.PagesFileReadBytes, s.opts.PagesFileReadParallel
+		maxReadBytes = s.opts.PagesFileReadBytes
+		maxParallel, parallelReads = pagesFileReadWorkers(s.opts.PagesFileReadParallel), s.opts.PagesFileReadParallel
 		maxRanges = int(maxReadBytes / uint64(os.Getpagesize()))
 		whileRunning = s.opts.PagesRetryWhileRunning
 	default:
@@ -590,7 +605,10 @@ func (s *FileServer) OpenRead(path string) (stateio.AsyncReader, error) {
 	}
 	obj := s.object(path)
 	log.Infof("Opening %s for reading", obj)
-	r := newReader(s.ctx, s, path, obj, s.retry, whileRunning, maxReadBytes, maxRanges, maxParallel)
+	if parallelReads == 0 {
+		parallelReads = maxParallel
+	}
+	r := newReader(s.ctx, s, path, obj, s.retry, whileRunning, maxReadBytes, maxRanges, maxParallel, parallelReads)
 	if name == checkpointfiles.PagesFileName {
 		r.served = s.served
 	}

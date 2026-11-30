@@ -274,6 +274,10 @@ const aplAwaitedSamples = 8
 // alone, at the median, beyond aplQueueDelay.
 const aplAwaitedSlowdown = 0.25
 
+// aplFirstByteSamples is the number of the last reads whose times to a first
+// byte the pages file's typical latency is taken over (typicalFirstByte).
+const aplFirstByteSamples = 16
+
 // aplProbeSamples is the number of full-size background reads issued at a
 // probed floor whose latency decides the probe.
 const aplProbeSamples = 2
@@ -351,13 +355,14 @@ type aplBackgroundBudget struct {
 	// completed is true once a read completed.
 	completed bool
 
-	// firstByte is the minimum time to a first byte of the reads whose pages
-	// file said it (stateio.Completion.FirstByte), the pages file's latency,
-	// if firstByteKnown is true. rate is the rate at which the longest of
-	// them transferred its bytes after its first, and rateBytes its bytes,
-	// if rateBytes is not 0.
-	firstByte      time.Duration
-	firstByteKnown bool
+	// firstBytes holds the times to a first byte of the last reads whose
+	// pages file said it (stateio.Completion.FirstByte), firstByteCount of
+	// them in all, in a ring indexed by firstByteCount: their median is the
+	// pages file's latency as reads meet it. rate is the rate at which the
+	// longest of them transferred its bytes after its first, and rateBytes
+	// its bytes, if rateBytes is not 0.
+	firstBytes     [aplFirstByteSamples]time.Duration
+	firstByteCount int
 	rate           float64
 	rateBytes      uint64
 
@@ -586,9 +591,8 @@ func (b *aplBackgroundBudget) readTimed(n uint64, firstByte, transfer time.Durat
 	if firstByte <= 0 {
 		return
 	}
-	if !b.firstByteKnown || firstByte < b.firstByte {
-		b.firstByte, b.firstByteKnown = firstByte, true
-	}
+	b.firstBytes[b.firstByteCount%len(b.firstBytes)] = firstByte
+	b.firstByteCount++
 	if transfer <= 0 || n < b.rateBytes {
 		return
 	}
@@ -705,9 +709,10 @@ func (b *aplBackgroundBudget) parallelAwaitedReadCompleted(now int64, n uint64, 
 	if others == 0 && (!b.soloQuickestKnown || latency < b.soloQuickest) {
 		b.soloQuickest, b.soloQuickestKnown = latency, true
 	}
-	if inflight < 2*b.minBytes {
-		// Alone, beside one full-size read at most: with the floor at one
-		// read, a short read beside it is in flight more often than not.
+	if inflight < (max(b.bulkReads(), 1)+1)*b.minBytes {
+		// Alone, beside the bulk load's reads at most (bulkReads), or one
+		// full-size read where it keeps none: with the floor at one read,
+		// a short read beside it is in flight more often than not.
 		b.alone[b.aloneCount%len(b.alone)] = latency
 		b.aloneCount++
 		b.aloneAt = now
@@ -800,7 +805,8 @@ func (b *aplBackgroundBudget) judgeFloor(now int64) {
 		b.raiseFloorReads(now)
 		return
 	}
-	if b.floorReads <= 1 {
+	least := max(b.bulkReads(), 1)
+	if b.floorReads <= least {
 		// Nothing to cut.
 		return
 	}
@@ -827,7 +833,7 @@ func (b *aplBackgroundBudget) judgeFloor(now int64) {
 		b.heldUntil = math.MaxInt64
 	}
 	b.holdBackoff = b.doubled(b.holdBackoff)
-	b.setFloorReads(now, max(min(b.floorReads/2, target), 1))
+	b.setFloorReads(now, max(min(b.floorReads/2, target), least))
 }
 
 // raiseFloorReads grows floorReads by one read at now, up to the reads the
@@ -837,6 +843,21 @@ func (b *aplBackgroundBudget) raiseFloorReads(now int64) {
 	if reads := b.floorReads + 1; reads <= b.maxFloorReads() && (reads < b.heldReads || now >= b.heldUntil) {
 		b.setFloorReads(now, reads)
 	}
+}
+
+// bulkReads returns the full-size background reads that the budget keeps in
+// flight at least, on a pages file that says it serves reads in parallel,
+// whatever awaited reads judge or a drain holds: a quarter of the reads it
+// serves at once, two at least, within them; none on another. Awaited reads
+// judged against every layer's background reads of an image cut the floor to
+// one read where a layer's alone never had: restoring a 16-layer chain from
+// an S3-like store, its base layer then loaded at one 16 MiB read in flight,
+// in 7.2 s rather than 5.
+func (b *aplBackgroundBudget) bulkReads() uint64 {
+	if b.parallelReads == 0 {
+		return 0
+	}
+	return min(max(b.parallelReads/4, 2), b.parallelReads)
 }
 
 // maxFloorReads returns the most reads that floorReads may be: the reads that
@@ -989,10 +1010,11 @@ func (b *aplBackgroundBudget) update(now int64) {
 	}
 	quietFor := int64(max(aplBandwidthWindow, b.minLatency))
 	quiet := now-b.lastAwaited >= quietFor
-	if b.drains > 0 && !b.draining && b.floorReads > b.maxFloorReads() {
+	if most := max(b.maxFloorReads(), b.bulkReads()); b.drains > 0 && !b.draining && b.floorReads > most {
 		// Once a drain had reads issued alone measure the minimum latency,
-		// the floor keeps no more reads than the bandwidth needs.
-		b.setFloorReads(now, b.maxFloorReads())
+		// the floor keeps no more reads than the bandwidth needs, and no
+		// fewer than the bulk load's.
+		b.setFloorReads(now, most)
 	}
 	if !b.draining && b.floorReads < b.maxFloorReads() && now-b.lastAwaited >= aplAwaitedSamples*quietFor && now-b.floorRaisedAt >= quietFor {
 		// No awaited read to slow for aplAwaitedSamples quiet periods: the
@@ -1028,12 +1050,15 @@ func (b *aplBackgroundBudget) setBandwidthDelayProduct(now int64) {
 	default:
 		b.bdpBytes = uint64(bdp)
 	}
+	bulk := b.bulkReads()
 	if b.draining {
-		// One read, so that awaited reads are issued alone.
-		b.bytes, b.raised, b.reads = b.minBytes, false, 1
+		// As few reads as the bulk load keeps, one where it keeps none, so
+		// that awaited reads are issued alone, or beside them alone.
+		reads := max(bulk, 1)
+		b.bytes, b.raised, b.reads = min(reads*b.minBytes, b.maxBytes), false, reads
 		return
 	}
-	b.bytes = min(max(b.bdpBytes, max(b.floor, b.probe)*b.minBytes), b.maxBytes)
+	b.bytes = min(max(b.bdpBytes, max(b.floor, b.probe, bulk)*b.minBytes), b.maxBytes)
 	if b.bytes > b.bdpBytes {
 		if !b.raised {
 			b.raised, b.raisedAt = true, now
@@ -1052,8 +1077,9 @@ func (b *aplBackgroundBudget) setBandwidthDelayProduct(now int64) {
 // pages file transfers in the time a read takes to its first byte, which a
 // read of the pages past the gap would take before delivering any, its
 // bandwidth-delay product. Where reads say their first byte and transfer
-// times (stateio.Completion), it is the least time to a first byte times the
-// rate of the longest read, known from the first read's completion. Otherwise
+// times (stateio.Completion), it is their typical time to a first byte
+// (typicalFirstByte) times the rate of the longest read, known from the first
+// read's completion. Otherwise
 // it is what a full-size read delivers in the latency of the quickest read,
 // which is mostly latency if it is short, as awaited reads are; until one
 // completes in less time than a full-size read, a gap may then be as long as
@@ -1065,12 +1091,27 @@ func (b *aplBackgroundBudget) gapBytes() uint64 {
 	switch {
 	case !b.completed:
 		return 0
-	case b.firstByteKnown && b.rateBytes != 0:
-		return hostarch.PageRoundDown(min(uint64(b.rate*b.firstByte.Seconds()), b.minBytes))
+	case b.firstByteCount != 0 && b.rateBytes != 0:
+		return hostarch.PageRoundDown(min(uint64(b.rate*b.typicalFirstByte().Seconds()), b.minBytes))
 	case !b.latencyKnown || b.minLatency == 0:
 		return b.minBytes
 	}
 	return hostarch.PageRoundDown(uint64(float64(b.minBytes) * b.quickest.Seconds() / b.minLatency.Seconds()))
+}
+
+// typicalFirstByte returns the median time to a first byte of the last reads
+// that said it: what a read of the pages past a gap waits before delivering
+// any, as reads meet the pages file, its load included. The least of them, a
+// read's alone, made the gaps read through 2-3 times shorter than the reads'
+// latency: restoring a 16-layer chain from an S3-like store, its base layer's
+// reads ended at gaps of 0.8-1.6 MB and it loaded at 230-240 MB/s, against
+// 280-305 with longer reads.
+//
+// Preconditions: b.firstByteCount != 0.
+func (b *aplBackgroundBudget) typicalFirstByte() time.Duration {
+	n := min(b.firstByteCount, len(b.firstBytes))
+	samples := b.firstBytes
+	return aplMedian(samples[:n])
 }
 
 // bandwidth returns the bandwidth in bytes per second over the last

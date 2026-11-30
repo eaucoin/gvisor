@@ -134,8 +134,9 @@ func TestReadRanges(t *testing.T) {
 }
 
 // TestPagesReadParallelReads checks that a reader of the pages file says it
-// serves as many reads at once as it reads with, each on a connection of its
-// own.
+// serves as many reads at once, each at the rate of one alone, as it is asked
+// to read with, each on a connection of its own, and serves twice as many in
+// all, for short reads.
 func TestPagesReadParallelReads(t *testing.T) {
 	s := s3test.NewStore(t)
 	s.SetObject(checkpointfiles.PagesFileName, testObject(4096))
@@ -144,8 +145,8 @@ func TestPagesReadParallelReads(t *testing.T) {
 	if !ok {
 		t.Fatalf("the pages file's reader, %T, does not say how many reads it serves at once", r)
 	}
-	if got := pr.ParallelReads(); got != 12 || r.MaxParallel() != 12 {
-		t.Errorf("ParallelReads = %d, MaxParallel = %d; want 12 and 12", got, r.MaxParallel())
+	if got := pr.ParallelReads(); got != 12 || r.MaxParallel() != 24 {
+		t.Errorf("ParallelReads = %d, MaxParallel = %d; want 12 and 24", got, r.MaxParallel())
 	}
 }
 
