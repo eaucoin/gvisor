@@ -1571,6 +1571,10 @@ type AsyncPagesFileLoad struct {
 	// no other read is in flight.
 	throttled atomicbitops.Bool
 
+	// If sweepHeld is true, no read of pages without waiters outside the
+	// image's hot set starts (see AsyncPagesFileLoadOpts.HoldSweep).
+	sweepHeld atomicbitops.Bool
+
 	// wake is notified when a range is added to priority, so that the async
 	// page loader goroutine enqueues its read without waiting for an inflight
 	// read to complete, if ar implements stateio.WaitOrAsyncReader. wake is
@@ -2312,6 +2316,17 @@ type AsyncPagesFileLoadOpts struct {
 	// until AsyncPagesFileLoad.Unthrottle() is called.
 	Throttled bool
 
+	// If HoldSweep is true, reads of pages without waiters outside the
+	// image's hot set start only once AsyncPagesFileLoad.Unthrottle() is
+	// called, while the hot set's reads and awaited reads go at once, and
+	// loading does not end before then. A restore in the background holds
+	// them until the kernel is restored: on a node of a few CPUs, the reads of
+	// the whole image took them all, and the creation of the sandbox's other
+	// containers and the kernel's restore, which the sandbox's start waits
+	// for, waited for CPU behind them, for longer the more layers the image
+	// had.
+	HoldSweep bool
+
 	// If Trace is true, the async page loader logs each read as it completes,
 	// as a line beginning "Async page loading trace:": its kind, pages file
 	// offset, bytes and bytes of gaps, when it was issued and completed (Unix
@@ -2359,6 +2374,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		ar:               ar,
 		maxReadBytes:     maxReadBytes,
 		throttled:        atomicbitops.FromBool(opts.Throttled),
+		sweepHeld:        atomicbitops.FromBool(opts.HoldSweep),
 		trace:            opts.Trace,
 		discard:          discard,
 		discardSlot:      discardSlot,
@@ -2579,10 +2595,12 @@ func (apfl *AsyncPagesFileLoad) fail(reason string) {
 	apfl.lfStatus.Notify(aplLFFail)
 }
 
-// Unthrottle allows apfl to read pages without waiters at full parallelism.
-// It is idempotent.
+// Unthrottle allows apfl to read pages without waiters at full parallelism,
+// outside the image's hot set too (AsyncPagesFileLoadOpts.HoldSweep). It is
+// idempotent.
 func (apfl *AsyncPagesFileLoad) Unthrottle() {
-	if apfl.throttled.Swap(false) {
+	throttled := apfl.throttled.Swap(false)
+	if apfl.sweepHeld.Swap(false) || throttled {
 		apfl.lfStatus.Notify(aplLFPending)
 	}
 }
@@ -3762,6 +3780,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		// Fill remaining queue with reads for pages with no waiters.
 		throttled := apfl.throttled.Load()
+		sweepHeld := apfl.sweepHeld.Load()
 		if apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
@@ -3780,9 +3799,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 				// The image's hot set first, then the rest of each layer's
 				// pages, which hold at most half of the image's budget
 				// while any layer's part of the hot set has reads left to
-				// issue.
+				// issue, and none while the sweep is held.
 				full := apfl.enqueuePrefetchLocked(amfl)
-				for !full && amfl.sweepIndex < len(amfl.sweep) {
+				for !full && !sweepHeld && amfl.sweepIndex < len(amfl.sweep) {
 					e := &amfl.sweep[amfl.sweepIndex]
 					ulseg := amfl.unloaded.LowerBoundSegment(max(e.Start, amfl.sweepNext))
 					for ulseg.Ok() && ulseg.Start() < e.End {
@@ -3837,10 +3856,12 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.enqueueCurOp()
 		}
 
-		if apfl.qavail == maxParallel && apfl.img.held(apfl) {
+		if apfl.qavail == maxParallel && (sweepHeld || apfl.img.held(apfl)) {
 			// The image holds the pages left to read until other layers'
 			// reads make room for them, or the plan lets them be read; it
-			// notifies aplLFPending then.
+			// notifies aplLFPending then, as Unthrottle does, which ends the
+			// sweep's hold. Loading does not end meanwhile, with pages of the
+			// sweep left to read.
 			if ev := apfl.lfStatus.WaitFor(aplLFPending | aplLFFail); ev&aplLFPending != 0 {
 				apfl.lfStatus.Ack(aplLFPending)
 			}

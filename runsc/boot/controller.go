@@ -484,9 +484,14 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// Not throttled, unlike upstream's background restore: the fork's
 		// loader bounds its background reads by a budget that leaves a slot
 		// to awaited reads, and its slow start measures the pages file from
-		// the first reads, which a throttle phase would serialize.
+		// the first reads, which a throttle phase would serialize. A
+		// background restore holds the reads of the pages outside the hot
+		// set until the kernel is restored (restorer.restore unthrottles
+		// them), so that the restore and the creation of the sandbox's other
+		// containers do not wait for CPU behind them.
 		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(image, pagesFiles, cm.restorer.mainMF, prefetch, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{
-			Trace: cm.l.root.conf.AsyncLoadTrace == config.AsyncLoadTraceAll,
+			HoldSweep: o.Background,
+			Trace:     cm.l.root.conf.AsyncLoadTrace == config.AsyncLoadTraceAll,
 		}) // transfers ownership
 		pagesFiles = nil
 		timer.Reached("created async MF loader")

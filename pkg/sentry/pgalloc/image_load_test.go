@@ -52,14 +52,22 @@ func twoLayerImage(t *testing.T, n uint64, top func(i uint64) bool) (*imageTestF
 // returns the MemoryFile without waiting for loading to complete.
 func loadImageAsOne(t *testing.T, ti *testImage, prefetch PrefetchPolicy, readers ...stateio.AsyncReader) *MemoryFile {
 	t.Helper()
+	f, _ := loadImageLayers(t, ti, prefetch, AsyncPagesFileLoadOpts{}, readers...)
+	return f
+}
+
+// loadImageLayers is loadImageAsOne with the options apflOpts for each layer's
+// loader, whose Image it sets. It returns the loaders too.
+func loadImageLayers(t *testing.T, ti *testImage, prefetch PrefetchPolicy, apflOpts AsyncPagesFileLoadOpts, readers ...stateio.AsyncReader) (*MemoryFile, []*AsyncPagesFileLoad) {
+	t.Helper()
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	img := NewAsyncImageLoad()
+	apflOpts.Image = NewAsyncImageLoad()
 	opts := LoadOpts{Image: ti.img.Proto, WorkingSet: true, Prefetch: prefetch}
 	for i, ar := range readers {
 		done := make(chan struct{})
 		// A load that fails fails the waits for its pages, which the tests
 		// check.
-		apfl, err := StartAsyncPagesFileLoad(ar, func(error) { close(done) }, nil, AsyncPagesFileLoadOpts{Image: img})
+		apfl, err := StartAsyncPagesFileLoad(ar, func(error) { close(done) }, nil, apflOpts)
 		if err != nil {
 			t.Fatalf("StartAsyncPagesFileLoad: %v", err)
 		}
@@ -67,6 +75,7 @@ func loadImageAsOne(t *testing.T, ti *testImage, prefetch PrefetchPolicy, reader
 			if r, ok := ar.(*testPagesFile); ok {
 				r.finish()
 			}
+			apfl.Unthrottle()
 			apfl.MemoryFilesDone()
 			select {
 			case <-done:
@@ -82,7 +91,7 @@ func loadImageAsOne(t *testing.T, ti *testImage, prefetch PrefetchPolicy, reader
 	for _, apfl := range opts.PagesFiles {
 		apfl.MemoryFilesDone()
 	}
-	return f
+	return f, opts.PagesFiles
 }
 
 // waitLoaded waits until f has loaded every page.
@@ -276,6 +285,91 @@ func TestAsyncImageLoadHotSetFirst(t *testing.T) {
 	if lastSet > firstOther {
 		t.Errorf("the parent read a page outside its working set before the last of the set's: want the set first")
 	}
+}
+
+// TestAsyncImageLoadHoldSweep checks that a load that holds the sweep
+// (AsyncPagesFileLoadOpts.HoldSweep) reads the image's hot set and the pages
+// awaited, and no other page, until it is unthrottled, then every page: a
+// background restore so holds the reads of the whole image until its kernel is
+// restored. Before, the sweep read every page from the start, and took the
+// CPUs of a node of a few that the creation of the sandbox's other containers
+// and the kernel's restore waited for.
+func TestAsyncImageLoadHoldSweep(t *testing.T) {
+	const n = 4096
+	tf, ti := twoLayerImage(t, n, func(i uint64) bool { return i < n/2 })
+	// The working set: 12 pages of the parent's, 512 KiB apart, farther than
+	// the store's bandwidth-delay product of 64 KB, so that its reads read
+	// no page between them.
+	setOff := uint64(n/2) * page
+	var set []memmap.FileRange
+	for i := uint64(0); i < 12; i++ {
+		start := tf.fr.Start + setOff + i*(512<<10)
+		set = append(set, memmap.FileRange{Start: start, End: start + page})
+	}
+	ti.img.Proto = proto.Clone(ti.img.Proto).(*pgallocpb.ImageProto)
+	ti.img.Proto.WorkingSet = workingSetOf(64*kib, set...)
+	opts := testPagesFileOpts{
+		maxReadBytes:  256 << 10,
+		maxRanges:     64,
+		maxParallel:   8,
+		channels:      8,
+		bandwidth:     64 << 20,
+		latency:       time.Millisecond,
+		parallelReads: 4,
+		timed:         true,
+	}
+	top := newTestPagesFile(t, ti.layers[0], opts)
+	parent := newTestPagesFile(t, ti.layers[1], opts)
+	restored, apfls := loadImageLayers(t, ti, PrefetchAuto, AsyncPagesFileLoadOpts{HoldSweep: true}, top, parent)
+	t.Cleanup(func() { releaseAll(t, restored) })
+
+	// The parent's pages file holds every page of the image it was saved as,
+	// in MemoryFile order.
+	inSet := func(rd testRead) bool {
+		for _, fr := range set {
+			off := fr.Start - tf.fr.Start
+			if uint64(rd.off) < off+fr.Length() && off < uint64(rd.off)+rd.len {
+				return true
+			}
+		}
+		return false
+	}
+	// A page of the top layer, which a fault awaits meanwhile.
+	awaited := memmap.FileRange{Start: tf.fr.Start + 7*page, End: tf.fr.Start + 8*page}
+	if err := receive(t, awaitAsync(restored, awaited), "an awaited page"); err != nil {
+		t.Fatalf("MapInternal: %v", err)
+	}
+	// Until the load is unthrottled, the parent reads the set alone, and the
+	// top layer the awaited page alone, however long it waits.
+	time.Sleep(200 * time.Millisecond)
+	hot, other := 0, 0
+	for _, rd := range parent.readsSnapshot() {
+		if inSet(rd) {
+			hot++
+		} else {
+			other++
+		}
+	}
+	if hot == 0 || other != 0 {
+		t.Errorf("the parent read %d times its working set and %d times other pages before the load was unthrottled, want some and none", hot, other)
+	}
+	other = 0
+	for _, rd := range top.readsSnapshot() {
+		if off := awaited.Start - tf.fr.Start; uint64(rd.off) >= off+page || off >= uint64(rd.off)+rd.len {
+			other++
+		}
+	}
+	if other != 0 {
+		t.Errorf("the top layer read %d times other pages than the awaited one before the load was unthrottled, want none", other)
+	}
+	if !restored.IsAsyncLoading() {
+		t.Errorf("loading ended before the load was unthrottled, with pages left to read")
+	}
+	for _, apfl := range apfls {
+		apfl.Unthrottle()
+	}
+	waitLoaded(t, restored)
+	checkSameContents(t, restored, tf.f, tf.fr)
 }
 
 // TestAsyncLoadHotReadsLoadBetween checks that a read of the hot set that
