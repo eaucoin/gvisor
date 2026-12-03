@@ -101,24 +101,25 @@ func TestCheckpointJSON(t *testing.T) {
 	}
 
 	b, err = json.Marshal(&CoW{
-		PreArm:             Duration(3 * time.Millisecond),
-		PreArmSteps:        4,
-		PreArmLongestStep:  Duration(time.Millisecond),
-		Freeze:             Duration(2 * time.Millisecond),
-		Copy:               Duration(40 * time.Millisecond),
-		Captures:           5,
-		CapturedBytes:      20480,
-		StagingWaits:       1,
-		StagingWaited:      Duration(time.Millisecond),
-		StagingLongestWait: Duration(time.Millisecond),
-		StagingPeakBytes:   16384,
-		Release:            &CoWRelease{Aborted: true, ResumedAfterAbort: Millis(500 * time.Microsecond)},
+		PreArm:                 Duration(3 * time.Millisecond),
+		PreArmSteps:            4,
+		PreArmLongestStep:      Duration(time.Millisecond),
+		Freeze:                 Duration(2 * time.Millisecond),
+		Copy:                   Duration(40 * time.Millisecond),
+		Captures:               5,
+		CapturedBytes:          20480,
+		StagingWaits:           1,
+		StagingWaited:          Duration(time.Millisecond),
+		StagingLongestWait:     Duration(time.Millisecond),
+		StagingPeakBytes:       16384,
+		StagingReserveCaptures: 2,
+		Release:                &CoWRelease{Aborted: true, ResumedAfterAbort: Millis(500 * time.Microsecond)},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := `{"fallback":"","pre_arm_ms":3,"pre_arm_steps":4,"pre_arm_longest_step_ms":1,"freeze_ms":2,"copy_ms":40,` +
-		`"captures":5,"captured_bytes":20480,"staging_waits":1,"staging_waited_ms":1,"staging_longest_wait_ms":1,"staging_peak_bytes":16384,` +
+		`"captures":5,"captured_bytes":20480,"staging_waits":1,"staging_waited_ms":1,"staging_longest_wait_ms":1,"staging_peak_bytes":16384,"staging_reserve_captures":2,` +
 		`"release":{"aborted":true,"resumed_after_abort_ms":0.5}}`; string(b) != want {
 		t.Errorf("Marshal = %s\nwant %s", b, want)
 	}
