@@ -181,6 +181,9 @@ func (opts *SaveOpts) Close() error {
 
 // Save saves the system state.
 func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Watchdog) error {
+	// A copy-on-write save still writing its pages in the background ends
+	// first.
+	k.WaitCoWSave()
 	t, err := CPUTime()
 	if err != nil {
 		log.Warningf("Error getting cpu time: %v", err)
@@ -197,6 +200,13 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Before save wall time: %s", wt.String())
 	}
 
+	cow := k.CoWSaveApplies(opts.Resume, opts.PagesMetadata, opts.PagesFile, nil /* precopy */, opts.FSSaveOpts)
+	if cow && opts.Precopy != nil {
+		// The pause of a copy-on-write save writes no memory: there is
+		// nothing for a pre-copy to take out of it.
+		log.Infof("Copy-on-write save: no pre-copy.")
+		opts.Precopy = nil
+	}
 	var precopy *kernel.Precopy
 	if opts.Precopy != nil {
 		if opts.PagesFile == nil {
@@ -221,11 +231,25 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Filesystems prepared for save while tasks run in [%s].", time.Since(prepareStart))
 	}
 
+	if cow {
+		// Arm write protection while tasks run, so that the arm at the save
+		// point covers only what they write first from now on.
+		k.PreArmCoWSave(ctx)
+	}
+
 	log.Infof("Sandbox save started, pausing all tasks.")
 	pauseStart := time.Now()
 	k.Pause()
 	k.ReceiveTaskStates()
-	defer func() {
+	w.Stop()
+	// A copy-on-write save resumes tasks at its save point, before it ends.
+	paused := true
+	unpause := func() {
+		if !paused {
+			return
+		}
+		paused = false
+		w.Start()
 		k.Unpause()
 		pause := time.Since(pauseStart)
 		log.Infof("Tasks resumed after save, paused for %v.", pause)
@@ -235,10 +259,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		if precopy != nil {
 			precopy.RecordPause(pause)
 		}
-	}()
-
-	w.Stop()
-	defer w.Start()
+	}
+	defer unpause()
+	// resumed is true once tasks resumed before the save ended.
+	resumed := false
 
 	// Supplement the metadata.
 	if opts.Metadata == nil {
@@ -288,6 +312,31 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil
+		if copying := k.TakeCoWSave(); copying != nil {
+			// A copy-on-write save writes its pages while tasks run.
+			k.BeforeResume(ctx)
+			opts.recordWorkingSetAfterResume(k)
+			resumed = true
+			unpause()
+			if opts.Autosave {
+				// A test goes on while its save writes, as a sandbox does
+				// beside a live save, so that its writes are captured before
+				// they land.
+				k.CopyCoWSaveInBackground(copying, func(err error) {
+					if err == nil {
+						return
+					}
+					log.Warningf("Copy-on-write autosave failed: %v", err)
+					if errors.Is(err, pgalloc.ErrCoWEscapes) || errors.Is(err, kernel.ErrDirtyTrackingEscapes) {
+						k.Kill(linux.WaitStatusExit(1))
+					}
+				})
+			} else {
+				copyStart := time.Now()
+				err = copying()
+				log.Infof("Copy-on-write save: pages written %v after tasks resumed.", time.Since(copyStart))
+			}
+		}
 	}
 
 	t1, _ := CPUTime()
@@ -308,9 +357,11 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// the sandbox runs on, as the save's caller expects of a failed
 		// save that waited for pages too long, so that it can save it
 		// again later.
-		k.BeforeResume(ctx)
-		if ws := opts.WorkingSetAfterResume; err == nil && opts.Resume && ws != nil && k.RecordWorkingSetAfterSave(ws.Unit, ws.Window) {
-			log.Infof("Recording the working set from the resume after the save, the sandbox holding none.")
+		if !resumed {
+			k.BeforeResume(ctx)
+			if err == nil && opts.Resume {
+				opts.recordWorkingSetAfterResume(k)
+			}
 		}
 	} else {
 		// Kill the sandbox. An autosave that dirty tracking verification
@@ -323,6 +374,16 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		k.Kill(status)
 	}
 	return err
+}
+
+// recordWorkingSetAfterResume starts recording the working set of k once it
+// is resumed after a save, as opts.WorkingSetAfterResume says.
+//
+// Preconditions: k is paused.
+func (opts *SaveOpts) recordWorkingSetAfterResume(k *kernel.Kernel) {
+	if ws := opts.WorkingSetAfterResume; ws != nil && k.RecordWorkingSetAfterSave(ws.Unit, ws.Window) {
+		log.Infof("Recording the working set from the resume after the save, the sandbox holding none.")
+	}
 }
 
 // NewStatefileReader returns the statefile's metadata and a reader for it.
