@@ -92,6 +92,9 @@ const ContMgrExecuteAsync = "containerManager.ExecuteAsync"
 // ContMgrCheckpoint checkpoints a container.
 const ContMgrCheckpoint = "containerManager.Checkpoint"
 
+// ContMgrAbortRelease aborts the copy-on-write release under way.
+const ContMgrAbortRelease = "containerManager.AbortRelease"
+
 // ContMgrPortForward starts port forwarding with the sandbox.
 const ContMgrPortForward = "containerManager.PortForward"
 
