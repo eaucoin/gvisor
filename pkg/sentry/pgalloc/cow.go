@@ -65,6 +65,14 @@ type CoWOpts struct {
 	// the copier to write what is staged.
 	StagingMax uint64
 
+	// If StagingWait is not zero, a mark waits for staged bytes to be written
+	// at most StagingWait: then it captures into a reserve of
+	// cowStagingReserve bytes beyond StagingMax, and waits again only if that
+	// is full too. A write is so delayed by the staging limit for about
+	// StagingWait at most, rather than for as long as the copier takes to
+	// write what is staged.
+	StagingWait time.Duration
+
 	// If Verify is true, FreezeForCoWSave hashes every page that the save
 	// captures, and SaveTo fails if a captured page differs from its hash
 	// (ErrCoWEscapes).
@@ -78,6 +86,10 @@ type CoWOpts struct {
 // ErrCoWEscapes fails a copy-on-write save of which a page was written
 // between the save point and its capture without a mark capturing it first.
 var ErrCoWEscapes = errors.New("pages written without being captured")
+
+// cowStagingReserve is the most bytes that marks may hold captured beyond
+// CoWOpts.StagingMax, once they have waited CoWOpts.StagingWait.
+const cowStagingReserve = 8 << 20
 
 // cowSweepBytes is the most bytes that the copier captures at once, with
 // cowSave.mu locked.
@@ -176,6 +188,11 @@ type cowSave struct {
 	markWaitedLongest time.Duration
 	// +checklocks:mu
 	stagedPeak uint64
+	// reserveCaptures is how many times a mark captured into the reserve,
+	// past its wait (CoWOpts.StagingWait).
+	//
+	// +checklocks:mu
+	reserveCaptures uint64
 
 	// free holds the buffers that captured pages are all written from,
 	// for captures to reuse: the save allocates no more buffers than it
@@ -402,12 +419,32 @@ func (c *cowSave) captureLocked(fr memmap.FileRange, mark bool) {
 			break
 		}
 		if mark && c.staged != 0 && c.staged+run.Length() > c.opts.StagingMax {
-			c.markWaits++
-			waitStart := gohacks.Nanotime()
-			c.stagedCond.Wait()
-			waited += time.Duration(gohacks.Nanotime() - waitStart)
-			// The copier may have captured pages of fr meanwhile.
-			continue
+			if wait := c.opts.StagingWait; wait != 0 && waited >= wait && c.staged+hostarch.PageSize <= c.opts.StagingMax+cowStagingReserve {
+				// Past its wait, the mark captures into the reserve, as
+				// much of the run as it holds.
+				run.End = min(run.End, run.Start+hostarch.PageRoundDown(c.opts.StagingMax+cowStagingReserve-c.staged))
+				c.reserveCaptures++
+			} else {
+				c.markWaits++
+				var timer *time.Timer
+				if wait != 0 && waited < wait {
+					// Wake the mark once its wait is over, if the copier
+					// has not by then.
+					timer = time.AfterFunc(wait-waited, func() {
+						c.mu.Lock()
+						c.stagedCond.Broadcast()
+						c.mu.Unlock()
+					})
+				}
+				waitStart := gohacks.Nanotime()
+				c.stagedCond.Wait()
+				waited += time.Duration(gohacks.Nanotime() - waitStart)
+				if timer != nil {
+					timer.Stop()
+				}
+				// The copier may have captured pages of fr meanwhile.
+				continue
+			}
 		}
 		c.captureRunLocked(run, mark)
 		fr.Start = run.End
@@ -787,7 +824,7 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 	}
 
 	c.mu.Lock()
-	markCaptures, markBytes, markWaits, markWaited, markWaitedLongest, stagedPeak := c.markCaptures, c.markBytes, c.markWaits, c.markWaited, c.markWaitedLongest, c.stagedPeak
+	markCaptures, markBytes, markWaits, markWaited, markWaitedLongest, stagedPeak, reserveCaptures := c.markCaptures, c.markBytes, c.markWaits, c.markWaited, c.markWaitedLongest, c.stagedPeak, c.reserveCaptures
 	c.mu.Unlock()
 	if st := opts.Stats; st != nil {
 		st.WrittenBytes += writtenBytes
@@ -800,9 +837,10 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 		st.CoWStagingWaited += markWaited
 		st.CoWStagingLongestWait = max(st.CoWStagingLongestWait, markWaitedLongest)
 		st.CoWStagingPeakBytes = max(st.CoWStagingPeakBytes, stagedPeak)
+		st.CoWStagingReserveCaptures += reserveCaptures
 	}
-	log.Infof("MemoryFile(%p): copy-on-write save copied in %s: %d bytes written to the pages file, %d bytes in the base image, %d bytes zero, %d bytes committed; marks captured %d bytes in %d runs, waited %d times for %s, one mark %s at most, staging peak %d bytes; metadata in %s",
-		f, durCopy, writtenBytes, baseBytes, zeroBytes, committedBytes, markBytes, markCaptures, markWaits, markWaited, markWaitedLongest, stagedPeak, time.Duration(gohacks.Nanotime()-timeMetadataStart))
+	log.Infof("MemoryFile(%p): copy-on-write save copied in %s: %d bytes written to the pages file, %d bytes in the base image, %d bytes zero, %d bytes committed; marks captured %d bytes in %d runs (%d into the reserve), waited %d times for %s, one mark %s at most, staging peak %d bytes; metadata in %s",
+		f, durCopy, writtenBytes, baseBytes, zeroBytes, committedBytes, markBytes, markCaptures, reserveCaptures, markWaits, markWaited, markWaitedLongest, stagedPeak, time.Duration(gohacks.Nanotime()-timeMetadataStart))
 	return nil
 }
 

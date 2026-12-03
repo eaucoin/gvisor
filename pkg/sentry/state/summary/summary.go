@@ -113,13 +113,17 @@ type CoW struct {
 	// is how many times a write waited for the copies held to be written,
 	// StagingWaited how long in all, and StagingLongestWait how long one did
 	// at most. StagingPeakBytes is the most bytes held copied and not yet
-	// written, in one memory file.
+	// written, in one memory file, StagingMax bytes at most, unless writes
+	// that waited --cow-staging-wait captured into the reserve beyond, which
+	// they did StagingReserveCaptures times.
 	Captures           uint64   `json:"captures"`
 	CapturedBytes      uint64   `json:"captured_bytes"`
 	StagingWaits       uint64   `json:"staging_waits"`
 	StagingWaited      Duration `json:"staging_waited_ms"`
 	StagingLongestWait Duration `json:"staging_longest_wait_ms"`
 	StagingPeakBytes   uint64   `json:"staging_peak_bytes"`
+
+	StagingReserveCaptures uint64 `json:"staging_reserve_captures"`
 
 	// Release describes a checkpoint that did not leave the sandbox running,
 	// or is nil for one that did.
