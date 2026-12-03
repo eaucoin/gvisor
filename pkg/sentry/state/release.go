@@ -101,8 +101,9 @@ func (r *release) end() bool {
 
 // copy writes r's pages with copying, while its tasks stay paused, unless r
 // is asked to abort first: then it calls resume, and the pages are written
-// while the tasks run. It returns whether r was aborted, and copying's error.
-func (r *release) copy(copying func() error, resume func()) (bool, error) {
+// while the tasks run. It returns whether r was aborted, how long after the
+// abort was asked the tasks resumed, and copying's error.
+func (r *release) copy(copying func() error, resume func()) (bool, time.Duration, error) {
 	start := time.Now()
 	done := make(chan error, 1)
 	go func() {
@@ -119,16 +120,17 @@ func (r *release) copy(copying func() error, resume func()) (bool, error) {
 	}
 	if !r.end() {
 		log.Infof("Copy-on-write release: pages written in %v with tasks paused.", time.Since(start))
-		return false, err
+		return false, 0, err
 	}
 	resume()
 	releaseMu.Lock()
 	asked := r.asked
 	releaseMu.Unlock()
-	log.Infof("Copy-on-write release aborted: tasks resumed %v after the abort was asked, %v after the save point.", time.Since(asked), time.Since(start))
+	resumedAfterAbort := time.Since(asked)
+	log.Infof("Copy-on-write release aborted: tasks resumed %v after the abort was asked, %v after the save point.", resumedAfterAbort, time.Since(start))
 	if !copied {
 		err = <-done
 		log.Infof("Copy-on-write release aborted: pages written %v after the save point.", time.Since(start))
 	}
-	return true, err
+	return true, resumedAfterAbort, err
 }

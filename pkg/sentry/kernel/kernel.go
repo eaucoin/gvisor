@@ -1038,14 +1038,25 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			owners[mf] = &fsID
 		}
 		if cow && err == nil {
+			freezeStart := time.Now()
 			err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
-			if errors.Is(err, pgalloc.ErrCoWLoading) {
+			freeze := time.Since(freezeStart)
+			switch {
+			case errors.Is(err, pgalloc.ErrCoWLoading):
 				// The copier cannot read pages still loading, and the save
 				// point does not wait for them: this save stops the tasks
 				// until its pages are written, its waits for them bounded as
 				// any other's.
 				log.Infof("Copy-on-write save: %v; saving without copy-on-write", err)
 				cow, err = false, nil
+				if sum != nil {
+					sum.CoW = &summary.CoW{Fallback: "loading"}
+				}
+			case err == nil:
+				log.Infof("Copy-on-write save point: memory frozen and write-protected in [%s].", freeze)
+				if sum != nil {
+					sum.CoW = &summary.CoW{Freeze: summary.Duration(freeze)}
+				}
 			}
 		}
 		if cow {
@@ -1358,6 +1369,14 @@ func (k *Kernel) saveMemoryFilesWithWorkingSet(ctx context.Context, workingSet *
 	log.Infof("Memory files save took [%s].", took)
 	if sum != nil {
 		sum.Save.MemoryFiles = summary.Duration(took)
+		if c := sum.CoW; c != nil && c.Fallback == "" {
+			c.Captures = pageStats.CoWCaptures
+			c.CapturedBytes = pageStats.CoWCapturedBytes
+			c.StagingWaits = pageStats.CoWStagingWaits
+			c.StagingWaited = summary.Duration(pageStats.CoWStagingWaited)
+			c.StagingLongestWait = summary.Duration(pageStats.CoWStagingLongestWait)
+			c.StagingPeakBytes = pageStats.CoWStagingPeakBytes
+		}
 		if pagesMetadata != nil {
 			sum.Pages = &summary.Pages{
 				WrittenBytes:         pageStats.WrittenBytes,

@@ -26,6 +26,7 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
@@ -93,16 +94,19 @@ func TestCheckpointCoWAB(t *testing.T) {
 						start := time.Now()
 						w := startABWriter(t, cowConf(t, conf, store.rate, cow, config.DirtyTrackingBreakNone), "64", fmt.Sprint(rateMiB))
 						w.gap()
-						whole, err := w.checkpoint(sandbox.CheckpointOpts{})
+						var wholeSum, deltaSum summary.Checkpoint
+						whole, err := w.checkpoint(sandbox.CheckpointOpts{Summary: &wholeSum})
 						if err != nil {
 							t.Fatalf("error checkpointing whole: %v", err)
 						}
 						wholeGap := w.gap()
-						delta, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole})
+						delta, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole, Summary: &deltaSum})
 						if err != nil {
 							t.Fatalf("error checkpointing incrementally: %v", err)
 						}
 						deltaGap := w.gap()
+						checkCoWSummary(t, "whole", &wholeSum, cow)
+						checkCoWSummary(t, "delta", &deltaSum, cow)
 						t.Logf("longest gap: whole %v, delta %v; the sandbox's pauses: %v", wholeGap, deltaGap, savePauses(t, start))
 
 						w.restore(whole, nil)
@@ -117,6 +121,26 @@ func TestCheckpointCoWAB(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// checkCoWSummary checks that the summary of a checkpoint describes its
+// copy-on-write save if cow is true, one that was not a fallback, that copied
+// its memory and held at most the default staging cap copied; and none
+// otherwise.
+func checkCoWSummary(t *testing.T, name string, sum *summary.Checkpoint, cow bool) {
+	t.Helper()
+	c := sum.CoW
+	switch {
+	case !cow && c != nil:
+		t.Errorf("%s: the summary describes a copy-on-write save: %+v", name, *c)
+	case !cow:
+	case c == nil:
+		t.Errorf("%s: the summary describes no copy-on-write save", name)
+	case c.Fallback != "" || c.Copy <= 0 || c.Freeze <= 0 || c.PreArmSteps == 0 || c.StagingPeakBytes > 64<<20:
+		t.Errorf("%s: copy-on-write summary %+v: want no fallback, a copy, a freeze, a pre-arm, and a staging peak of at most 64 MiB", name, *c)
+	default:
+		t.Logf("%s: copy-on-write summary %+v", name, *c)
 	}
 }
 
@@ -164,31 +188,32 @@ func bootLogSince(t *testing.T, start time.Time, phrases ...string) []string {
 // image directory, and returns the directory. If abortAfter is not negative,
 // it asks the release to abort abortAfter after it starts, and returns
 // whether the abort was taken: the release may have written its pages
-// already.
-func (w *abwriter) release(abortAfter time.Duration) (string, bool, error) {
+// already. It returns the release's summary too.
+func (w *abwriter) release(abortAfter time.Duration) (string, bool, *summary.Checkpoint, error) {
 	w.t.Helper()
 	w.images++
 	image := filepath.Join(w.dir, fmt.Sprint("image-", w.images))
 	if err := os.Mkdir(image, 0755); err != nil {
 		w.t.Fatal(err)
 	}
+	var sum summary.Checkpoint
 	done := make(chan error, 1)
 	go func() {
-		done <- w.cont.Checkpoint(w.conf, image, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone})
+		done <- w.cont.Checkpoint(w.conf, image, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone, Summary: &sum})
 	}()
 	if abortAfter < 0 {
-		return image, false, <-done
+		return image, false, &sum, <-done
 	}
 	time.Sleep(abortAfter)
 	// The release can be aborted once the sandbox begins it.
 	for {
 		err := w.cont.Sandbox.AbortRelease()
 		if err == nil {
-			return image, true, <-done
+			return image, true, &sum, <-done
 		}
 		select {
 		case err := <-done:
-			return image, false, err
+			return image, false, &sum, err
 		case <-time.After(time.Millisecond):
 		}
 	}
@@ -228,9 +253,13 @@ func TestCheckpointCoWRelease(t *testing.T) {
 					start := time.Now()
 					w := startABWriter(t, cowConf(t, conf, store.rate, test.cow, config.DirtyTrackingBreakNone), "256", "50")
 					w.gap()
-					image, aborted, err := w.release(test.abortAfter)
+					image, aborted, sum, err := w.release(test.abortAfter)
 					if err != nil {
 						t.Fatalf("error releasing: %v", err)
+					}
+					checkCoWSummary(t, "release", sum, test.cow)
+					if c := sum.CoW; test.cow && c != nil && (c.Release == nil || c.Release.Aborted != aborted || aborted != (c.Release.ResumedAfterAbort != nil)) {
+						t.Errorf("release summary %+v, aborted %t: want it to say whether it was aborted, and when it resumed if it was", c.Release, aborted)
 					}
 					if aborted {
 						t.Logf("aborted; longest gap %v; the sandbox's lines: %v", w.gap(), releaseLines(t, start))
