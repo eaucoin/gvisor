@@ -163,10 +163,11 @@ def _syscall_test(
                 tags.append("save_verify")
             elif save:
                 tags.append("save_restore")
-            if save_resume:
-                tags.append("save_resume")
             if cow:
+                # Its own tag only: the save_resume tier leaves it out.
                 tags.append("save_cow")
+            elif save_resume:
+                tags.append("save_resume")
 
     # Hash this target into one of 15 buckets. This can be used to
     # randomly split targets between different workflows.
@@ -724,7 +725,9 @@ def syscall_test(
         # Add a save-resume variant on systrap and kvm in which saves are
         # copy-on-write: the test goes on while each save writes its memory,
         # and every save checks that the memory it writes is the memory at
-        # its save point, and that dirty tracking missed no write.
+        # its save point, and that dirty tracking missed no write. Copy-on-write
+        # saves are off by default, so these run only when asked for: tagged
+        # save_cow, which no tier selects.
         for platform, platform_tags in all_platforms():
             if platform not in ["systrap", "kvm"]:
                 continue
