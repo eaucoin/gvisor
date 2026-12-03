@@ -79,7 +79,8 @@ func TestCheckpointJSON(t *testing.T) {
 		`"image":{"digest":"d","version":"v","cpu_features":"fpu,sse","layers":["l"],"memory_files":[{"layer_bytes":[4096,0]}],"files":[{"name":"pages.img","bytes":4096}]},` +
 		`"save":{"pause_ms":1.5,"prepare_save_ms":{"unsavable_mappings":1},"cpuid_ms":0,"network_pause_ms":0,"kernel_ms":2,"split_fs_ms":null,"memory_files_ms":0,"overall_ms":0,"gc_ms":null,"gc_world_stopped_ms":null,"kernel_objects":3,"kernel_bytes":null},` +
 		`"precopy":null,` +
-		`"pages":{"written_bytes":4096,"precopied_bytes":0,"base_bytes":0,"unchanged_by_hash_bytes":0,"zero_bytes":0,"extents":1}}`
+		`"pages":{"written_bytes":4096,"precopied_bytes":0,"base_bytes":0,"unchanged_by_hash_bytes":0,"zero_bytes":0,"extents":1},` +
+		`"cow":null}`
 	if string(b) != want {
 		t.Errorf("Marshal = %s\nwant %s", b, want)
 	}
@@ -96,6 +97,29 @@ func TestCheckpointJSON(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := `{"rounds":2,"bytes":8192,"ms":1,"stop":"converged","converged":true,"skipped":false}`; string(b) != want {
+		t.Errorf("Marshal = %s\nwant %s", b, want)
+	}
+
+	b, err = json.Marshal(&CoW{
+		PreArm:             Duration(3 * time.Millisecond),
+		PreArmSteps:        4,
+		PreArmLongestStep:  Duration(time.Millisecond),
+		Freeze:             Duration(2 * time.Millisecond),
+		Copy:               Duration(40 * time.Millisecond),
+		Captures:           5,
+		CapturedBytes:      20480,
+		StagingWaits:       1,
+		StagingWaited:      Duration(time.Millisecond),
+		StagingLongestWait: Duration(time.Millisecond),
+		StagingPeakBytes:   16384,
+		Release:            &CoWRelease{Aborted: true, ResumedAfterAbort: Millis(500 * time.Microsecond)},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"fallback":"","pre_arm_ms":3,"pre_arm_steps":4,"pre_arm_longest_step_ms":1,"freeze_ms":2,"copy_ms":40,` +
+		`"captures":5,"captured_bytes":20480,"staging_waits":1,"staging_waited_ms":1,"staging_longest_wait_ms":1,"staging_peak_bytes":16384,` +
+		`"release":{"aborted":true,"resumed_after_abort_ms":0.5}}`; string(b) != want {
 		t.Errorf("Marshal = %s\nwant %s", b, want)
 	}
 }
