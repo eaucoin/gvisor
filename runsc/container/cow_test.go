@@ -333,3 +333,80 @@ func TestCheckpointCoWChurn(t *testing.T) {
 		}
 	}
 }
+
+// TestCheckpointCoWDuringLoad checkpoints the A-B writer copy-on-write while
+// it is restored in the background from an image whose pages load at 8 MiB/s,
+// its 64 MiB taking 8 s to load: a copy-on-write save point never waits for
+// pages still loading. A delta, which reads only the pages written since the
+// restore, all loaded, is copy-on-write as loading goes on. A whole checkpoint
+// with a load wait waits for the pages it reads while the writer runs, within
+// that wait, and fails as one whose wait expired when they take longer, the
+// writer running on. A whole checkpoint without one, whose save point finds
+// pages still loading, is saved without copy-on-write after all (its summary
+// says "loading"), its pause waiting for them as any save's does. The writer
+// then passes its check running, and every image restored passes it too.
+func TestCheckpointCoWDuringLoad(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			c := cowConf(t, conf, 0 /* writeRate */, true /* cow */, config.DirtyTrackingBreakNone)
+			c.TestOnlyRestoreReadRate = 8 << 20
+			// Dirty tracking verification has restores wait for every page
+			// to be loaded; the captures are still verified.
+			c.DirtyTrackingVerify = config.DirtyTrackingVerifyOff
+			w := startABWriter(t, c, "64", "10")
+			parent, err := w.checkpoint(sandbox.CheckpointOpts{})
+			if err != nil {
+				t.Fatalf("error checkpointing: %v", err)
+			}
+			w.cont.Destroy()
+			w.cont = w.newContainer()
+			if err := w.cont.Restore(w.conf, parent, sandbox.RestoreOpts{Background: true}); err != nil {
+				t.Fatalf("error restoring %s in the background: %v", parent, err)
+			}
+
+			// A delta of the image being loaded reads only what was written
+			// since, which has loaded: copy-on-write, loading going on.
+			var deltaSum summary.Checkpoint
+			delta, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: parent, Summary: &deltaSum})
+			if err != nil {
+				t.Fatalf("error checkpointing a delta during loading: %v", err)
+			}
+			checkCoWSummary(t, "delta during loading", &deltaSum, true /* cow */)
+
+			// A whole checkpoint whose load wait is shorter than loading fails
+			// as its wait expires, the writer running on.
+			start := time.Now()
+			_, err = w.checkpoint(sandbox.CheckpointOpts{LoadWait: 500 * time.Millisecond})
+			if err == nil || !strings.Contains(err.Error(), pgalloc.ErrLoadWaitExpired.Error()) {
+				t.Fatalf("whole checkpoint with a load wait during loading: %v, want %q", err, pgalloc.ErrLoadWaitExpired)
+			}
+			if took := time.Since(start); took > 10*time.Second {
+				t.Errorf("whole checkpoint with a load wait of 500ms failed after %v", took)
+			}
+
+			// A whole checkpoint without one finds pages still loading at its
+			// save point: saved without copy-on-write. (The writer's check,
+			// which reads every page, would load them: it comes after.)
+			var wholeSum summary.Checkpoint
+			whole, err := w.checkpoint(sandbox.CheckpointOpts{Summary: &wholeSum})
+			if err != nil {
+				t.Fatalf("error checkpointing whole during loading: %v", err)
+			}
+			if c := wholeSum.CoW; c == nil || c.Fallback != "loading" {
+				t.Errorf("whole checkpoint during loading: copy-on-write summary %+v, want a fallback for loading", c)
+			}
+			if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+				t.Errorf("abwriter's check running after the checkpoints during loading: %s", got)
+			}
+
+			w.restore(delta, []string{parent})
+			if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+				t.Errorf("abwriter's check after restoring the delta taken during loading: %s", got)
+			}
+			w.restore(whole, nil)
+			if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+				t.Errorf("abwriter's check after restoring the whole image taken during loading: %s", got)
+			}
+		})
+	}
+}
