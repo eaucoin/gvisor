@@ -256,6 +256,19 @@ type SaveStats struct {
 
 	// Extents is the number of extents of the MemoryFiles' pages.
 	Extents int
+
+	// CoWCaptures and CoWCapturedBytes are how many times, and how many
+	// bytes, writes captured before they landed during copy-on-write saves
+	// (cow.go); CoWStagingWaits is how many times a write waited for staged
+	// bytes to be written, CoWStagingWaited how long in all, and
+	// CoWStagingLongestWait how long one did at most; CoWStagingPeakBytes is
+	// the largest staging peak of a MemoryFile.
+	CoWCaptures           uint64
+	CoWCapturedBytes      uint64
+	CoWStagingWaits       uint64
+	CoWStagingWaited      time.Duration
+	CoWStagingLongestWait time.Duration
+	CoWStagingPeakBytes   uint64
 }
 
 // SaveTo writes f's state to the given stream.
