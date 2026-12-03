@@ -379,6 +379,18 @@ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi
 	return nil
 }
 
+// AbortRelease aborts the copy-on-write release under way, a checkpoint that
+// kills the sandbox: its tasks resume once its save point is taken, and the
+// sandbox runs on. It fails if there is none to abort, or if its pages are
+// already written.
+func (cm *containerManager) AbortRelease(_ *struct{}, _ *struct{}) error {
+	log.Debugf("containerManager.AbortRelease")
+	if !state.AbortRelease() {
+		return fmt.Errorf("no copy-on-write release to abort")
+	}
+	return nil
+}
+
 // PortForward initiates a port forward to the container.
 func (cm *containerManager) PortForward(opts *sentryapi.PortForwardOpts, _ *struct{}) error {
 	log.Debugf("containerManager.PortForward, cid: %s, port: %d", opts.ContainerID, opts.Port)

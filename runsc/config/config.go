@@ -404,9 +404,10 @@ type Config struct {
 	// tests can check that DirtyTrackingVerify catches the writes it misses.
 	TestOnlyDirtyTrackingBreak DirtyTrackingBreak `flag:"TESTONLY-dirty-tracking-break"`
 
-	// CoW makes the checkpoints that leave the sandbox running and write a
-	// pages file copy-on-write: they pause the sandbox only to take their
-	// save point, and write its memory while it runs.
+	// CoW makes the checkpoints that write a pages file copy-on-write: they
+	// pause the sandbox only to take their save point, and write its memory
+	// while it runs, or, if they do not leave it running, while it stays
+	// paused, unless they are aborted.
 	CoW CoWMode `flag:"cow"`
 
 	// CoWStagingMax is the most bytes of memory that a copy-on-write
@@ -1181,8 +1182,7 @@ const (
 	// pre-copies it.
 	CoWOff CoWMode = iota
 
-	// CoWOn makes the checkpoints that leave the sandbox running and write
-	// a pages file copy-on-write.
+	// CoWOn makes the checkpoints that write a pages file copy-on-write.
 	CoWOn
 )
 
