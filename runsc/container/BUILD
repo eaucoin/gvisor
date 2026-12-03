@@ -51,6 +51,7 @@ go_test(
         "console_test.go",
         "container_save_restore_test.go",
         "container_test.go",
+        "cow_test.go",
         "incremental_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
