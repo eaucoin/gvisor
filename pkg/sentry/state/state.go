@@ -200,7 +200,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Before save wall time: %s", wt.String())
 	}
 
-	cow := k.CoWSaveApplies(opts.Resume, opts.PagesMetadata, opts.PagesFile, nil /* precopy */, opts.FSSaveOpts)
+	// A copy-on-write release (a save that does not resume the sandbox)
+	// saves as a live save does, so that its tasks can resume if it is
+	// aborted, but keeps them paused until its pages are written.
+	cow := k.CoWSaveApplies(true /* resume */, opts.PagesMetadata, opts.PagesFile, nil /* precopy */, opts.FSSaveOpts)
 	if cow && opts.Precopy != nil {
 		// The pause of a copy-on-write save writes no memory: there is
 		// nothing for a pre-copy to take out of it.
@@ -231,7 +234,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Filesystems prepared for save while tasks run in [%s].", time.Since(prepareStart))
 	}
 
+	var rel *release
 	if cow {
+		if !opts.Resume {
+			rel = beginRelease()
+			defer endRelease()
+		}
 		// Arm write protection while tasks run, so that the arm at the save
 		// point covers only what they write first from now on.
 		k.PreArmCoWSave(ctx)
@@ -308,11 +316,22 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			ValidateMetadata:     opts.ValidateMetadata,
 			RestoreValidatesFile: opts.RestoreValidatesFile,
 		}
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.Parent, precopy, opts.LoadWaitDeadline, opts.Summary) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts, precopy
+		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume || rel != nil, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.Parent, precopy, opts.LoadWaitDeadline, opts.Summary) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts, precopy
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil
-		if copying := k.TakeCoWSave(); copying != nil {
+		if copying := k.TakeCoWSave(); copying != nil && rel != nil {
+			// A copy-on-write release keeps its tasks paused until its
+			// pages are written, unless it is aborted first.
+			var aborted bool
+			aborted, err = rel.copy(copying, func() {
+				opts.Resume = true
+				k.BeforeResume(ctx)
+				opts.recordWorkingSetAfterResume(k)
+				unpause()
+			})
+			resumed = aborted
+		} else if copying != nil {
 			// A copy-on-write save writes its pages while tasks run.
 			k.BeforeResume(ctx)
 			opts.recordWorkingSetAfterResume(k)
@@ -337,6 +356,13 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 				log.Infof("Copy-on-write save: pages written %v after tasks resumed.", time.Since(copyStart))
 			}
 		}
+	}
+
+	if rel != nil && !resumed && rel.end() {
+		// The release was asked to abort, but its save did not resume the
+		// tasks itself, as one that failed or was made without copy-on-write
+		// does: they resume all the same.
+		opts.Resume = true
 	}
 
 	t1, _ := CPUTime()
