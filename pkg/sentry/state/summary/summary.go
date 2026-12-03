@@ -78,6 +78,63 @@ type Checkpoint struct {
 	// Pages sums up the pages of the image's memory files, or is nil if the
 	// image holds its memory in its state file (a compressed checkpoint).
 	Pages *Pages `json:"pages"`
+
+	// CoW describes the copy-on-write save of the checkpoint, or is nil if it
+	// was not copy-on-write (--cow=off, or a checkpoint that cannot be).
+	CoW *CoW `json:"cow"`
+}
+
+// CoW describes a copy-on-write save: it paused the sandbox only to take its
+// save point, and wrote its memory afterwards, each page copied before the
+// sandbox's first write to it.
+type CoW struct {
+	// Fallback is why the checkpoint was saved without copy-on-write after
+	// all, writing its memory in the pause, or "" if it was copy-on-write:
+	// "loading" if pages that it saves were still being loaded at its save
+	// point. The other values are then zero, but PreArm's.
+	Fallback string `json:"fallback"`
+
+	// PreArm is how long the write-protection of memory took while the
+	// sandbox ran, before the pause, in PreArmSteps steps, the longest of
+	// which took PreArmLongestStep.
+	PreArm            Duration `json:"pre_arm_ms"`
+	PreArmSteps       int      `json:"pre_arm_steps"`
+	PreArmLongestStep Duration `json:"pre_arm_longest_step_ms"`
+
+	// Freeze is how long the save point took, in the pause, to freeze the
+	// memory files and write-protect the memory written since the pre-arm.
+	Freeze Duration `json:"freeze_ms"`
+
+	// Copy is how long the memory took to be written after the save point.
+	Copy Duration `json:"copy_ms"`
+
+	// Captures and CapturedBytes are how many times, and how many bytes of
+	// memory, the sandbox's writes copied before they landed. StagingWaits
+	// is how many times a write waited for the copies held to be written,
+	// StagingWaited how long in all, and StagingLongestWait how long one did
+	// at most. StagingPeakBytes is the most bytes held copied and not yet
+	// written, in one memory file.
+	Captures           uint64   `json:"captures"`
+	CapturedBytes      uint64   `json:"captured_bytes"`
+	StagingWaits       uint64   `json:"staging_waits"`
+	StagingWaited      Duration `json:"staging_waited_ms"`
+	StagingLongestWait Duration `json:"staging_longest_wait_ms"`
+	StagingPeakBytes   uint64   `json:"staging_peak_bytes"`
+
+	// Release describes a checkpoint that did not leave the sandbox running,
+	// or is nil for one that did.
+	Release *CoWRelease `json:"release"`
+}
+
+// CoWRelease describes a copy-on-write checkpoint that did not leave the
+// sandbox running: it kept it paused until its memory was written, then
+// killed it, unless it was aborted.
+type CoWRelease struct {
+	// Aborted is whether the release was aborted (runsc checkpoint
+	// --abort-release): the sandbox then resumed, ResumedAfterAbort after
+	// the abort was asked, and runs on.
+	Aborted           bool      `json:"aborted"`
+	ResumedAfterAbort *Duration `json:"resumed_after_abort_ms"`
 }
 
 // Image describes a checkpoint image.

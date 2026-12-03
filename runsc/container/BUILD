@@ -104,6 +104,7 @@ go_test(
         "//pkg/sentry/seccheck/sinks/remote/test",
         "//pkg/sentry/state/checkpointfiles",
         "//pkg/sentry/state/checkpointimage",
+        "//pkg/sentry/state/summary",
         "//pkg/sentry/usage",
         "//pkg/state",
         "//pkg/state/statefile",

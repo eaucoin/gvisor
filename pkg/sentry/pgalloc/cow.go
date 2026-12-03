@@ -782,12 +782,6 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 	}
 	pb.Extents = img.extents
 	pb.PageHashes = img.hashes
-	if st := opts.Stats; st != nil {
-		st.WrittenBytes += writtenBytes
-		st.BaseBytes += baseBytes
-		st.ZeroBytes += zeroBytes
-		st.Extents += len(pb.Extents)
-	}
 	if err := checkpointimage.WriteRecord(w, pb); err != nil {
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
@@ -795,6 +789,18 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 	c.mu.Lock()
 	markCaptures, markBytes, markWaits, markWaited, markWaitedLongest, stagedPeak := c.markCaptures, c.markBytes, c.markWaits, c.markWaited, c.markWaitedLongest, c.stagedPeak
 	c.mu.Unlock()
+	if st := opts.Stats; st != nil {
+		st.WrittenBytes += writtenBytes
+		st.BaseBytes += baseBytes
+		st.ZeroBytes += zeroBytes
+		st.Extents += len(pb.Extents)
+		st.CoWCaptures += markCaptures
+		st.CoWCapturedBytes += markBytes
+		st.CoWStagingWaits += markWaits
+		st.CoWStagingWaited += markWaited
+		st.CoWStagingLongestWait = max(st.CoWStagingLongestWait, markWaitedLongest)
+		st.CoWStagingPeakBytes = max(st.CoWStagingPeakBytes, stagedPeak)
+	}
 	log.Infof("MemoryFile(%p): copy-on-write save copied in %s: %d bytes written to the pages file, %d bytes in the base image, %d bytes zero, %d bytes committed; marks captured %d bytes in %d runs, waited %d times for %s, one mark %s at most, staging peak %d bytes; metadata in %s",
 		f, durCopy, writtenBytes, baseBytes, zeroBytes, committedBytes, markBytes, markCaptures, markWaits, markWaited, markWaitedLongest, stagedPeak, time.Duration(gohacks.Nanotime()-timeMetadataStart))
 	return nil

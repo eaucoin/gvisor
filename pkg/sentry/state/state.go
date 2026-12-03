@@ -242,7 +242,17 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		}
 		// Arm write protection while tasks run, so that the arm at the save
 		// point covers only what they write first from now on.
-		k.PreArmCoWSave(ctx)
+		preArmStart := time.Now()
+		preArmSteps, preArmLongest := k.PreArmCoWSave(ctx)
+		preArm := time.Since(preArmStart)
+		// Kernel.SaveTo describes the copy-on-write save, if it is one.
+		defer func() {
+			if c := opts.cowSummary(); c != nil {
+				c.PreArm = summary.Duration(preArm)
+				c.PreArmSteps = preArmSteps
+				c.PreArmLongestStep = summary.Duration(preArmLongest)
+			}
+		}()
 	}
 
 	log.Infof("Sandbox save started, pausing all tasks.")
@@ -323,14 +333,23 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		if copying := k.TakeCoWSave(); copying != nil && rel != nil {
 			// A copy-on-write release keeps its tasks paused until its
 			// pages are written, unless it is aborted first.
+			copyStart := time.Now()
 			var aborted bool
-			aborted, err = rel.copy(copying, func() {
+			var resumedAfterAbort time.Duration
+			aborted, resumedAfterAbort, err = rel.copy(copying, func() {
 				opts.Resume = true
 				k.BeforeResume(ctx)
 				opts.recordWorkingSetAfterResume(k)
 				unpause()
 			})
 			resumed = aborted
+			if c := opts.cowSummary(); c != nil {
+				c.Copy = summary.Duration(time.Since(copyStart))
+				c.Release = &summary.CoWRelease{Aborted: aborted}
+				if aborted {
+					c.Release.ResumedAfterAbort = summary.Millis(resumedAfterAbort)
+				}
+			}
 		} else if copying != nil {
 			// A copy-on-write save writes its pages while tasks run.
 			k.BeforeResume(ctx)
@@ -354,6 +373,9 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 				copyStart := time.Now()
 				err = copying()
 				log.Infof("Copy-on-write save: pages written %v after tasks resumed.", time.Since(copyStart))
+				if c := opts.cowSummary(); c != nil {
+					c.Copy = summary.Duration(time.Since(copyStart))
+				}
 			}
 		}
 	}
@@ -400,6 +422,15 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		k.Kill(status)
 	}
 	return err
+}
+
+// cowSummary returns the description of the copy-on-write save in
+// opts.Summary, or nil if there is none.
+func (opts *SaveOpts) cowSummary() *summary.CoW {
+	if opts.Summary == nil {
+		return nil
+	}
+	return opts.Summary.CoW
 }
 
 // recordWorkingSetAfterResume starts recording the working set of k once it
