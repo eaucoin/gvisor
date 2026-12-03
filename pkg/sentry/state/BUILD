@@ -8,6 +8,7 @@ package(
 go_library(
     name = "state",
     srcs = [
+        "release.go",
         "state.go",
         "state_metadata.go",
         "state_tsc.go",
@@ -29,6 +30,7 @@ go_library(
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",
         "//pkg/state/statefile",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
