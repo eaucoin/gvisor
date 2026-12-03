@@ -912,6 +912,9 @@ func setMemoryFileSaveOpts(opts *pgalloc.SaveOpts, mf *pgalloc.MemoryFile, owner
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
 func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint) error {
+	// A copy-on-write save still writing its pages in the background ends
+	// first: it defines the parent of this one.
+	k.WaitCoWSave()
 	// The bypass is part of the saved task state, so it is armed before the
 	// state is written and covers both resuming after the save and restoring.
 	k.armSeccompRestartSyscallBypasses()
@@ -1015,6 +1018,13 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			return fmt.Errorf("incremental save requires a pages file")
 		}
 	}
+	// A copy-on-write save ends its pause at its save point, and writes its
+	// pages while tasks run, from its own copies of them.
+	cow := k.CoWSaveApplies(resume, pagesMetadata, pagesFile, precopy, fsOpts)
+	var (
+		mfSaveWg  sync.WaitGroup
+		mfSaveErr error
+	)
 	if k.DirtyTrackingEnabled() {
 		var (
 			saveEpoch *DirtyEpochResult
@@ -1022,41 +1032,74 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		)
 		saveEpoch, lastRound, delta, err = k.beginSave(ctx, parent, precopy)
 		saved := []*pgalloc.MemoryFile{k.mf}
-		for _, mf := range mfsToSaveActual {
+		owners := map[*pgalloc.MemoryFile]*checkpoint.ResourceID{k.mf: nil}
+		for fsID, mf := range mfsToSaveActual {
 			saved = append(saved, mf)
+			owners[mf] = &fsID
 		}
-		// This must run after k.saveMemoryFiles() completes, so it must be
-		// deferred before the wait for it below.
-		defer func() {
-			retErr = k.endDirtySave(ctx, saveEpoch, saved, image, retErr)
-		}()
+		if cow && err == nil {
+			err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
+			if errors.Is(err, pgalloc.ErrCoWLoading) {
+				// The copier cannot read pages still loading, and the save
+				// point does not wait for them: this save stops the tasks
+				// until its pages are written, its waits for them bounded as
+				// any other's.
+				log.Infof("Copy-on-write save: %v; saving without copy-on-write", err)
+				cow, err = false, nil
+			}
+		}
+		if cow {
+			// The save ends once its pages are written, after the pause:
+			// TakeCoWSave returns the wait for it, unless the save fails
+			// before.
+			defer func() {
+				if retErr != nil {
+					mfSaveWg.Wait()
+					retErr = k.endCoWSave(ctx, saveEpoch, saved, nil, retErr)
+					return
+				}
+				k.dirty.copying = func() error {
+					mfSaveWg.Wait()
+					return k.endCoWSave(ctx, saveEpoch, saved, image, mfSaveErr)
+				}
+			}()
+		} else {
+			// This must run after k.saveMemoryFiles() completes, so it must be
+			// deferred before the wait for it below.
+			defer func() {
+				retErr = k.endDirtySave(ctx, saveEpoch, saved, image, retErr)
+			}()
+		}
 		if err != nil {
 			return err
 		}
 	}
 
-	if !loadWaitDeadline.IsZero() {
+	if !loadWaitDeadline.IsZero() && !cow {
 		if err := awaitSaveLoads(k.mf, mfsToSaveActual, pagesMetadata != nil, delta, precopy, lastRound, loadWaitDeadline); err != nil {
 			return err
 		}
 	}
 
 	parallelMFSave := pagesMetadata != nil
-	var (
-		mfSaveWg  sync.WaitGroup
-		mfSaveErr error
-	)
 	if parallelMFSave {
+		// The image carries the application MemoryFile's working set, as
+		// recorded until now: a copy-on-write save's tasks run on, and may
+		// record another from the save point on.
+		k.mf.StopWorkingSetRecording()
+		workingSet := k.mf.WorkingSet()
 		// Parallelize MemoryFile save and kernel save. Both are independent.
 		mfSaveWg.Add(1)
 		go func() {
 			defer mfSaveWg.Done()
-			image, mfSaveErr = k.saveMemoryFiles(ctx, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, delta, precopy, lastRound, sum) // transfers ownership
+			image, mfSaveErr = k.saveMemoryFilesWithWorkingSet(ctx, workingSet, nil, pagesMetadata, pagesFile, mfsToSaveActual, appMFExcludeCommittedZeroPages, resume, delta, precopy, lastRound, sum) // transfers ownership
 		}()
 		pagesCleanup.Release()
-		// Defer a Wait() so we wait for k.saveMemoryFiles() to complete even if we
-		// error out without reaching the other Wait() below.
-		defer mfSaveWg.Wait()
+		if !cow {
+			// Defer a Wait() so we wait for k.saveMemoryFiles() to complete
+			// even if we error out without reaching the other Wait() below.
+			defer mfSaveWg.Wait()
+		}
 	}
 
 	// Save the CPUID FeatureSet before the rest of the kernel so we can
@@ -1127,6 +1170,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		if err != nil {
 			return fmt.Errorf("closing state file failed: %w", err)
 		}
+		if cow {
+			log.Infof("Save point taken in [%s]; pages are written while tasks run.", time.Since(saveStart))
+			return nil
+		}
 		mfSaveWg.Wait()
 		if mfSaveErr != nil {
 			return mfSaveErr
@@ -1195,15 +1242,22 @@ func (k *Kernel) RecordWorkingSetAfterSave(unit uint64, window time.Duration) bo
 // it how long it took (sum.Save.MemoryFiles) and, with pagesMetadata, where
 // the pages went (sum.Pages), and nothing else.
 func (k *Kernel) saveMemoryFiles(ctx context.Context, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool, delta *incrementalSave, precopy *Precopy, lastRound *DirtyEpochResult, sum *summary.Checkpoint) (*checkpointimage.Image, error) {
+	// The image carries the application MemoryFile's working set; a
+	// checkpoint ends its recording.
+	k.mf.StopWorkingSetRecording()
+	return k.saveMemoryFilesWithWorkingSet(ctx, k.mf.WorkingSet(), w, pagesMetadata, pagesFile, mfsToSave, appMFExcludeCommittedZeroPages, resume, delta, precopy, lastRound, sum)
+}
+
+// saveMemoryFilesWithWorkingSet is saveMemoryFiles, whose image carries
+// workingSet as the application MemoryFile's working set.
+func (k *Kernel) saveMemoryFilesWithWorkingSet(ctx context.Context, workingSet *pgallocpb.WorkingSetProto, w io.Writer, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, mfsToSave map[checkpoint.ResourceID]*pgalloc.MemoryFile, appMFExcludeCommittedZeroPages, resume bool, delta *incrementalSave, precopy *Precopy, lastRound *DirtyEpochResult, sum *summary.Checkpoint) (*checkpointimage.Image, error) {
 	memoryStart := time.Now()
 
 	// Private MemoryFiles are saved after the application MemoryFile, in the
-	// order the image records. The image carries the application MemoryFile's
-	// working set; a checkpoint ends its recording.
-	k.mf.StopWorkingSetRecording()
+	// order the image records.
 	image := &pgallocpb.ImageProto{
 		Layers:     []*pgallocpb.LayerProto{{}},
-		WorkingSet: k.mf.WorkingSet(),
+		WorkingSet: workingSet,
 	}
 	if delta != nil {
 		image.Layers = append(image.Layers, delta.layers()...)
@@ -2878,6 +2932,8 @@ func (k *Kernel) releaseCgroupMounts(ctx context.Context) {
 // +checklocksexclude:k.cgroupMountsMapMu
 // +checklocksexclude:k.devGofersMu
 func (k *Kernel) Release() {
+	// A copy-on-write save still writing its pages reads the MemoryFiles.
+	k.WaitCoWSave()
 	ctx := k.SupervisorContext()
 	k.releaseCgroupMounts(ctx)
 	k.hostMount.DecRef(ctx)
