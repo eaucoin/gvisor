@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -46,7 +47,17 @@ func (recordingPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform
 
 // dirtyTestMM returns a MemoryManager whose AddressSpace records mappings,
 // over the MemoryFile of ctx, with dirty tracking enabled on it.
-func dirtyTestMM(t *testing.T, ctx context.Context) (*MemoryManager, *recordingAddressSpace) {
+func dirtyTestMM(t testing.TB, ctx context.Context) (*MemoryManager, *recordingAddressSpace) {
+	t.Helper()
+	mm, as := recordingTestMM(t, ctx)
+	mm.mf.EnableDirtyTracking()
+	mm.mf.SwapDirty(true)
+	return mm, as
+}
+
+// recordingTestMM returns a MemoryManager whose AddressSpace records
+// mappings, over the MemoryFile of ctx.
+func recordingTestMM(t testing.TB, ctx context.Context) (*MemoryManager, *recordingAddressSpace) {
 	t.Helper()
 	p := recordingPlatform{platform.FromContext(ctx)}
 	mf := pgalloc.MemoryFileFromContext(ctx)
@@ -62,13 +73,11 @@ func dirtyTestMM(t *testing.T, ctx context.Context) (*MemoryManager, *recordingA
 		TopDownBase:      p.MaxUserAddress(),
 		DefaultDirection: arch.MmapBottomUp,
 	}
-	mf.EnableDirtyTracking()
-	mf.SwapDirty(true)
 	return mm, mm.as.(*recordingAddressSpace)
 }
 
 // mmap maps n anonymous pages in mm.
-func mmap(t *testing.T, ctx context.Context, mm *MemoryManager, n uint64, private bool) hostarch.AddrRange {
+func mmap(t testing.TB, ctx context.Context, mm *MemoryManager, n uint64, private bool) hostarch.AddrRange {
 	t.Helper()
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
 		Length:   n * hostarch.PageSize,
@@ -214,6 +223,113 @@ func TestDirtyTrackingSentryWrites(t *testing.T) {
 	}
 	if got := dirtyPages(t, mm, ar); len(got) != 0 {
 		t.Errorf("dirty pages after CopyIn: %v", got)
+	}
+}
+
+func TestDirtyTrackingArmInSteps(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, as := dirtyTestMM(t, ctx)
+	// Three vmas, each written and armed, then written again in every other
+	// page: 96 pages in about 50 pmas.
+	var ars []hostarch.AddrRange
+	for v := 0; v < 3; v++ {
+		ar := mmap(t, ctx, mm, 32, true /* private */)
+		for i := uint64(0); i < 32; i++ {
+			fault(t, ctx, mm, page(ar, i), hostarch.Write)
+		}
+		ars = append(ars, ar)
+	}
+	mm.ArmDirtyTracking(hostarch.PageSize)
+	for _, ar := range ars {
+		for i := uint64(0); i < 32; i += 2 {
+			fault(t, ctx, mm, page(ar, i), hostarch.Write)
+		}
+	}
+	mm.mf.SwapDirty(true)
+
+	// Steps of 8 pages arm the 48 written pages in 6 steps or more, and the
+	// result is that of one arm.
+	steps, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 8*hostarch.PageSize)
+	if steps < 6 {
+		t.Errorf("armed in %d steps, want at least 6", steps)
+	}
+	mm.activeMu.RLock()
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		if !pseg.ValuePtr().dirtyArmed {
+			t.Errorf("pma %v not armed", pseg.Range())
+		}
+	}
+	mm.activeMu.RUnlock()
+	for addr, at := range as.pages {
+		if at.Write {
+			t.Errorf("page %#x still mapped writable", addr)
+		}
+	}
+	// Each write is recorded once more.
+	for _, ar := range ars {
+		fault(t, ctx, mm, page(ar, 9), hostarch.Write)
+		if got, want := dirtyPages(t, mm, ar), []uint64{9}; !slices.Equal(got, want) {
+			t.Errorf("dirty pages after one write: got %v, want %v", got, want)
+		}
+	}
+	// A full arm merges what the steps left apart: one pma per vma.
+	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.activeMu.RLock()
+	npmas := 0
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		npmas++
+	}
+	mm.activeMu.RUnlock()
+	if npmas > len(ars) {
+		t.Errorf("%d pmas after a full arm, want at most %d", npmas, len(ars))
+	}
+}
+
+func TestDirtyTrackingArmInStepsSplitsLargePMAs(t *testing.T) {
+	ctx := contexttest.Context(t)
+	// Memory written before tracking starts, as a session's first save
+	// finds it, lies in pmas as large as their allocations.
+	mm, as := recordingTestMM(t, ctx)
+	const length = 8 << 20
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:         length,
+		Private:        true,
+		Perms:          hostarch.ReadWrite,
+		MaxPerms:       hostarch.AnyAccess,
+		PlatformEffect: memmap.PlatformEffectCommit,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + length}
+	copyOut(t, ctx, mm, ar.Start, length)
+	mm.mf.EnableDirtyTracking()
+	mm.mf.SwapDirty(true)
+
+	// Steps of a huge page arm the mapping a huge page at a time, however
+	// large its pmas: each step leaves its own pma.
+	steps, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	if want := length / hostarch.HugePageSize; steps < want {
+		t.Errorf("armed in %d steps, want at least %d", steps, want)
+	}
+	mm.activeMu.RLock()
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		if !pseg.ValuePtr().dirtyArmed {
+			t.Errorf("pma %v not armed", pseg.Range())
+		}
+		if pseg.Range().Length() > hostarch.HugePageSize {
+			t.Errorf("pma %v armed in one step, longer than a huge page", pseg.Range())
+		}
+	}
+	mm.activeMu.RUnlock()
+	for a, at := range as.pages {
+		if ar.Contains(a) && at.Write {
+			t.Errorf("page %#x still mapped writable", a)
+		}
+	}
+	copyOut(t, ctx, mm, page(ar, 700), 1)
+	if got, want := dirtyPages(t, mm, ar), []uint64{700}; !slices.Equal(got, want) {
+		t.Errorf("dirty pages after one write: got %v, want %v", got, want)
 	}
 }
 
@@ -555,5 +671,74 @@ func TestDirtyLimiter(t *testing.T) {
 	copyOut(t, ctx, other, page(otherAR, 6), 6*hostarch.PageSize)
 	if d := delay(other, 2, 225*ms); d != 0 {
 		t.Errorf("first delay of a new session: got %v, want 0", d)
+	}
+}
+
+// BenchmarkFirstWrite measures a first write to write-protected memory: the
+// fault that disarms its unit, alone and with the copy that a copy-on-write
+// save makes of the unit before the write (pgalloc's cow.go), at the default
+// unit and at a huge page's. Each operation is the fault of one unit; the
+// AddressSpace only records mappings, so the fault is the Sentry's part of it.
+func BenchmarkFirstWrite(b *testing.B) {
+	const size = 64 << 20
+	for _, unit := range []uint64{DefaultDirtyTrackingUnit, hostarch.HugePageSize} {
+		for _, cow := range []bool{false, true} {
+			b.Run(fmt.Sprintf("unit=%dK/cow=%v", unit>>10, cow), func(b *testing.B) {
+				ctx := contexttest.Context(b)
+				mm, _ := dirtyTestMM(b, ctx)
+				ar := mmap(b, ctx, mm, size/hostarch.PageSize, true /* private */)
+				if _, err := mm.CopyOut(ctx, ar.Start, bytes.Repeat([]byte{1}, size), usermem.IOOpts{}); err != nil {
+					b.Fatalf("CopyOut: %v", err)
+				}
+				// Units are aligned to their size, as disarming aligns them.
+				base := (ar.Start + hostarch.Addr(unit) - 1) &^ hostarch.Addr(unit-1)
+				units := uint64(ar.End-base) / unit
+				// arm starts an epoch, and a copy-on-write save whose save
+				// point is its start.
+				arm := func() {
+					mm.mf.CancelCoWSave()
+					mm.ArmDirtyTracking(unit)
+					mm.mf.SwapDirty(true /* paused */)
+					if cow {
+						if err := mm.mf.FreezeForCoWSave(&pgalloc.SaveOpts{PageHashes: true}, pgalloc.CoWOpts{StagingMax: math.MaxUint64}); err != nil {
+							b.Fatalf("FreezeForCoWSave: %v", err)
+						}
+					}
+				}
+				b.Cleanup(mm.mf.CancelCoWSave)
+				b.SetBytes(int64(unit))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					u := uint64(i) % units
+					if u == 0 {
+						b.StopTimer()
+						arm()
+						b.StartTimer()
+					}
+					if err := mm.HandleUserFault(ctx, base+hostarch.Addr(u*unit), hostarch.Write, 0); err != nil {
+						b.Fatalf("HandleUserFault: %v", err)
+					}
+				}
+				b.StopTimer()
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(unit/hostarch.PageSize), "ns/page")
+			})
+		}
+	}
+}
+
+// BenchmarkUnitCopy measures the copy of a unit of memory into a new buffer,
+// the part of a copy-on-write save's capture that its size decides.
+func BenchmarkUnitCopy(b *testing.B) {
+	for _, unit := range []int{DefaultDirtyTrackingUnit, hostarch.HugePageSize} {
+		b.Run(fmt.Sprintf("unit=%dK", unit>>10), func(b *testing.B) {
+			src := bytes.Repeat([]byte{1}, 64<<20)
+			units := len(src) / unit
+			b.SetBytes(int64(unit))
+			for i := 0; i < b.N; i++ {
+				u := i % units
+				dst := make([]byte, unit)
+				copy(dst, src[u*unit:])
+			}
+		})
 	}
 }
