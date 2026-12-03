@@ -414,6 +414,11 @@ type Config struct {
 	// checkpoint holds copied before writes and not yet written.
 	CoWStagingMax uint64 `flag:"cow-staging-max"`
 
+	// CoWStagingWait is the longest that a write waits for the memory held
+	// copied to be written, before it copies into a reserve beyond
+	// CoWStagingMax; 0 waits as long as it takes.
+	CoWStagingWait time.Duration `flag:"cow-staging-wait"`
+
 	// TestOnlyCoWVerify should only be used in tests. With hash, every
 	// copy-on-write checkpoint checks that the memory it writes is the
 	// memory at its save point, and fails if it is not.
