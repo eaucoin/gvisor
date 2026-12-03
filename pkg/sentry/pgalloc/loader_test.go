@@ -1521,3 +1521,138 @@ func TestLoadWaitAfterFailure(t *testing.T) {
 		}
 	}
 }
+
+// readaheadTestLoad starts loading a 64 MiB whole image from a pages file whose
+// reads complete only as the test advances its clock, background reads filling
+// its slots from the pages file's start, and returns the allocation's range,
+// the MemoryFile loaded into and the pages file.
+func readaheadTestLoad(t *testing.T) (memmap.FileRange, *MemoryFile, *testPagesFile) {
+	t.Helper()
+	fr, _, img := loaderTestImage(t, 64<<20)
+	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
+		maxReadBytes:  256 << 10,
+		maxParallel:   8,
+		channels:      8,
+		bandwidth:     64 << 20,
+		latency:       time.Millisecond,
+		parallelReads: 4,
+		manual:        true,
+	})
+	r.useClock()
+	restored := newTestMemoryFile(t, testMemoryFileOpts{})
+	startLoad(t, img, r, restored)
+	t.Cleanup(func() { releaseAll(t, restored) })
+	r.waitPending()
+	return fr, restored, r
+}
+
+// faultLoaded maps the 64 KiB at off in f, as a page fault does, completing the
+// pages file's reads one at a time until the pages are loaded.
+func faultLoaded(t *testing.T, f *MemoryFile, r *testPagesFile, off uint64) memmap.FileRange {
+	t.Helper()
+	fr := memmap.FileRange{Start: off, End: off + 64<<10}
+	done := awaitAsync(f, fr)
+	for deadline := time.Now().Add(testWaitTimeout); ; {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("MapInternal(%v): %v", fr, err)
+			}
+			return fr
+		case <-time.After(time.Millisecond):
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for the pages of %v", testWaitTimeout, fr)
+		}
+		r.advanceToNext()
+	}
+}
+
+// readCovering completes the pages file's reads one at a time, at most n, until
+// one covering pages file offset off has been submitted, and returns the first
+// such read, which the test fails without.
+func readCovering(t *testing.T, r *testPagesFile, off int64, n int) testRead {
+	t.Helper()
+	for i := 0; ; i++ {
+		if rd, ok := r.readAt(off); ok {
+			return rd
+		}
+		if i == n {
+			t.Fatalf("no read of pages file offset %d after %d completions", off, n)
+		}
+		r.advanceToNext()
+		// Let the loader enqueue its next reads.
+		time.Sleep(time.Millisecond)
+	}
+}
+
+// sweptBefore returns whether the first read of pages file offset off was
+// submitted after the sweep, which reads the pages file in order, had read
+// pages file offset before: whether off was read by the sweep rather than
+// ahead of it.
+func sweptBefore(r *testPagesFile, off, before int64) bool {
+	// The reads, in the order they were submitted.
+	first := func(reads []testRead, off int64) int {
+		for i, rd := range reads {
+			if rd.off <= off && off < rd.off+int64(rd.len) {
+				return i
+			}
+		}
+		return -1
+	}
+	reads := r.readsSnapshot()
+	swept := first(reads, before)
+	return swept >= 0 && swept < first(reads, off)
+}
+
+// TestAsyncLoadReadahead checks that faults walking forward through a
+// MemoryFile have the pages after them read ahead, before the next fault and
+// before the sweep reaches them: after three faults, each mapping the 64 KiB
+// after the last, the pages after the third are read before the sweep comes
+// near them; and a fault on pages read ahead, past the middle of the range
+// read ahead, reads the next window ahead without awaiting a page. Before,
+// each fault awaited its own 64 KiB read, and the pages after it were read
+// only as the next one faulted, or as the sweep reached them.
+func TestAsyncLoadReadahead(t *testing.T) {
+	fr, restored, r := readaheadTestLoad(t)
+	// Near the pages file's end, which the sweep reads last.
+	off := fr.Start + 62<<20
+	near := int64(off-fr.Start) - 1<<20
+	a := faultLoaded(t, restored, r, off)
+	b := faultLoaded(t, restored, r, a.End)
+	c := faultLoaded(t, restored, r, b.End)
+	readCovering(t, r, int64(c.End-fr.Start), 2000)
+	if sweptBefore(r, int64(c.End-fr.Start), near) {
+		t.Fatalf("the pages after three faults in a row (from %#x) were read only as the sweep reached them", c.End)
+	}
+	// The window after the third fault: 512 KiB.
+	ahead := memmap.FileRange{Start: c.End, End: c.End + 512<<10}
+	for deadline := time.Now().Add(testWaitTimeout); !restored.IsLoaded(ahead); r.advanceToNext() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out after %v waiting for %v, read ahead, to load", testWaitTimeout, ahead)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	// A fault on pages read ahead, past the middle of the range: no await,
+	// and the next window, 1 MiB, read ahead.
+	faultLoaded(t, restored, r, ahead.Start+256<<10)
+	readCovering(t, r, int64(ahead.End-fr.Start), 2000)
+	if sweptBefore(r, int64(ahead.End-fr.Start), near) {
+		t.Errorf("the window after %v, read ahead, was read only as the sweep reached it, though a fault found the range's second half loaded", ahead)
+	}
+}
+
+// TestAsyncLoadReadaheadEndsOnJump checks that a fault that does not continue
+// the last one's range ends the run of faults: nothing is read ahead after it,
+// whose pages are read as the sweep reaches them.
+func TestAsyncLoadReadaheadEndsOnJump(t *testing.T) {
+	fr, restored, r := readaheadTestLoad(t)
+	a := faultLoaded(t, restored, r, fr.Start+62<<20)
+	faultLoaded(t, restored, r, a.End)
+	// Elsewhere, and before the run.
+	d := faultLoaded(t, restored, r, fr.Start+56<<20)
+	readCovering(t, r, int64(d.End-fr.Start), 2000)
+	if !sweptBefore(r, int64(d.End-fr.Start), int64(d.Start-fr.Start)-1<<20) {
+		t.Errorf("the pages after %v, a fault that continued no run, were read ahead of the sweep", d)
+	}
+}

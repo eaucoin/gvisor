@@ -1714,6 +1714,10 @@ type AsyncPagesFileLoad struct {
 	prefetch   bool
 	prefetched uint64
 
+	// readAhead is the number of bytes of background reads of pages read
+	// ahead of faults (aplReadahead).
+	readAhead uint64
+
 	// The first round is the background reads issued before one of them
 	// completed: firstRoundReads of them, the first issued at
 	// firstRoundStart, of which firstRoundDone, totalling firstRoundBytes,
@@ -1803,7 +1807,46 @@ type asyncMemoryFileLoads struct {
 	// done is closed when loading from every layer has completed, err then
 	// set. done is immutable.
 	done chan struct{}
+
+	// ra is the readahead of the MemoryFile's faults (see
+	// asyncMemoryFileLoads.readAhead).
+	ra aplReadahead
 }
+
+// aplReadahead is the readahead of a MemoryFile's faults while its pages
+// load: as faults walk forward through the MemoryFile, each awaiting the
+// 64 KiB that it maps, the pages after them are read in the background, in a
+// window that doubles on each fault that continues the run, so that the next
+// faults find their pages loaded, as Linux's readahead does for a file's page
+// cache. The map unit is unchanged, so recorded working sets are too.
+type aplReadahead struct {
+	// trigger is the MemoryFile offset in the last range read ahead whose
+	// fault, on pages loaded, reads the next window ahead, and end is the end
+	// of that range; 0 if none. They are written with mu locked, and read
+	// without it by faults on loaded pages.
+	trigger atomicbitops.Uint64
+	end     atomicbitops.Uint64
+
+	// mu protects the following fields.
+	mu sync.Mutex
+
+	// last is the end of the last fault's range; 0 if none.
+	last uint64
+
+	// window is the bytes that the run of faults reads ahead now; 0 if the
+	// faults are not a run.
+	window uint64
+}
+
+const (
+	// aplReadaheadMin is the window of a run's first readahead: four map
+	// units.
+	aplReadaheadMin = 256 << 10
+
+	// aplReadaheadMax bounds the window, as a full-size background read
+	// does.
+	aplReadaheadMax = 16 << 20
+)
 
 // asyncMemoryFileLoad holds async page loading state for a single MemoryFile
 // and a single pages file.
@@ -1842,6 +1885,14 @@ type asyncMemoryFileLoad struct {
 	// sequentially. sweep is set once, by MemoryFile.LoadFrom() after it has
 	// inserted every extent into unloaded; it is protected by pf.mu.
 	sweep []aplExtent
+
+	// readahead is the range of the MemoryFile read ahead of its faults
+	// (aplReadahead) that the loader has yet to read from this pages file,
+	// from readaheadNext; empty if none. The loader reads it after awaited
+	// pages and before the working set and the sweep. readahead and
+	// readaheadNext are protected by pf.mu.
+	readahead     memmap.FileRange
+	readaheadNext uint64
 
 	// asyncMemoryFileLoadEntry links into pf.amfls. asyncMemoryFileLoadEntry
 	// is protected by pf.amflsMu.
@@ -2913,10 +2964,103 @@ func (f *MemoryFile) IsLoaded(fr memmap.FileRange) bool {
 // cut short (CancelAwaits), in which case it returns linuxerr.EINTR.
 func (f *MemoryFile) AwaitLoad(fr memmap.FileRange, block func(C <-chan struct{}) error) error {
 	loads := f.asyncPageLoad.Load()
-	if loads == nil || f.IsLoaded(fr) {
+	if loads == nil {
+		return nil
+	}
+	if f.IsLoaded(fr) {
+		loads.loadedFault(fr)
 		return nil
 	}
 	return awaitThrough(block, func() error { return loads.awaitLoad(fr) })
+}
+
+// awaitedFault records that a fault awaits the pages of fr, some of which are
+// not loaded, and reads ahead of it if it continues a run of faults: one
+// whose range starts within the window after the end of the last fault's.
+// Each fault of a run doubles the window, from aplReadaheadMin up to
+// aplReadaheadMax; any other fault ends the run.
+func (loads *asyncMemoryFileLoads) awaitedFault(fr memmap.FileRange) {
+	ra := &loads.ra
+	ra.mu.Lock()
+	next := memmap.FileRange{}
+	if ra.last != 0 && fr.Start >= ra.last && fr.Start < ra.last+max(ra.window, hostarch.PageSize) {
+		ra.window = min(max(2*ra.window, aplReadaheadMin), aplReadaheadMax)
+		// From the fault's end, not the last range's: a range read ahead
+		// before and not yet read is replaced by this one, and pages read or
+		// being read are skipped (enqueueReadaheadLocked).
+		next = memmap.FileRange{fr.End, fr.End + ra.window}
+	} else {
+		ra.window = 0
+		ra.trigger.Store(0)
+		ra.end.Store(0)
+	}
+	ra.last = fr.End
+	next = ra.advanceLocked(next)
+	ra.mu.Unlock()
+	loads.readAhead(next)
+}
+
+// loadedFault records that a fault found the pages of fr loaded, and, if they
+// are past the trigger of the last range read ahead, reads the next window
+// ahead, so that a run of faults that readahead keeps ahead of goes on being
+// read ahead without awaiting a page.
+func (loads *asyncMemoryFileLoads) loadedFault(fr memmap.FileRange) {
+	ra := &loads.ra
+	if trigger := ra.trigger.Load(); trigger == 0 || fr.End <= trigger || fr.Start >= ra.end.Load() {
+		return
+	}
+	ra.mu.Lock()
+	next := memmap.FileRange{}
+	if trigger, end := ra.trigger.Load(), ra.end.Load(); trigger != 0 && fr.End > trigger && fr.Start < end {
+		ra.window = min(2*ra.window, aplReadaheadMax)
+		next = memmap.FileRange{fr.End, end + ra.window}
+		ra.last = max(ra.last, fr.End)
+	}
+	next = ra.advanceLocked(next)
+	ra.mu.Unlock()
+	loads.readAhead(next)
+}
+
+// advanceLocked records that next, if not empty, is read ahead: its end, and
+// the trigger at its middle. It returns next.
+//
+// Preconditions: ra.mu must be locked.
+func (ra *aplReadahead) advanceLocked(next memmap.FileRange) memmap.FileRange {
+	if next.Length() == 0 {
+		return memmap.FileRange{}
+	}
+	next.Start = hostarch.PageRoundDown(next.Start)
+	next.End = hostarch.MustPageRoundUp(next.End)
+	ra.end.Store(next.End)
+	ra.trigger.Store(next.Start + hostarch.PageRoundDown(next.Length()/2))
+	return next
+}
+
+// readAhead has the loader of every layer that has unloaded pages in fr read
+// them, as readahead (asyncMemoryFileLoad.readahead), replacing the range it
+// read ahead before.
+func (loads *asyncMemoryFileLoads) readAhead(fr memmap.FileRange) {
+	if fr.Length() == 0 {
+		return
+	}
+	for _, amfl := range loads.amfls {
+		if amfl == nil || fr.End <= amfl.minUnloaded.Load() {
+			continue
+		}
+		apfl := amfl.pf
+		apfl.mu.Lock()
+		if apfl.err() == nil && !amfl.unloaded.IsEmptyRange(fr) {
+			amfl.readahead = fr
+			amfl.readaheadNext = fr.Start
+			select {
+			case apfl.wake <- struct{}{}:
+			default:
+			}
+			// The loader may be idle, with no read in flight to complete.
+			apfl.lfStatus.Notify(aplLFPending)
+		}
+		apfl.mu.Unlock()
+	}
 }
 
 // awaitLoad blocks until data has been loaded for all pages in fr, or until
@@ -2953,8 +3097,12 @@ func (loads *asyncMemoryFileLoads) awaitLoad(fr memmap.FileRange) error {
 		}
 	}
 	if len(waiters) == 0 {
+		if err == nil {
+			loads.loadedFault(fr)
+		}
 		return err
 	}
+	loads.awaitedFault(fr)
 	registerAwait(g, waiters)
 	canceled := false
 	for _, aw := range waiters {
@@ -3678,6 +3826,18 @@ func (apfl *AsyncPagesFileLoad) main() {
 		throttled := apfl.throttled.Load()
 		if apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
 			apfl.amflsMu.Lock()
+			// Pages read ahead of faults first (aplReadahead), as the next
+			// faults of a run will await them.
+			readaheadFull := false
+			if !throttled {
+				for amfl := apfl.amfls.Front(); amfl != nil && !readaheadFull; amfl = amfl.Next() {
+					amfl.f.mu.Lock()
+					apfl.mu.Lock()
+					readaheadFull = apfl.enqueueReadaheadLocked(amfl)
+					apfl.mu.Unlock()
+					amfl.f.mu.Unlock()
+				}
+			}
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of
 			// MemoryFile.LoadFrom() (in //pkg/sentry/kernel) always load the
@@ -3688,7 +3848,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			// significantly lower than disk latency, so applications are
 			// likely to be more sensitive to elevated memory latency due to
 			// awaited loads vs. elevated disk latency.
-			for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
+			for amfl := apfl.amfls.Front(); amfl != nil && !readaheadFull; amfl = amfl.Next() {
 				amfl.f.mu.Lock()
 				apfl.mu.Lock()
 				full := apfl.prefetch && apfl.enqueuePrefetchLocked(amfl)
@@ -3778,6 +3938,9 @@ func (apfl *AsyncPagesFileLoad) main() {
 				}
 				if apfl.prefetchTotal != 0 {
 					log.Infof("Async page loading read %d of %d bytes of working sets first", apfl.prefetched, apfl.prefetchTotal)
+				}
+				if apfl.readAhead != 0 {
+					log.Infof("Async page loading read %d bytes ahead of faults", apfl.readAhead)
 				}
 				apfl.mu.Unlock()
 				return
@@ -3971,6 +4134,44 @@ func (apfl *AsyncPagesFileLoad) decidePrefetch(bandwidth float64) {
 	}
 	apfl.prefetch = true
 	log.Infof("Async page loading: reading working sets (%d bytes) first; the rest of the pages file loads in about %v", prefetchTotal, estimate.Round(time.Millisecond))
+}
+
+// enqueueReadaheadLocked enqueues background reads of the pages of amfl's
+// readahead range that are not being loaded, and returns true if it could not
+// enqueue all of them.
+//
+// Preconditions:
+//   - amfl.f.mu and apfl.mu must be locked.
+//   - apfl.canEnqueue() == true.
+func (apfl *AsyncPagesFileLoad) enqueueReadaheadLocked(amfl *asyncMemoryFileLoad) bool {
+	rfr := amfl.readahead
+	ulseg := amfl.unloaded.LowerBoundSegment(max(rfr.Start, amfl.readaheadNext))
+	for ulseg.Ok() && ulseg.Start() < rfr.End {
+		if ulseg.ValuePtr().started {
+			amfl.readaheadNext = ulseg.End()
+			ulseg = ulseg.NextSegment()
+			continue
+		}
+		ulFR := ulseg.Range().Intersect(rfr)
+		ulseg = amfl.unloaded.Isolate(ulseg, ulFR)
+		// As in the sweep, take page references during reading.
+		n := apfl.enqueueRange(amfl, ulFR, ulseg.ValuePtr().off, true /* background */)
+		if n == 0 {
+			return true
+		}
+		ulFR.End = ulFR.Start + n
+		ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
+		ulseg.ValuePtr().started = true
+		amfl.readaheadNext = ulFR.End
+		amfl.f.incRefLocked(ulFR)
+		apfl.readAhead += n
+		if !apfl.canEnqueue() {
+			return true
+		}
+		ulseg = ulseg.NextSegment()
+	}
+	amfl.readahead = memmap.FileRange{}
+	return false
 }
 
 // enqueuePrefetchLocked enqueues background reads of the pages of amfl's
