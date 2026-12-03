@@ -17,13 +17,16 @@ package kernel
 import (
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
+	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
 // Dirty tracking.
@@ -69,6 +72,13 @@ type DirtyTrackingOpts struct {
 	// end of every save and restore, and restores wait for every page to be
 	// loaded; it is meant for tests and debugging.
 	Verify bool
+
+	// If CoW is not nil, saves that resume the Kernel and write a pages file
+	// from the Sentry's buffers are copy-on-write (pgalloc's cow.go): their
+	// pause ends at their save point, and their pages are written while tasks
+	// run. CoW requires tracking by write-protection, which marks every write
+	// before it lands.
+	CoW *pgalloc.CoWOpts
 }
 
 // dirtyTracking is the dirty tracking state of a Kernel.
@@ -82,8 +92,19 @@ type dirtyTracking struct {
 
 	// last is the image that the Kernel was last saved to or restored from,
 	// if it has a pages file: the parent of the next incremental save. last
-	// is only mutated with the Kernel paused, during saves and restores.
+	// is only mutated during saves and restores, which are serialized, with
+	// the Kernel paused but at the end of a copy-on-write save.
 	last *checkpointimage.Image
+
+	// If copying is not nil, it waits for the pages of the copy-on-write save
+	// that SaveTo returned from at its save point to be written, and ends the
+	// save; see TakeCoWSave.
+	copying func() error
+
+	// If copied is not nil, it is closed once the copy-on-write save whose
+	// pages are written in the background (CopyCoWSaveInBackground) has
+	// written them.
+	copied chan struct{}
 }
 
 var dirtyEscapes = metric.MustCreateNewUint64Metric("/checkpoint/dirty_tracking_escapes", metric.Uint64Metadata{
@@ -248,6 +269,108 @@ func (k *Kernel) endDirtySave(ctx context.Context, e *DirtyEpochResult, saved []
 	}
 	k.dirty.last = image
 	return k.trackDirty(ctx, saved)
+}
+
+// CoWSaveApplies returns true if a save with these arguments, as SaveTo takes
+// them, is copy-on-write: it resumes the Kernel, and writes a pages file of its
+// own from the Sentry's buffers, without completing a pre-copy or saving split
+// filesystems.
+func (k *Kernel) CoWSaveApplies(resume bool, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, precopy *Precopy, fsOpts *FSSaveOpts) bool {
+	return k.dirty.CoW != nil && k.DirtyTrackingEnabled() && resume && pagesMetadata != nil && pagesFile != nil && !pagesFile.NeedRegisterSourceFD() && precopy == nil && fsOpts == nil
+}
+
+// beginCoWSave starts a copy-on-write save at its save point, after beginSave
+// returned e and delta: it verifies e (with verification), freezes the
+// contents of saved for SaveTo to write, makes saved the tracked MemoryFiles
+// and arms every source, so that every write after the save point is marked
+// before it lands. owners identifies the private MemoryFiles of saved.
+//
+// If a page that the save reads is still being loaded asynchronously,
+// beginCoWSave fails with pgalloc.ErrCoWLoading, having changed nothing: the
+// save can then be made without copy-on-write. If it fails otherwise, the save
+// must fail with endCoWSave.
+//
+// Preconditions: The Kernel is paused and quiesced.
+func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages bool) error {
+	for _, s := range k.dirty.Sources {
+		if _, ok := s.(*WriteProtectDirtySource); !ok {
+			return fmt.Errorf("copy-on-write saves require dirty tracking by write-protection, not %q", s.Name())
+		}
+	}
+	for i, mf := range saved {
+		mf.EnableDirtyTracking()
+		opts := pgalloc.SaveOpts{
+			ExcludeCommittedZeroPages: mf == k.mf && appMFExcludeCommittedZeroPages,
+			PageHashes:                true,
+		}
+		setMemoryFileSaveOpts(&opts, mf, owners[mf], delta, nil /* precopy */, nil /* lastRound */)
+		if err := mf.FreezeForCoWSave(&opts, *k.dirty.CoW); err != nil {
+			for _, frozen := range saved[:i] {
+				frozen.CancelCoWSave()
+			}
+			return fmt.Errorf("MemoryFile %p: %w", mf, err)
+		}
+	}
+	if e != nil && k.dirty.Verify {
+		if err := verifyDirty(e, saved); err != nil {
+			return err
+		}
+	}
+	return k.trackDirty(ctx, saved)
+}
+
+// endCoWSave ends a copy-on-write save that began with beginCoWSave, as
+// endDirtySave ends other saves: if the save succeeded (err is nil), image
+// becomes the parent of the next incremental save; otherwise the copying of
+// saved stops, and e's pages are returned to the dirty sets, so that the next
+// save writes them, and every source is armed again. Tracking continued with
+// saved at the save point, unless the save failed before it.
+func (k *Kernel) endCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, image *checkpointimage.Image, err error) error {
+	if err != nil {
+		for _, mf := range saved {
+			mf.CancelCoWSave()
+		}
+		if e != nil {
+			e.Abort()
+		}
+		if armErr := k.armDirtySources(ctx, false /* paused */); armErr != nil {
+			log.Warningf("Failed to re-arm dirty tracking after a failed copy-on-write save: %v", armErr)
+		}
+		return err
+	}
+	k.dirty.last = image
+	return nil
+}
+
+// TakeCoWSave returns a function that waits for the pages of the
+// copy-on-write save that SaveTo just returned from to be written, and returns
+// the save's result; or nil if that save was not copy-on-write. Tasks may run
+// while the function waits.
+func (k *Kernel) TakeCoWSave() func() error {
+	copying := k.dirty.copying
+	k.dirty.copying = nil
+	return copying
+}
+
+// CopyCoWSaveInBackground has the copy-on-write save that copying ends
+// (TakeCoWSave) write its pages in the background, and calls done with its
+// result. The next save, and Release, wait for it (WaitCoWSave).
+func (k *Kernel) CopyCoWSaveInBackground(copying func() error, done func(error)) {
+	copied := make(chan struct{})
+	k.dirty.copied = copied
+	go func() {
+		defer close(copied)
+		done(copying())
+	}()
+}
+
+// WaitCoWSave waits for the copy-on-write save whose pages are written in the
+// background, if any, to have written them.
+func (k *Kernel) WaitCoWSave() {
+	if k.dirty.copied != nil {
+		<-k.dirty.copied
+		k.dirty.copied = nil
+	}
 }
 
 // verifyDirty checks that every page of the MemoryFiles in saved that are in
