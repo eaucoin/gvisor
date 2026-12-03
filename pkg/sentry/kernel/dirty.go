@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/log"
@@ -277,6 +278,29 @@ func (k *Kernel) endDirtySave(ctx context.Context, e *DirtyEpochResult, saved []
 // filesystems.
 func (k *Kernel) CoWSaveApplies(resume bool, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, precopy *Precopy, fsOpts *FSSaveOpts) bool {
 	return k.dirty.CoW != nil && k.DirtyTrackingEnabled() && resume && pagesMetadata != nil && pagesFile != nil && !pagesFile.NeedRegisterSourceFD() && precopy == nil && fsOpts == nil
+}
+
+// PreArmCoWSave prepares a copy-on-write save, with tasks running, just
+// before it pauses them for its save point: it makes the MemoryFiles that the
+// save saves tracked, and arms write protection in every MemoryManager it
+// reaches, in steps, so that the arm at the save point covers only the memory
+// first written since. Completeness rests on that arm, not on this one. It
+// returns the number of steps of the arm, and the longest.
+func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest time.Duration) {
+	start := time.Now()
+	k.mf.EnableDirtyTracking()
+	for _, mf := range k.privateMemoryFiles(ctx) {
+		mf.EnableDirtyTracking()
+	}
+	for _, s := range k.dirty.Sources {
+		if wp, ok := s.(*WriteProtectDirtySource); ok {
+			n, wpSteps, wpLongest := wp.preArm(ctx)
+			steps += wpSteps
+			longest = max(longest, wpLongest)
+			log.Infof("Copy-on-write save: pre-armed %d MemoryManagers in %v, in %d steps, the longest %v", n, time.Since(start), wpSteps, wpLongest)
+		}
+	}
+	return steps, longest
 }
 
 // beginCoWSave starts a copy-on-write save at its save point, after beginSave
