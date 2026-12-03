@@ -269,6 +269,10 @@ type SaveStats struct {
 	CoWStagingWaited      time.Duration
 	CoWStagingLongestWait time.Duration
 	CoWStagingPeakBytes   uint64
+
+	// CoWStagingReserveCaptures is how many times a write captured into the
+	// staging reserve, having waited CoWOpts.StagingWait.
+	CoWStagingReserveCaptures uint64
 }
 
 // SaveTo writes f's state to the given stream.
