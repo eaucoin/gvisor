@@ -223,8 +223,8 @@ static double now_ms(void) {
 // start_ticker forks the ticker, which wakes every millisecond and records
 // the longest time between two of its wakeups.
 static void start_ticker(void) {
-  longest_gap_us = mmap(NULL, PS, PROT_READ | PROT_WRITE,
-                        MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+  longest_gap_us =
+      mmap(NULL, PS, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (longest_gap_us == MAP_FAILED) die("mmap gap");
   pid_t parent = getpid();
   pid_t pid = fork();
@@ -312,7 +312,7 @@ int main(int argc, char** argv) {
         break;
       case SIGUSR2:
         report("GAP %llu\n", (unsigned long long)__atomic_exchange_n(
-                                  longest_gap_us, 0, __ATOMIC_RELAXED));
+                                 longest_gap_us, 0, __ATOMIC_RELAXED));
         break;
     }
     next += TICK_MS;
