@@ -1392,11 +1392,12 @@ func configureDirtyTracking(k *kernel.Kernel, conf *config.Config, uffd bool, tr
 	}
 	if conf.CoW == config.CoWOn {
 		opts.CoW = &pgalloc.CoWOpts{
-			StagingMax: conf.CoWStagingMax,
-			Verify:     conf.TestOnlyCoWVerify == config.DirtyTrackingVerifyHash,
-			CopyDelay:  conf.TestOnlyCoWCopyDelay,
+			StagingMax:  conf.CoWStagingMax,
+			StagingWait: conf.CoWStagingWait,
+			Verify:      conf.TestOnlyCoWVerify == config.DirtyTrackingVerifyHash,
+			CopyDelay:   conf.TestOnlyCoWCopyDelay,
 		}
-		log.Infof("Copy-on-write checkpoints: staging up to %d bytes, verification %v", conf.CoWStagingMax, conf.TestOnlyCoWVerify)
+		log.Infof("Copy-on-write checkpoints: staging up to %d bytes, waits for it up to %v, verification %v", conf.CoWStagingMax, conf.CoWStagingWait, conf.TestOnlyCoWVerify)
 		if b := conf.TestOnlyCoWBreak; b != config.DirtyTrackingBreakNone {
 			log.Warningf("TESTONLY-cow-break=%v: copy-on-write checkpoints miss the writes of a disabled path, for tests only", b)
 			pgalloc.TestOnlyDisableCoWCapturePath(dirtyMarkPaths[b])
