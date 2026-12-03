@@ -1376,6 +1376,7 @@ func (k *Kernel) saveMemoryFilesWithWorkingSet(ctx context.Context, workingSet *
 			c.StagingWaited = summary.Duration(pageStats.CoWStagingWaited)
 			c.StagingLongestWait = summary.Duration(pageStats.CoWStagingLongestWait)
 			c.StagingPeakBytes = pageStats.CoWStagingPeakBytes
+			c.StagingReserveCaptures = pageStats.CoWStagingReserveCaptures
 		}
 		if pagesMetadata != nil {
 			sum.Pages = &summary.Pages{
