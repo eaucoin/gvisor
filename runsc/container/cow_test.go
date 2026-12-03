@@ -126,8 +126,8 @@ func TestCheckpointCoWAB(t *testing.T) {
 
 // checkCoWSummary checks that the summary of a checkpoint describes its
 // copy-on-write save if cow is true, one that was not a fallback, that copied
-// its memory and held at most the default staging cap copied; and none
-// otherwise.
+// its memory and held at most the default staging cap and its reserve copied;
+// and none otherwise.
 func checkCoWSummary(t *testing.T, name string, sum *summary.Checkpoint, cow bool) {
 	t.Helper()
 	c := sum.CoW
@@ -137,8 +137,8 @@ func checkCoWSummary(t *testing.T, name string, sum *summary.Checkpoint, cow boo
 	case !cow:
 	case c == nil:
 		t.Errorf("%s: the summary describes no copy-on-write save", name)
-	case c.Fallback != "" || c.Copy <= 0 || c.Freeze <= 0 || c.PreArmSteps == 0 || c.StagingPeakBytes > 64<<20:
-		t.Errorf("%s: copy-on-write summary %+v: want no fallback, a copy, a freeze, a pre-arm, and a staging peak of at most 64 MiB", name, *c)
+	case c.Fallback != "" || c.Copy <= 0 || c.Freeze <= 0 || c.PreArmSteps == 0 || c.StagingPeakBytes > (64+8)<<20:
+		t.Errorf("%s: copy-on-write summary %+v: want no fallback, a copy, a freeze, a pre-arm, and a staging peak of at most 72 MiB", name, *c)
 	default:
 		t.Logf("%s: copy-on-write summary %+v", name, *c)
 	}

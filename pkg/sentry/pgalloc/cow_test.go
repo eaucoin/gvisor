@@ -307,6 +307,52 @@ func TestCoWSaveStagingMax(t *testing.T) {
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
+// TestCoWSaveStagingWait checks that a writer that copies more than
+// CoWOpts.StagingMax waits for the copier at most about CoWOpts.StagingWait,
+// then captures into the reserve beyond StagingMax, however late the copier
+// is, and that the save is still of its save point.
+func TestCoWSaveStagingWait(t *testing.T) {
+	tf := newCoWTestFile(t)
+	want := contents(tf.f, tf.fr)
+	const (
+		wait      = 20 * time.Millisecond
+		copyDelay = 500 * time.Millisecond
+	)
+	opts := freezeCoW(t, tf, nil, CoWOpts{StagingMax: 2 * page, StagingWait: wait, Verify: true, CopyDelay: copyDelay})
+	c := tf.f.cow.Load()
+	var (
+		wg      sync.WaitGroup
+		longest time.Duration
+	)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for _, off := range pageOffsets(tf.fr) {
+			start := time.Now()
+			tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, memmap.FileRange{off, off + page})
+			longest = max(longest, time.Since(start))
+			fillPage(tf.f, off, 9)
+		}
+	}()
+	ti := newTestPagesWriter(t).save(t, tf.f, nil, opts)
+	wg.Wait()
+	c.mu.Lock()
+	peak, waits, reserved, markLongest := c.stagedPeak, c.markWaits, c.reserveCaptures, c.markWaitedLongest
+	c.mu.Unlock()
+	if waits == 0 || reserved == 0 {
+		t.Errorf("the writer waited %d times and captured %d times into the reserve, want both", waits, reserved)
+	}
+	// The writer waits once for its wait, at most, before every page lands
+	// in the reserve, which 64 pages do not fill; never for the copier.
+	if longest >= copyDelay/2 || markLongest >= copyDelay/2 {
+		t.Errorf("a write waited %v (a mark %v), want about %v, far less than the copier's delay of %v", longest, markLongest, wait, copyDelay)
+	}
+	if peak > 2*page+cowStagingReserve {
+		t.Errorf("staging peak %d bytes, want at most %d", peak, 2*page+cowStagingReserve)
+	}
+	checkContents(t, loadTestImage(t, ti), tf.fr, want)
+}
+
 // TestCoWSaveCancel checks that a cancelled copy-on-write save stops
 // capturing, and that writers waiting for staging to drain return.
 func TestCoWSaveCancel(t *testing.T) {
