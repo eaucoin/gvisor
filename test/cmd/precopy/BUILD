@@ -12,3 +12,11 @@ cc_binary(
     linkstatic = 1,
     visibility = ["//runsc/container:__pkg__"],
 )
+
+cc_binary(
+    name = "uringloop",
+    testonly = 1,
+    srcs = ["uringloop.c"],
+    linkstatic = 1,
+    visibility = ["//runsc/container:__pkg__"],
+)
