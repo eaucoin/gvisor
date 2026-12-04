@@ -813,6 +813,11 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			// enable autosave.
 			os.RemoveAll(currentSaveDir)
 		}
+		if *cowBreak != "" {
+			// A save of a negative control kills the sandbox once it finds
+			// pages written without being captured.
+			return checkCoWNegativeControl(runscLogDir, err)
+		}
 		if err != nil {
 			return fmt.Errorf("save resume error: %v", err)
 		}
