@@ -22,9 +22,14 @@
 //
 //   uringloop COMM
 //
-// uringloop appends "READY" to COMM/out once its ring is set up.
+// uringloop appends "READY" to COMM/out once its ring is set up, and, on
+// SIGUSR1, "COMPLETED <n>": the no-ops completed so far. On an error, it
+// appends "FAIL <what>: <errno>" and exits.
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
+#include <signal.h>
+#include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -80,8 +85,32 @@ struct uring_cqe {
   uint32_t flags;
 };
 
+static const char* comm;
+
+// report appends a line to COMM/out.
+static void report(const char* format, ...) {
+  char path[4096];
+  snprintf(path, sizeof path, "%s/out", comm);
+  int out = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
+  if (out < 0) {
+    perror("open out");
+    exit(1);
+  }
+  char line[256];
+  va_list ap;
+  va_start(ap, format);
+  int n = vsnprintf(line, sizeof line, format, ap);
+  va_end(ap);
+  if (write(out, line, n) != n) {
+    perror("write out");
+    exit(1);
+  }
+  close(out);
+}
+
 static void die(const char* what) {
-  perror(what);
+  int e = errno;
+  report("FAIL %s: %d\n", what, e);
   exit(1);
 }
 
@@ -90,6 +119,7 @@ int main(int argc, char** argv) {
     fprintf(stderr, "usage: %s COMM\n", argv[0]);
     return 2;
   }
+  comm = argv[1];
   struct uring_params p;
   memset(&p, 0, sizeof p);
   int ring = syscall(NR_IO_URING_SETUP, ENTRIES, &p);
@@ -112,15 +142,19 @@ int main(int argc, char** argv) {
   uint32_t* cq_head = (uint32_t*)(rings + p.cq_off.head);
   uint32_t* cq_tail = (uint32_t*)(rings + p.cq_off.tail);
 
-  char path[4096];
-  snprintf(path, sizeof path, "%s/out", argv[1]);
-  int out = open(path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0666);
-  if (out < 0) die("open out");
-  if (write(out, "READY\n", 6) != 6) die("write out");
-  close(out);
+  sigset_t set;
+  sigemptyset(&set);
+  sigaddset(&set, SIGUSR1);
+  if (sigprocmask(SIG_BLOCK, &set, NULL)) die("sigprocmask");
+  report("READY\n");
 
   const struct timespec pause = {0, 100 * 1000};
+  const struct timespec no_wait = {0};
+  uint64_t completed = 0;
   for (uint64_t n = 0;; n++) {
+    if (sigtimedwait(&set, NULL, &no_wait) == SIGUSR1) {
+      report("COMPLETED %llu\n", (unsigned long long)completed);
+    }
     uint32_t tail = __atomic_load_n(sq_tail, __ATOMIC_ACQUIRE);
     uint32_t index = tail & sq_mask;
     memset(&sqes[index], 0, sizeof sqes[index]);
@@ -134,9 +168,12 @@ int main(int argc, char** argv) {
     }
     // Consume the completion: only the head moves; the entries are read.
     uint32_t head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
-    if (head != __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE)) {
-      __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+    if (head == __atomic_load_n(cq_tail, __ATOMIC_ACQUIRE)) {
+      errno = 0;
+      die("no completion");
     }
+    __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
+    completed++;
     nanosleep(&pause, NULL);
   }
 }

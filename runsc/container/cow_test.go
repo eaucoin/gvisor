@@ -549,7 +549,32 @@ func TestCheckpointCoWIOUring(t *testing.T) {
 				// Writes wait for the copier longer than it is delayed.
 				c.CoWStagingWait = 5 * time.Second
 				w := startPrecopyApp(t, c, "uringloop")
+				// completed returns the no-ops that uringloop completed.
+				completed := func() uint64 {
+					t.Helper()
+					if err := w.cont.SignalContainer(unix.SIGUSR1, false /* all */); err != nil {
+						t.Fatalf("error signaling uringloop: %v", err)
+					}
+					got, err := w.out.next(w.cont)
+					if err != nil {
+						t.Fatalf("uringloop did not report: %v", err)
+					}
+					n, ok := strings.CutPrefix(got, "COMPLETED ")
+					if !ok {
+						t.Fatalf("uringloop reported %q, want its completions", got)
+					}
+					v, err := strconv.ParseUint(n, 10, 64)
+					if err != nil {
+						t.Fatalf("uringloop reported %q: %v", got, err)
+					}
+					return v
+				}
+				before := completed()
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
+				// The Sentry wrote completions while the checkpoint copied.
+				if after := completed(); after < before+100 {
+					t.Errorf("uringloop completed %d no-ops during the checkpoint, want many", after-before)
+				}
 				if brk != config.DirtyTrackingBreakNone {
 					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
 						t.Errorf("checkpoint with the io_uring ring's copy disabled: got %v, want pages written without being captured", err)
