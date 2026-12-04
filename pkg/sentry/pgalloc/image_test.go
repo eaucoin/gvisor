@@ -176,6 +176,12 @@ func newTestPagesWriter(t *testing.T) *testPagesWriter {
 // does, and completes pw.
 func (pw *testPagesWriter) save(t *testing.T, f *MemoryFile, parent *testImage, opts SaveOpts) *testImage {
 	t.Helper()
+	return pw.startSave(f, parent, opts)(t)
+}
+
+// startSave starts saving f as save does, in another goroutine, and returns a
+// function that waits for the save to end and returns its image.
+func (pw *testPagesWriter) startSave(f *MemoryFile, parent *testImage, opts SaveOpts) func(t *testing.T) *testImage {
 	ip := &pgallocpb.ImageProto{
 		Layers:   []*pgallocpb.LayerProto{{}},
 		PageHash: checkpointimage.PageHashXXH64,
@@ -189,9 +195,22 @@ func (pw *testPagesWriter) save(t *testing.T, f *MemoryFile, parent *testImage, 
 	}
 
 	opts.PagesFile = pw.apfs
-	var metaBuf bytes.Buffer
-	w := checkpointimage.NewWriter(&metaBuf, ip)
-	saveErr := f.SaveTo(context.Background(), w, &opts)
+	metaBuf := new(bytes.Buffer)
+	w := checkpointimage.NewWriter(metaBuf, ip)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- f.SaveTo(context.Background(), w, &opts)
+	}()
+	return func(t *testing.T) *testImage {
+		t.Helper()
+		return pw.finishSave(t, w, metaBuf, parent, <-saved)
+	}
+}
+
+// finishSave completes pw once a save to w ended with saveErr, and returns
+// its image.
+func (pw *testPagesWriter) finishSave(t *testing.T, w *checkpointimage.Writer, metaBuf *bytes.Buffer, parent *testImage, saveErr error) *testImage {
+	t.Helper()
 	pw.apfs.MemoryFilesDone()
 	if err := <-pw.done; err != nil {
 		t.Fatalf("async page saving: %v", err)
