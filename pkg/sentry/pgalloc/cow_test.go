@@ -21,11 +21,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"math"
 	"slices"
 	"testing"
 	"time"
 
+	"github.com/cespare/xxhash/v2"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -79,6 +82,23 @@ var cowWriters = []cowWriter{
 		},
 	},
 	{
+		// tmpfs's writes to a disk-backed MemoryFile, through its FD.
+		name: "tmpfs",
+		path: DirtyMarkTmpfsWrite,
+		write: func(t *testing.T, f *MemoryFile, fr memmap.FileRange) []uint64 {
+			written := pageRange(fr, 50, 2)
+			f.MarkDirtyBy(DirtyMarkTmpfsWrite, written)
+			pg := make([]byte, page)
+			for _, off := range pageOffsets(written) {
+				patternPage(pg, off, 8)
+				if _, err := unix.Pwrite(f.FD(), pg, int64(off)); err != nil {
+					t.Fatalf("Pwrite: %v", err)
+				}
+			}
+			return pageOffsets(written)
+		},
+	},
+	{
 		name: "Decommit",
 		path: DirtyMarkDecommit,
 		write: func(t *testing.T, f *MemoryFile, fr memmap.FileRange) []uint64 {
@@ -88,7 +108,8 @@ var cowWriters = []cowWriter{
 		},
 	},
 	{
-		// Pages freed after the save point, released, and allocated again.
+		// Pages freed after the save point, released once the copier has
+		// captured them, and allocated again.
 		name: "release",
 		path: DirtyMarkDecommit,
 		write: func(t *testing.T, f *MemoryFile, fr memmap.FileRange) []uint64 {
@@ -103,14 +124,19 @@ var cowWriters = []cowWriter{
 	},
 }
 
-// newCoWTestFile returns an imageTestFile of 64 pages, tracked, as
+// newCoWTestFile returns an imageTestFile of n pages, tracked, as
 // copy-on-write saves require.
-func newCoWTestFile(t *testing.T) *imageTestFile {
+func newCoWTestFile(t *testing.T, n uint64) *imageTestFile {
 	t.Helper()
-	tf := newImageTestFile(t, 64)
-	tf.f.EnableDirtyTracking()
-	tf.f.SwapDirty(true /* paused */)
+	tf := newImageTestFile(t, n)
+	trackForCoW(tf.f)
 	return tf
+}
+
+// trackForCoW makes f tracked, as copy-on-write saves require.
+func trackForCoW(f *MemoryFile) {
+	f.EnableDirtyTracking()
+	f.SwapDirty(true /* paused */)
 }
 
 // contents returns a copy of the pages of fr in f.
@@ -143,29 +169,89 @@ func checkContents(t *testing.T, f *MemoryFile, fr memmap.FileRange, want []byte
 	}
 }
 
-// freezeCoW freezes tf.f for a copy-on-write save, a delta of parent if parent
-// is not nil, and returns the options to save it with.
-func freezeCoW(t *testing.T, tf *imageTestFile, parent *testImage, opts CoWOpts) SaveOpts {
+// freezeCoW freezes tf.f for a copy-on-write save with opts, a delta of
+// parent if parent is not nil, and returns the options to save it with and
+// the save.
+func freezeCoW(t *testing.T, tf *imageTestFile, parent *testImage, opts CoWOpts) (SaveOpts, *CoWSave) {
 	t.Helper()
+	s := NewCoWSave(opts)
 	saveOpts := SaveOpts{PageHashes: true}
 	if parent != nil {
 		saveOpts.Dirty = dirtySetOf(tf.f, tf.clean)
 		saveOpts.Base = parent.mfImage()
 	}
-	if err := tf.f.FreezeForCoWSave(&saveOpts, opts); err != nil {
+	if err := tf.f.FreezeForCoWSave(&saveOpts, s); err != nil {
 		t.Fatalf("FreezeForCoWSave: %v", err)
 	}
-	return saveOpts
+	return saveOpts, s
+}
+
+// saveCoW saves files, frozen for one copy-on-write save, in order, each with
+// its options, to one image whose pages file pw writes, and returns the first
+// error.
+func saveCoW(pw *testPagesWriter, files []*MemoryFile, opts []SaveOpts) error {
+	ip := &pgallocpb.ImageProto{Layers: []*pgallocpb.LayerProto{{}}, PageHash: checkpointimage.PageHashXXH64}
+	w := checkpointimage.NewWriter(&bytes.Buffer{}, ip)
+	var err error
+	for i, f := range files {
+		opts[i].PagesFile = pw.apfs
+		if err = f.SaveTo(context.Background(), w, &opts[i]); err != nil {
+			break
+		}
+	}
+	pw.apfs.MemoryFilesDone()
+	if perr := <-pw.done; perr != nil && err == nil {
+		err = perr
+	}
+	return err
+}
+
+// newCoWPagesWriter returns a testPagesWriter that writes its pages file to
+// w, or to its buffer if w is nil, maxWriteBytes at most at once.
+func newCoWPagesWriter(t *testing.T, w io.Writer, maxWriteBytes uint64) *testPagesWriter {
+	t.Helper()
+	pw := &testPagesWriter{done: make(chan error, 1)}
+	if w == nil {
+		w = &pw.buf
+	}
+	apfs, err := StartAsyncPagesFileSave(stateio.NewIOWriter(w, maxWriteBytes, 16, 4), func(err error) { pw.done <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave: %v", err)
+	}
+	pw.apfs = apfs
+	return pw
+}
+
+// stagingOf returns how many buffers s allocated, how many bytes marks
+// captured, how many times they waited and captured into the reserve, and the
+// longest that one waited.
+func stagingOf(s *CoWSave) (bufs int, markBytes, waits, reserved uint64, longest time.Duration) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.bufs, s.markBytes, s.markWaits, s.reserveCaptures, s.markWaitedLongest
+}
+
+// waitFor polls cond until it returns true, failing the test after
+// testWaitTimeout.
+func waitFor(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(testWaitTimeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 // TestCoWSaveIsSavePoint checks that a copy-on-write save, whole or a delta,
 // saves the memory of its save point although every kind of writer changes
-// it before the copier reads it, and that its image is the image that a save
+// it while the save copies it, and that its image is the image that a save
 // of the same moment writes, but for where in its pages file it puts pages.
 func TestCoWSaveIsSavePoint(t *testing.T) {
 	for _, delta := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delta=%v", delta), func(t *testing.T) {
-			tf := newCoWTestFile(t)
+			tf := newCoWTestFile(t, 64)
 			var parent *testImage
 			if delta {
 				parent = saveTestImage(t, tf.f, nil, nil)
@@ -185,12 +271,15 @@ func TestCoWSaveIsSavePoint(t *testing.T) {
 			}
 			want := contents(tf.f, tf.fr)
 
-			opts := freezeCoW(t, tf, parent, CoWOpts{StagingMax: math.MaxUint64, Verify: true})
+			// The copier starts late, so that writers capture most pages
+			// they write.
+			opts, _ := freezeCoW(t, tf, parent, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute, Verify: true, CopyDelay: 100 * time.Millisecond})
+			finish := newTestPagesWriter(t).startSave(tf.f, parent, opts)
 			var written []uint64
 			for _, w := range cowWriters {
 				written = append(written, w.write(t, tf.f, tf.fr)...)
 			}
-			ti := newTestPagesWriter(t).save(t, tf.f, parent, opts)
+			ti := finish(t)
 			// The next epoch holds every page written after the save point,
 			// those freed, released and allocated again included, whether the
 			// copier or a writer captured them.
@@ -248,25 +337,24 @@ func TestCoWSaveNegativeControls(t *testing.T) {
 	for _, w := range cowWriters {
 		for _, disabled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/disabled=%v", w.name, disabled), func(t *testing.T) {
-				tf := newCoWTestFile(t)
+				tf := newCoWTestFile(t, 64)
 				// Every written page holds data at the save point.
 				for _, off := range pageOffsets(tf.fr) {
 					fillPage(tf.f, off, 2)
 				}
-				opts := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, Verify: true})
+				opts, _ := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute, Verify: true, CopyDelay: 100 * time.Millisecond})
 				if disabled {
 					TestOnlyDisableCoWCapturePath(w.path)
 					t.Cleanup(func() { TestOnlyDisableCoWCapturePath(DirtyMarkNone) })
 				}
+				pw := newTestPagesWriter(t)
+				saved := make(chan error, 1)
+				go func() {
+					saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+				}()
 				w.write(t, tf.f, tf.fr)
 				TestOnlyDisableCoWCapturePath(DirtyMarkNone)
-				pw := newTestPagesWriter(t)
-				ip := &pgallocpb.ImageProto{Layers: []*pgallocpb.LayerProto{{}}, PageHash: checkpointimage.PageHashXXH64}
-				opts.PagesFile = pw.apfs
-				err := tf.f.SaveTo(context.Background(), checkpointimage.NewWriter(&bytes.Buffer{}, ip), &opts)
-				pw.apfs.MemoryFilesDone()
-				<-pw.done
-				if disabled != errors.Is(err, ErrCoWEscapes) {
+				if err := <-saved; disabled != errors.Is(err, ErrCoWEscapes) {
 					t.Errorf("SaveTo: %v, want ErrCoWEscapes: %t", err, disabled)
 				}
 			})
@@ -274,71 +362,98 @@ func TestCoWSaveNegativeControls(t *testing.T) {
 	}
 }
 
-// TestCoWSaveStagingMax checks that writers that copy more than
-// CoWOpts.StagingMax wait for the copier to write what they staged, and that
-// the save is still of its save point.
+// TestCoWSaveCapturesAlwaysDirty checks that the save point captures the pages
+// of writers that keep internal mappings (MarkAlwaysDirty), which write
+// without marks, and that CoWOpts.Verify catches their writes when that
+// capture is disabled.
+func TestCoWSaveCapturesAlwaysDirty(t *testing.T) {
+	for _, disabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("disabled=%v", disabled), func(t *testing.T) {
+			tf := newCoWTestFile(t, 64)
+			for _, off := range pageOffsets(tf.fr) {
+				fillPage(tf.f, off, 2)
+			}
+			ring := pageRange(tf.fr, 8, 2)
+			tf.f.MarkAlwaysDirty(ring)
+			defer tf.f.ClearAlwaysDirty(ring)
+			if disabled {
+				TestOnlyDisableCoWCapturePath(DirtyMarkIOUring)
+				t.Cleanup(func() { TestOnlyDisableCoWCapturePath(DirtyMarkNone) })
+			}
+			opts, _ := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute, Verify: true, CopyDelay: 100 * time.Millisecond})
+			TestOnlyDisableCoWCapturePath(DirtyMarkNone)
+			pw := newTestPagesWriter(t)
+			saved := make(chan error, 1)
+			go func() {
+				saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+			}()
+			// The ring's writer writes through its mapping, unmarked.
+			for _, off := range pageOffsets(ring) {
+				fillPage(tf.f, off, 5)
+			}
+			if err := <-saved; disabled != errors.Is(err, ErrCoWEscapes) {
+				t.Errorf("SaveTo: %v, want ErrCoWEscapes: %t", err, disabled)
+			}
+		})
+	}
+}
+
+// TestCoWSaveStagingMax checks that writers that capture more than
+// CoWOpts.StagingMax wait for the copier to write what they captured, that
+// the save holds no more buffers than StagingMax however scattered the pages
+// they capture are, and that the save is still of its save point.
 func TestCoWSaveStagingMax(t *testing.T) {
-	tf := newCoWTestFile(t)
+	tf := newCoWTestFile(t, 512)
 	want := contents(tf.f, tf.fr)
-	// The copier starts late, so that the writer stages pages and waits for
-	// them to be written.
-	opts := freezeCoW(t, tf, nil, CoWOpts{StagingMax: 2 * page, Verify: true, CopyDelay: 100 * time.Millisecond})
-	c := tf.f.cow.Load()
-	var wg sync.WaitGroup
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for _, off := range pageOffsets(tf.fr) {
+	// The copier starts late, so that the writer captures pages and waits
+	// for them to be written.
+	const limit = 2
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: limit * cowBufSize, StagingWait: time.Minute, Verify: true, CopyDelay: 100 * time.Millisecond})
+	finish := newTestPagesWriter(t).startSave(tf.f, nil, opts)
+	// Every other page, so that no two pages that a write captures are
+	// adjacent.
+	for i, off := range pageOffsets(tf.fr) {
+		if i%2 == 0 {
 			tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, memmap.FileRange{off, off + page})
 			fillPage(tf.f, off, 9)
 		}
-	}()
-	ti := newTestPagesWriter(t).save(t, tf.f, nil, opts)
-	wg.Wait()
-	c.mu.Lock()
-	peak, waits := c.stagedPeak, c.markWaits
-	c.mu.Unlock()
-	if peak > 2*page {
-		t.Errorf("staging peak %d bytes, want at most %d", peak, 2*page)
 	}
-	if waits == 0 {
-		t.Errorf("the writer never waited for staged pages to be written")
+	ti := finish(t)
+	bufs, markBytes, waits, reserved, _ := stagingOf(s)
+	if bufs > limit {
+		t.Errorf("the save allocated %d buffers, want at most %d", bufs, limit)
+	}
+	if waits == 0 || reserved != 0 {
+		t.Errorf("the writer waited %d times for captured pages to be written and captured %d times into the reserve, want to wait and never use the reserve", waits, reserved)
+	}
+	if markBytes == 0 {
+		t.Errorf("the writer captured no page")
 	}
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
-// TestCoWSaveStagingWait checks that a writer that copies more than
+// TestCoWSaveStagingWait checks that a writer that captures more than
 // CoWOpts.StagingMax waits for the copier at most about CoWOpts.StagingWait,
 // then captures into the reserve beyond StagingMax, however late the copier
 // is, and that the save is still of its save point.
 func TestCoWSaveStagingWait(t *testing.T) {
-	tf := newCoWTestFile(t)
+	tf := newCoWTestFile(t, 64)
 	want := contents(tf.f, tf.fr)
 	const (
 		wait      = 20 * time.Millisecond
 		copyDelay = 500 * time.Millisecond
 	)
-	opts := freezeCoW(t, tf, nil, CoWOpts{StagingMax: 2 * page, StagingWait: wait, Verify: true, CopyDelay: copyDelay})
-	c := tf.f.cow.Load()
-	var (
-		wg      sync.WaitGroup
-		longest time.Duration
-	)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		for _, off := range pageOffsets(tf.fr) {
-			start := time.Now()
-			tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, memmap.FileRange{off, off + page})
-			longest = max(longest, time.Since(start))
-			fillPage(tf.f, off, 9)
-		}
-	}()
-	ti := newTestPagesWriter(t).save(t, tf.f, nil, opts)
-	wg.Wait()
-	c.mu.Lock()
-	peak, waits, reserved, markLongest := c.stagedPeak, c.markWaits, c.reserveCaptures, c.markWaitedLongest
-	c.mu.Unlock()
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: wait, Verify: true, CopyDelay: copyDelay})
+	finish := newTestPagesWriter(t).startSave(tf.f, nil, opts)
+	var longest time.Duration
+	for _, off := range pageOffsets(tf.fr) {
+		start := time.Now()
+		tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, memmap.FileRange{off, off + page})
+		longest = max(longest, time.Since(start))
+		fillPage(tf.f, off, 9)
+	}
+	ti := finish(t)
+	bufs, _, waits, reserved, markLongest := stagingOf(s)
 	if waits == 0 || reserved == 0 {
 		t.Errorf("the writer waited %d times and captured %d times into the reserve, want both", waits, reserved)
 	}
@@ -347,33 +462,362 @@ func TestCoWSaveStagingWait(t *testing.T) {
 	if longest >= copyDelay/2 || markLongest >= copyDelay/2 {
 		t.Errorf("a write waited %v (a mark %v), want about %v, far less than the copier's delay of %v", longest, markLongest, wait, copyDelay)
 	}
-	if peak > 2*page+cowStagingReserve {
-		t.Errorf("staging peak %d bytes, want at most %d", peak, 2*page+cowStagingReserve)
+	if max := 1 + cowStagingReserve/cowBufSize; bufs > max {
+		t.Errorf("the save allocated %d buffers, want at most %d", bufs, max)
 	}
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
+// TestCoWSaveStagingFull checks that a write that waited CoWOpts.StagingWait
+// and found the reserve full fails the save with ErrCoWStagingFull, rather
+// than wait for the copier, and proceeds; and that the save then ends
+// promptly, however late its copier.
+func TestCoWSaveStagingFull(t *testing.T) {
+	// More than StagingMax and the reserve hold.
+	tf := newCoWTestFile(t, (2*cowBufSize+cowStagingReserve)/page)
+	const wait = 20 * time.Millisecond
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: wait, CopyDelay: time.Hour})
+	pw := newTestPagesWriter(t)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+	}()
+	start := time.Now()
+	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, tf.fr)
+	if took := time.Since(start); took > 5*time.Second {
+		t.Errorf("a write waited %v, want about %v", took, wait)
+	}
+	if c := tf.f.cow.Load(); c != nil {
+		t.Errorf("writes still capture after the save failed")
+	}
+	select {
+	case err := <-saved:
+		if !errors.Is(err, ErrCoWStagingFull) {
+			t.Errorf("SaveTo: %v, want ErrCoWStagingFull", err)
+		}
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("SaveTo did not return after the save failed")
+	}
+	if bufs, _, _, _, _ := stagingOf(s); bufs > s.reserveLimit {
+		t.Errorf("the save allocated %d buffers, want at most %d", bufs, s.reserveLimit)
+	}
+}
+
+// TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
+// larger than CoWOpts.StagingMax while the save copies, such as a 1 GiB
+// MADV_DONTNEED, holds no more buffers than StagingMax, and reads no page that
+// was never committed; and that the save is still of its save point.
+func TestCoWSaveFreesLargeRanges(t *testing.T) {
+	const (
+		size       = 1 << 30
+		dataStride = 16
+		limit      = 16
+	)
+	for _, release := range []bool{false, true} {
+		t.Run(fmt.Sprintf("release=%v", release), func(t *testing.T) {
+			f := newTestMemoryFile(t, testMemoryFileOpts{})
+			fr := allocate(t, f, size, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+			// One page of every dataStride holds data; the others were never
+			// committed.
+			var data []uint64
+			for off := fr.Start; off < fr.End; off += dataStride * page {
+				fillPage(f, off, 3)
+				data = append(data, off)
+			}
+			trackForCoW(f)
+			s := NewCoWSave(CoWOpts{StagingMax: limit * cowBufSize, StagingWait: time.Hour, CopyDelay: 100 * time.Millisecond})
+			opts := SaveOpts{PageHashes: true}
+			if err := f.FreezeForCoWSave(&opts, s); err != nil {
+				t.Fatalf("FreezeForCoWSave: %v", err)
+			}
+			finish := newTestPagesWriter(t).startSave(f, nil, opts)
+			if release {
+				f.DecRef(fr)
+				waitForRelease(t, f)
+			} else {
+				f.Decommit(fr)
+			}
+			ti := finish(t)
+			bufs, markBytes, _, reserved, _ := stagingOf(s)
+			if bufs > limit || reserved != 0 {
+				t.Errorf("the save allocated %d buffers and captured %d times into the reserve, want at most %d buffers", bufs, reserved, limit)
+			}
+			wantMarkBytes := uint64(len(data)) * page
+			if release {
+				// The releaser waits for the copier instead.
+				wantMarkBytes = 0
+			}
+			if markBytes != wantMarkBytes {
+				t.Errorf("writes captured %d bytes, want %d: the pages holding data", markBytes, wantMarkBytes)
+			}
+			if got, want := uint64(len(ti.pages)), uint64(len(data))*page; got != want {
+				t.Errorf("wrote %d bytes of pages, want %d", got, want)
+			}
+			m := ti.mfImage()
+			pg := make([]byte, page)
+			for i, off := range data {
+				if i%257 != 0 {
+					continue
+				}
+				patternPage(pg, off, 4)
+				if h, ok := m.HashAt(off); !ok || h != xxhash.Sum64(pg) {
+					t.Errorf("page %#x: hash %#x, %t, want the save point's", off, h, ok)
+				}
+				if h, ok := m.HashAt(off + page); ok && h != zeroPageXXH64 {
+					t.Errorf("page %#x: hash %#x, want zero", off+page, h)
+				}
+			}
+		})
+	}
+}
+
+// TestCoWSaveSharesStaging checks that the MemoryFiles of one save share its
+// staging: writes to all of them hold no more buffers than StagingMax.
+func TestCoWSaveSharesStaging(t *testing.T) {
+	const limit = 4
+	s := NewCoWSave(CoWOpts{StagingMax: limit * cowBufSize, StagingWait: time.Hour, Verify: true, CopyDelay: 100 * time.Millisecond})
+	tfs := []*imageTestFile{newCoWTestFile(t, 256), newCoWTestFile(t, 256)}
+	var (
+		files []*MemoryFile
+		opts  []SaveOpts
+	)
+	for _, tf := range tfs {
+		o := SaveOpts{PageHashes: true}
+		if err := tf.f.FreezeForCoWSave(&o, s); err != nil {
+			t.Fatalf("FreezeForCoWSave: %v", err)
+		}
+		files = append(files, tf.f)
+		opts = append(opts, o)
+	}
+	pw := newTestPagesWriter(t)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, files, opts)
+	}()
+	var wg sync.WaitGroup
+	for _, tf := range tfs {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for _, off := range pageOffsets(tf.fr) {
+				tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, memmap.FileRange{off, off + page})
+				fillPage(tf.f, off, 9)
+			}
+		}()
+	}
+	wg.Wait()
+	if err := <-saved; err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+	if bufs, _, _, reserved, _ := stagingOf(s); bufs > limit || reserved != 0 {
+		t.Errorf("the save allocated %d buffers and captured %d times into the reserve, want at most %d buffers", bufs, reserved, limit)
+	}
+}
+
+// gatedWriter is an io.Writer whose writes wait for gate to be closed.
+type gatedWriter struct {
+	gate chan struct{}
+	buf  bytes.Buffer
+}
+
+// Write implements io.Writer.Write.
+func (g *gatedWriter) Write(p []byte) (int, error) {
+	<-g.gate
+	return g.buf.Write(p)
+}
+
+// TestCoWSaveCopiesConcurrently checks that the copiers of all the MemoryFiles
+// of a save start with the first SaveTo, so that writes to a MemoryFile saved
+// after another do not wait for the other's copy.
+func TestCoWSaveCopiesConcurrently(t *testing.T) {
+	s := NewCoWSave(CoWOpts{StagingMax: 64 << 20, StagingWait: time.Hour, Verify: true})
+	first, second := newCoWTestFile(t, 1024), newCoWTestFile(t, 64)
+	var opts []SaveOpts
+	for _, tf := range []*imageTestFile{first, second} {
+		o := SaveOpts{PageHashes: true}
+		if err := tf.f.FreezeForCoWSave(&o, s); err != nil {
+			t.Fatalf("FreezeForCoWSave: %v", err)
+		}
+		opts = append(opts, o)
+	}
+	// No page is written until the second MemoryFile's copier has captured
+	// its pages: the first's copy cannot end before.
+	gw := &gatedWriter{gate: make(chan struct{})}
+	pw := newCoWPagesWriter(t, gw, 64<<10)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{first.f, second.f}, opts)
+	}()
+	c := second.f.cow.Load()
+	if c == nil {
+		t.Fatalf("the second MemoryFile has no page to capture")
+	}
+	deadline := time.Now().Add(testWaitTimeout)
+	for {
+		c.s.mu.Lock()
+		pending := c.pendingBytes
+		c.s.mu.Unlock()
+		if pending == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			close(gw.gate)
+			t.Fatalf("the second MemoryFile's copier did not capture its pages while the first's copy waited: %d bytes pending", pending)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	close(gw.gate)
+	if err := <-saved; err != nil {
+		t.Fatalf("SaveTo: %v", err)
+	}
+}
+
 // TestCoWSaveCancel checks that a cancelled copy-on-write save stops
-// capturing, and that writers waiting for staging to drain return.
+// capturing, that writers waiting for buffers return, and that its
+// MemoryFiles can be frozen again.
 func TestCoWSaveCancel(t *testing.T) {
-	tf := newCoWTestFile(t)
-	freezeCoW(t, tf, nil, CoWOpts{StagingMax: page})
-	// The first write is staged; the second waits for the copier, which
-	// never runs.
-	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(tf.fr, 0, 1))
+	tf := newCoWTestFile(t, 64)
+	_, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: time.Hour})
+	// The first write fills the only buffer; the second waits for the
+	// copier, which never runs.
+	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(tf.fr, 0, cowBufSize/page))
 	done := make(chan struct{})
 	go func() {
-		tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(tf.fr, 1, 1))
+		tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(tf.fr, 32, 1))
 		close(done)
 	}()
-	tf.f.CancelCoWSave()
+	s.Cancel(errors.New("test"))
 	<-done
 	if c := tf.f.cow.Load(); c != nil {
 		t.Errorf("writers still capture after the save was cancelled")
 	}
 	// A save can start again.
-	freezeCoW(t, tf, nil, CoWOpts{StagingMax: page})
-	tf.f.CancelCoWSave()
+	_, s = freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize})
+	s.Cancel(errors.New("test"))
+}
+
+// TestCoWSaveCancelStopsCopy checks that cancelling a save whose copier is
+// under way ends SaveTo promptly, rather than once every page is written.
+func TestCoWSaveCancelStopsCopy(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, CopyDelay: time.Hour})
+	pw := newTestPagesWriter(t)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+	}()
+	// SaveTo has taken the save.
+	waitFor(t, "SaveTo to start the copier", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.started
+	})
+	cancelled := errors.New("the state file failed")
+	s.Cancel(cancelled)
+	select {
+	case err := <-saved:
+		if !errors.Is(err, cancelled) {
+			t.Errorf("SaveTo: %v, want %v", err, cancelled)
+		}
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("SaveTo did not return after the save was cancelled")
+	}
+	if c := tf.f.cow.Load(); c != nil {
+		t.Errorf("writers still capture after the save was cancelled")
+	}
+	_, s = freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize})
+	s.Cancel(cancelled)
+}
+
+// TestCoWSavePushesPartialWrites checks that the copier has the pages it
+// enqueued written before it waits for buffers, although they do not fill a
+// write of the pages file.
+func TestCoWSavePushesPartialWrites(t *testing.T) {
+	tf := newCoWTestFile(t, 1024)
+	opts, _ := freezeCoW(t, tf, nil, CoWOpts{StagingMax: 4 * cowBufSize, StagingWait: time.Hour, Verify: true})
+	// Writes of up to 32 MiB: the save never holds that many bytes
+	// captured.
+	pw := newCoWPagesWriter(t, nil, 32<<20)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+	}()
+	select {
+	case err := <-saved:
+		if err != nil {
+			t.Fatalf("SaveTo: %v", err)
+		}
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("the save did not end: its copier waits for writes that wait for more pages")
+	}
+}
+
+// TestCoWSaveClearAlwaysDirtyWithoutSwapMu checks that ClearAlwaysDirty does
+// not hold the lock of swaps while its mark captures pages, which may wait
+// for buffers.
+func TestCoWSaveClearAlwaysDirtyWithoutSwapMu(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	_, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: time.Hour})
+	defer s.Cancel(errors.New("test"))
+	// Fill the only buffer.
+	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(tf.fr, 0, cowBufSize/page))
+	ring := pageRange(tf.fr, 40, 1)
+	tf.f.MarkAlwaysDirty(ring)
+	cleared := make(chan struct{})
+	go func() {
+		tf.f.ClearAlwaysDirty(ring)
+		close(cleared)
+	}()
+	waitFor(t, "ClearAlwaysDirty's mark to wait for buffers", func() bool {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.markWaiters != 0
+	})
+	other := pageRange(tf.fr, 50, 1)
+	registered := make(chan struct{})
+	go func() {
+		tf.f.MarkAlwaysDirty(other)
+		close(registered)
+	}()
+	select {
+	case <-registered:
+	case <-time.After(testWaitTimeout):
+		t.Errorf("MarkAlwaysDirty waited for ClearAlwaysDirty's capture")
+	}
+	s.Cancel(errors.New("test"))
+	<-cleared
+	<-registered
+	tf.f.ClearAlwaysDirty(other)
+}
+
+// TestCoWSaveMetadataPerSavedPage checks that a save holds its per-page arrays
+// for the pages it saves only, not for every page of the file.
+func TestCoWSaveMetadataPerSavedPage(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	parent := saveTestImage(t, tf.f, nil, nil)
+	tf.write(1, 1)
+	tf.write(30, 1)
+	tf.write(31, 1)
+	opts, s := freezeCoW(t, tf, parent, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, Verify: true})
+	c := tf.f.cow.Load()
+	if c == nil {
+		t.Fatalf("no page to capture")
+	}
+	if got := len(c.results); got != 3 {
+		t.Errorf("the save holds results for %d pages, want 3", got)
+	}
+	if got := len(c.hashes); got != 3 {
+		t.Errorf("the save holds hashes for %d pages, want 3", got)
+	}
+	want := contents(tf.f, tf.fr)
+	ti := newTestPagesWriter(t).save(t, tf.f, parent, opts)
+	s.mu.Lock()
+	metadataBytes := s.metadataBytes
+	s.mu.Unlock()
+	if pages := tf.f.TotalSize() / page; metadataBytes >= pages*4 {
+		t.Errorf("the save holds %d bytes of per-page metadata for %d pages of file: more than its bitmaps", metadataBytes, pages)
+	}
+	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
 // TestCoWSaveDuringLoad checks that a copy-on-write save does not wait for
@@ -390,12 +834,11 @@ func TestCoWSaveDuringLoad(t *testing.T) {
 	f2 := loadTestImage(t, parent, stateio.NewIOReader(gate, 64<<10, 16, 4))
 	var openGate sync.Once
 	defer openGate.Do(func() { close(gate.gate) })
-	f2.EnableDirtyTracking()
-	f2.SwapDirty(true /* paused */)
+	trackForCoW(f2)
 
 	freeze := func(opts *SaveOpts) error {
 		start := time.Now()
-		err := f2.FreezeForCoWSave(opts, CoWOpts{StagingMax: math.MaxUint64, Verify: true})
+		err := f2.FreezeForCoWSave(opts, NewCoWSave(CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, Verify: true}))
 		if d := time.Since(start); d > 5*time.Second {
 			t.Errorf("FreezeForCoWSave took %s: it waits for pages still loading", d)
 		}
