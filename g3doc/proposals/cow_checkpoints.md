@@ -87,10 +87,16 @@ those still pending first, and the copier captures them ahead of the rest. A
 1 GiB `MADV_DONTNEED` while the save copies so costs the save no staging. The
 memory freed is returned to the host as the copier passes it: the releaser
 waits for one batch (128 MiB at most) at a time, and the memory freed later
-waits behind it, until the copy ends or fails at the latest. Nor are pages
-freed while a save copies recycled for new allocations, which would capture
-them for memory thrown away: the MemoryFile allocates fresh pages instead
-until the copy ends.
+waits behind it, until the copy ends or fails at the latest. Nor are freed
+pages that are still pending recycled for new allocations, which would capture
+them for memory thrown away: the MemoryFile recycles freed pages that are no
+longer pending (copied already, or allocated after the save point), looking
+at 64 free ranges at most, and allocates fresh pages beyond them, until no
+page is left pending. The cost is memory: a freed page stays committed until
+the copier has captured it, so the sandbox holds at most its memory at the
+save point, until that is written, plus what it allocates meanwhile, however
+much it frees and allocates again, and however slow the store; as the save
+point's memory is written, it is freed and reused.
 
 All the MemoryFiles of a save share its staging: captured pages are packed into
 64 KiB buffers, reused once written, of which the save holds at most
