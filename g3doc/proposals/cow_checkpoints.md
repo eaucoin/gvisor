@@ -96,7 +96,11 @@ beyond the cap; if that is full too, the save fails
 (`pgalloc.ErrCoWStagingFull`) and the write proceeds. A write never waits for
 the store longer than that; the price is that a single write to more saved
 memory than the cap and the reserve hold, and than the copiers write in the
-wait, fails the save, and the save holds at most 72 MiB of buffers per
+wait, fails the save; the next save writes what it would have. A release
+never fails so: its tasks stay paused while it copies, and a write that finds
+the reserve full (from the Sentry itself, or from tasks that an abort
+resumed) waits for the copiers as long as they take, as the tasks of a save
+that stops them do. Either way, the save holds at most 72 MiB of buffers per
 sandbox, plus 12 bytes for each page it saves (its hashes and where each page
 went), 20 with verification, as a save without copy-on-write holds the image's
 hashes.
