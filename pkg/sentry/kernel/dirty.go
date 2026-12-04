@@ -105,6 +105,11 @@ type dirtyTracking struct {
 	// save; see TakeCoWSave.
 	copying func() error
 
+	// cowRelease is true while the saves that SaveTo makes are releases,
+	// whose tasks stay paused while they copy (SetCoWRelease). It is only
+	// mutated with saves serialized.
+	cowRelease bool
+
 	// copiedMu protects copied.
 	copiedMu sync.Mutex
 
@@ -348,7 +353,7 @@ func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []
 			return nil, ErrCoWPinned
 		}
 	}
-	cs := pgalloc.NewCoWSave(*k.dirty.CoW)
+	cs := pgalloc.NewCoWSave(k.cowOpts())
 	for _, mf := range saved {
 		mf.EnableDirtyTracking()
 		opts := pgalloc.SaveOpts{
@@ -404,6 +409,21 @@ func (k *Kernel) abandonCoWSave(ctx context.Context, e *DirtyEpochResult, cs *pg
 	}
 	mfSaveWg.Wait()
 	return k.endCoWSave(ctx, e, cs, nil /* image */, err)
+}
+
+// SetCoWRelease tells whether the saves that SaveTo makes from now on are
+// releases, which keep their tasks paused while they copy, unless aborted: a
+// copy-on-write release never fails for its staging, its writes waiting for
+// the copiers instead (pgalloc.CoWOpts.Release).
+func (k *Kernel) SetCoWRelease(release bool) {
+	k.dirty.cowRelease = release
+}
+
+// cowOpts returns the options of the next copy-on-write save.
+func (k *Kernel) cowOpts() pgalloc.CoWOpts {
+	opts := *k.dirty.CoW
+	opts.Release = k.dirty.cowRelease
+	return opts
 }
 
 // TakeCoWSave returns a function that waits for the pages of the
