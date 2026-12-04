@@ -332,6 +332,9 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			ValidateMetadata:     opts.ValidateMetadata,
 			RestoreValidatesFile: opts.RestoreValidatesFile,
 		}
+		// A release never fails for its staging; a live save may, and the
+		// next one saves what it would have.
+		k.SetCoWRelease(rel != nil)
 		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume || rel != nil, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.Parent, precopy, opts.LoadWaitDeadline, opts.Summary) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts, precopy
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
