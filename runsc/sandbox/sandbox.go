@@ -2272,6 +2272,11 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 	return s.endCheckpoint(cid, opts, &reply)
 }
 
+// ErrAbortedReleaseFailed fails a checkpoint that did not leave the sandbox
+// running, but was a copy-on-write release that was aborted, and whose image
+// then failed: the sandbox runs on, without an image.
+var ErrAbortedReleaseFailed = errors.New("the release was aborted and the container runs on, but its image failed")
+
 // endCheckpoint completes a checkpoint of container cid that the sandbox
 // answered with reply. A checkpoint that leaves the sandbox running, as one
 // with opts.Resume does and one whose copy-on-write release was aborted does,
@@ -2283,6 +2288,14 @@ func (s *Sandbox) endCheckpoint(cid string, opts CheckpointOpts, reply *controla
 	}
 	if !reply.Aborted {
 		s.Checkpointed = true
+	}
+	if reply.AbortedSaveError != "" {
+		// The sandbox runs on, without an image.
+		err := fmt.Errorf("checkpointing container %q: %w: %s", cid, ErrAbortedReleaseFailed, reply.AbortedSaveError)
+		if cpuErr := s.applyAppCPULimit(cpuPhaseLifecycle); cpuErr != nil {
+			return errors.Join(err, cpuErr)
+		}
+		return err
 	}
 	if opts.Summary != nil {
 		if reply.Summary == nil {
