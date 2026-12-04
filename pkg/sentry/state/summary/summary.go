@@ -111,20 +111,23 @@ type CoW struct {
 	// Copy is how long the memory took to be written after the save point.
 	Copy Duration `json:"copy_ms"`
 
-	// Captures and CapturedBytes are how many times, and how many bytes of
-	// memory, the sandbox's writes copied before they landed. StagingWaits
-	// is how many times a write waited for the copies held to be written,
+	// Captures and CapturedBytes are how many of the sandbox's writes copied
+	// memory before they landed, and how many bytes. StagingWaits is how
+	// many times a write waited for the copies held to be written,
 	// StagingWaited how long in all, and StagingLongestWait how long one did
-	// at most. StagingPeakBytes is the most bytes held copied and not yet
-	// written, in one memory file, StagingMax bytes at most, unless writes
-	// that waited --cow-staging-wait captured into the reserve beyond, which
-	// they did StagingReserveCaptures times.
+	// at most. StagingPeakBytes is the most bytes of buffers that the
+	// checkpoint held copies in, for all of the sandbox's memory files,
+	// --cow-staging-max at most, unless writes that waited
+	// --cow-staging-wait copied into the 8 MiB reserve beyond, which they
+	// did StagingReserveCaptures times. MetadataBytes is the size of the
+	// checkpoint's per-page arrays, 12 bytes for each page it saves.
 	Captures           uint64   `json:"captures"`
 	CapturedBytes      uint64   `json:"captured_bytes"`
 	StagingWaits       uint64   `json:"staging_waits"`
 	StagingWaited      Duration `json:"staging_waited_ms"`
 	StagingLongestWait Duration `json:"staging_longest_wait_ms"`
 	StagingPeakBytes   uint64   `json:"staging_peak_bytes"`
+	MetadataBytes      uint64   `json:"metadata_bytes"`
 
 	StagingReserveCaptures uint64 `json:"staging_reserve_captures"`
 
