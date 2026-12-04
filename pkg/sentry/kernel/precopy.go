@@ -226,6 +226,9 @@ func (k *Kernel) setPagesWriteCost(cost time.Duration) {
 //
 // Preconditions: Dirty tracking is enabled. k is running.
 func (k *Kernel) Precopy(ctx context.Context, pagesFile stateio.AsyncWriter, parent *checkpointimage.Digest, opts PrecopyOpts) (*Precopy, error) {
+	// A copy-on-write save writing its pages in the background ends first:
+	// its image is the parent of an incremental pre-copy.
+	k.WaitCoWSave()
 	return k.precopy(ctx, pagesFile, parent, k.privateMemoryFiles(ctx), opts)
 }
 

@@ -828,6 +828,9 @@ func savePrivateMFs(ctx context.Context, w io.Writer, owners []checkpoint.Resour
 //
 // Preconditions: k is not being saved or restored.
 func (k *Kernel) AwaitSaveLoads(ctx context.Context, incremental bool, deadline time.Time) error {
+	// A copy-on-write save writing its pages in the background ends first:
+	// its image is the parent of an incremental save.
+	k.WaitCoWSave()
 	for _, mf := range append([]*pgalloc.MemoryFile{k.mf}, k.privateMemoryFiles(ctx)...) {
 		var err error
 		if incremental && k.trackedSinceLastImage(mf) {
@@ -1037,9 +1040,10 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			saved = append(saved, mf)
 			owners[mf] = &fsID
 		}
+		var cs *pgalloc.CoWSave
 		if cow && err == nil {
 			freezeStart := time.Now()
-			err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
+			cs, err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
 			freeze := time.Since(freezeStart)
 			switch {
 			case errors.Is(err, pgalloc.ErrCoWLoading):
@@ -1065,13 +1069,12 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			// before.
 			defer func() {
 				if retErr != nil {
-					mfSaveWg.Wait()
-					retErr = k.endCoWSave(ctx, saveEpoch, saved, nil, retErr)
+					retErr = k.abandonCoWSave(ctx, saveEpoch, cs, &mfSaveWg, retErr)
 					return
 				}
 				k.dirty.copying = func() error {
 					mfSaveWg.Wait()
-					return k.endCoWSave(ctx, saveEpoch, saved, image, mfSaveErr)
+					return k.endCoWSave(ctx, saveEpoch, cs, image, mfSaveErr)
 				}
 			}()
 		} else {
@@ -1376,6 +1379,7 @@ func (k *Kernel) saveMemoryFilesWithWorkingSet(ctx context.Context, workingSet *
 			c.StagingWaited = summary.Duration(pageStats.CoWStagingWaited)
 			c.StagingLongestWait = summary.Duration(pageStats.CoWStagingLongestWait)
 			c.StagingPeakBytes = pageStats.CoWStagingPeakBytes
+			c.MetadataBytes = pageStats.CoWMetadataBytes
 			c.StagingReserveCaptures = pageStats.CoWStagingReserveCaptures
 		}
 		if pagesMetadata != nil {
