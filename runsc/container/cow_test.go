@@ -445,6 +445,12 @@ func releaseLines(t *testing.T, start time.Time) []string {
 	return bootLogSince(t, start, "paused for", "Save point taken", "pre-armed", "Dirty tracking: armed", "Kernel save took", "copy-on-write save copied in", "Copy-on-write release", "Release asked")
 }
 
+// cowSaveLines returns the lines that the sandboxes' boot logs wrote since
+// start on their copy-on-write saves.
+func cowSaveLines(t *testing.T, start time.Time) []string {
+	return bootLogSince(t, start, "copy-on-write save point", "copy-on-write save copied in", "Copy-on-write", "copy-on-write save:", "Release", "io_uring", "paused for")
+}
+
 // TestCheckpointCoWChurn takes copy-on-write checkpoints of the A-B writer
 // while it churns memory as well (it allocates, fills and frees regions,
 // discards pages with MADV_DONTNEED, and forks children that write their
@@ -501,10 +507,11 @@ func TestCheckpointCoWChurn(t *testing.T) {
 				}
 				broken := ctl.cow != config.DirtyTrackingBreakNone || ctl.arm
 				w := startABWriter(t, c, "-c", "64", "50")
+				start := time.Now()
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
 				if broken {
 					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
-						t.Errorf("checkpoint with %s disabled: got %v, want pages written without being captured", label, err)
+						t.Errorf("checkpoint with %s disabled: got %v, want pages written without being captured; the sandbox's lines: %v", label, err, cowSaveLines(t, start))
 					}
 					return
 				}
@@ -570,6 +577,7 @@ func TestCheckpointCoWIOUring(t *testing.T) {
 					return v
 				}
 				before := completed()
+				start := time.Now()
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
 				// The Sentry wrote completions while the checkpoint copied.
 				if after := completed(); after < before+100 {
@@ -577,7 +585,7 @@ func TestCheckpointCoWIOUring(t *testing.T) {
 				}
 				if brk != config.DirtyTrackingBreakNone {
 					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
-						t.Errorf("checkpoint with the io_uring ring's copy disabled: got %v, want pages written without being captured", err)
+						t.Errorf("checkpoint with the io_uring ring's copy disabled: got %v, want pages written without being captured; the sandbox's lines: %v", err, cowSaveLines(t, start))
 					}
 					return
 				}
@@ -769,7 +777,9 @@ func TestCheckpointCoWSaveRestoreSocket(t *testing.T) {
 				}
 
 				// A release, aborted while its memory is written: resumed at
-				// the abort.
+				// the abort. (The checkpoint above marked the sandbox
+				// checkpointed if it succeeded.)
+				l.cont.Sandbox.Checkpointed = false
 				var aborted bool
 				release := l.opts
 				release.Aborted = &aborted
