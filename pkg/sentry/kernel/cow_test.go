@@ -118,3 +118,18 @@ func TestCoWSaveInBackgroundIsLastImage(t *testing.T) {
 	}
 	k.WaitCoWSave()
 }
+
+// TestCoWReleaseOptions checks that the saves that SaveTo makes while they are
+// releases (SetCoWRelease) are copy-on-write saves that never fail for their
+// staging, and only those.
+func TestCoWReleaseOptions(t *testing.T) {
+	k := &Kernel{}
+	k.SetDirtyTracking(DirtyTrackingOpts{CoW: &pgalloc.CoWOpts{StagingMax: 64 << 20, StagingWait: 10 * time.Millisecond}})
+	for _, release := range []bool{true, false} {
+		k.SetCoWRelease(release)
+		opts := k.cowOpts()
+		if opts.Release != release || opts.StagingMax != 64<<20 || opts.StagingWait != 10*time.Millisecond {
+			t.Errorf("SetCoWRelease(%t): options %+v, want Release %t and the configured staging", release, opts, release)
+		}
+	}
+}

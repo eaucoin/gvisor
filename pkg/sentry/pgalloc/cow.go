@@ -93,6 +93,13 @@ type CoWOpts struct {
 	// (ErrCoWEscapes).
 	Verify bool
 
+	// If Release is true, the save is a release, whose tasks stay paused
+	// while it copies: a write that finds the reserve full too waits for
+	// the copiers as long as they take, as the tasks of a save that stops
+	// them do, rather than fail the save. Such writes come from the Sentry
+	// itself, or from tasks resumed by the release's abort.
+	Release bool
+
 	// CopyDelay delays the copiers, so that tests make the marks capture
 	// most pages. It must only be used by tests.
 	CopyDelay time.Duration
@@ -629,6 +636,12 @@ func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 				// The copier may have captured pages of fr meanwhile.
 				continue
 			}
+			if !c.s.spaceLocked(c.s.reserveLimit) && c.s.opts.Release {
+				// A release never fails for its staging: the write
+				// waits for the copiers, as long as they take.
+				waited += c.s.waitForBuffersLocked(0)
+				continue
+			}
 			if !c.s.spaceLocked(c.s.reserveLimit) {
 				c.s.failLocked(fmt.Errorf("a write waited %v for captured pages to be written: %w", waited, ErrCoWStagingFull))
 				break
@@ -649,23 +662,28 @@ func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 	}
 }
 
-// waitForBuffersLocked waits for buffers to be freed, at most d, and returns
-// how long it waited.
+// waitForBuffersLocked waits for buffers to be freed, at most d if d is not
+// zero, and returns how long it waited.
 //
 // +checklocks:s.mu
 func (s *CoWSave) waitForBuffersLocked(d time.Duration) time.Duration {
 	s.markWaits++
 	s.markWaiters++
-	// Wake the mark once its wait is over, if a write has not by then.
-	timer := time.AfterFunc(d, func() {
-		s.mu.Lock()
-		s.cond.Broadcast()
-		s.mu.Unlock()
-	})
+	var timer *time.Timer
+	if d != 0 {
+		// Wake the mark once its wait is over, if a write has not by then.
+		timer = time.AfterFunc(d, func() {
+			s.mu.Lock()
+			s.cond.Broadcast()
+			s.mu.Unlock()
+		})
+	}
 	start := gohacks.Nanotime()
 	s.cond.Wait()
 	waited := time.Duration(gohacks.Nanotime() - start)
-	timer.Stop()
+	if timer != nil {
+		timer.Stop()
+	}
 	s.markWaiters--
 	if s.markWaiters == 0 {
 		// Copiers left buffers to marks.
