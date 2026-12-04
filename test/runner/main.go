@@ -28,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -81,7 +82,7 @@ var (
 	dirtyUnit        = flag.Uint64("dirty-tracking-unit", 0, "with --dirty-tracking-verify, the size in bytes of the units in which dirty tracking records first writes; 0 for runsc's default")
 	dirtyTracking    = flag.String("dirty-tracking", "wp", "dirty source of -dirty-tracking-verify and -save-incremental")
 	cow              = flag.Bool("cow", false, "with -save-resume and -dirty-tracking-verify, makes saves copy-on-write, writing their memory while the test goes on, and checks that the memory each writes is the memory at its save point")
-	cowBreak         = flag.String("cow-break", "", "with -cow, a negative control: disables the copies that copy-on-write saves make before the writes of the dirty tracking path named (--TESTONLY-cow-break), and passes only if a save finds pages written without being captured")
+	cowBreak         = flag.String("cow-break", "", "with -cow, a negative control: disables the copies that copy-on-write saves make before the writes of the dirty tracking path named (--TESTONLY-cow-break), and passes only if the save of one of its test cases finds pages written without being captured by that path, and the others pass")
 	cowCopyDelay     = flag.Duration("cow-copy-delay", 20*time.Millisecond, "with -cow, how long the copier of each save starts late (--TESTONLY-cow-copy-delay), so that the test's writes after a save point reach most pages first")
 	cowStagingWait   = flag.Duration("cow-staging-wait", 5*time.Second, "with -cow, --cow-staging-wait: by default longer than -cow-copy-delay, so that writes wait for the delayed copier rather than fail the save")
 	saveIncremental  = flag.Bool("save-incremental", false, "with -save, makes saves incremental, of the image the sandbox was restored from, in chains of at most incrementalChainLength images that each start with a full save, and restores from the chain of images")
@@ -880,10 +881,17 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	return err
 }
 
-// checkCoWNegativeControl returns nil if a copy-on-write save of a negative
-// control (-cow-break) found pages written without being captured, as its
-// runsc logs in runscLogDir say, and an error saying that the control passed
-// otherwise; runErr is the test's own result.
+// cowEscapes counts the test cases of a negative control (-cow-break) whose
+// save found pages written without being captured by the path it disabled.
+// Test cases run one after the other.
+var cowEscapes int
+
+// checkCoWNegativeControl judges a test case of a negative control
+// (-cow-break), whose own result is runErr: one whose copy-on-write save
+// found pages written without being captured by the path it disabled, as the
+// boot log in runscLogDir says, passes and is counted in cowEscapes, whatever
+// the test did; any other passes or fails as the test did. The control as a
+// whole passes only if some test case escaped (checkCoWNegativeControlEscaped).
 func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 	if runscLogDir == "" {
 		return fmt.Errorf("a negative control needs runsc logs")
@@ -893,12 +901,16 @@ func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 		return err
 	}
 	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), ".boot.txt") {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(runscLogDir, file.Name()))
 		if err != nil {
 			return err
 		}
-		if strings.Contains(string(data), "pages written without being captured") {
-			log.Infof("Negative control: a save found pages written without being captured, as it must with -cow-break=%s (the test: %v).", *cowBreak, runErr)
+		if line := cowNegativeControlEscape(string(data), *cowBreak); line != "" {
+			log.Infof("Negative control: a save found pages written without being captured by the path disabled, as it must with -cow-break=%s (the test: %v): %s", *cowBreak, runErr, line)
+			cowEscapes++
 			// The test, killed by the save, left the file that says it
 			// exited before it ended.
 			if f, ok := os.LookupEnv("TEST_PREMATURE_EXIT_FILE"); ok {
@@ -907,7 +919,49 @@ func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("negative control -cow-break=%s: no save found pages written without being captured (the test: %v)", *cowBreak, runErr)
+	if runErr != nil {
+		return fmt.Errorf("negative control -cow-break=%s: no save found pages written without being captured by the path disabled, and the test failed: %v", *cowBreak, runErr)
+	}
+	return nil
+}
+
+// checkCoWNegativeControlEscaped returns an error unless some test case of a
+// negative control (-cow-break) escaped (cowEscapes): the control passes only
+// if the path it disabled let pages be written without being captured.
+func checkCoWNegativeControlEscaped(cases int) error {
+	if cases != 0 && cowEscapes == 0 {
+		return fmt.Errorf("negative control -cow-break=%s: none of its %d test cases' saves found pages written without being captured by the path disabled", *cowBreak, cases)
+	}
+	return nil
+}
+
+// cowEscapeRegexp matches the line of a boot log that says that a
+// copy-on-write save found pages written without being captured, while the
+// captures of a path were disabled: how many pending pages that path skipped,
+// and how many of the first pages written without being captured they hold.
+var cowEscapeRegexp = regexp.MustCompile(`pages written without being captured, starting at .*; the path whose captures are disabled skipped (\d+) pending pages, which hold (\d+) of the first (\d+)`)
+
+// cowNegativeControlEscape returns the line of bootLog, the boot log of a
+// negative control with -cow-break=path, that says that a save found pages
+// written without being captured, all of those it reports skipped by the
+// disabled path; or "" if there is none, or the path disabled is not path.
+func cowNegativeControlEscape(bootLog, path string) string {
+	if !strings.Contains(bootLog, "TESTONLY-cow-break="+path+":") {
+		return ""
+	}
+	for _, line := range strings.Split(bootLog, "\n") {
+		m := cowEscapeRegexp.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		skipped, _ := strconv.ParseUint(m[1], 10, 64)
+		held, _ := strconv.ParseUint(m[2], 10, 64)
+		first, _ := strconv.ParseUint(m[3], 10, 64)
+		if skipped != 0 && first != 0 && held == first {
+			return line
+		}
+	}
+	return ""
 }
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.
@@ -1384,6 +1438,20 @@ func main() {
 				},
 			})
 		}
+	}
+
+	if *cowBreak != "" {
+		// After every test case: the shard is the whole control (see
+		// cow_negative_control in defs.bzl).
+		cases := len(indices)
+		tests = append(tests, testing.InternalTest{
+			Name: "CoWNegativeControlEscaped",
+			F: func(t *testing.T) {
+				if err := checkCoWNegativeControlEscaped(cases); err != nil {
+					t.Fatal(err)
+				}
+			},
+		})
 	}
 
 	// When oneSandbox=false, we need to collate the XMLs produced by each individual test case.

@@ -516,7 +516,8 @@ def syscall_test(
       cow_negative_control: if not empty, a dirty tracking path (as
         --TESTONLY-cow-break names it) whose copies a negative control of the
         copy-on-write variant disables, on systrap: it passes only if a save
-        finds pages written without being captured.
+        of one of its test cases finds pages written without being captured by
+        that path, and the other test cases pass.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
     """
     if not tags:
@@ -788,7 +789,9 @@ def syscall_test(
                     nftables = nftables,
                     kvm_use_cpu_nums = kvm_use_cpu_nums,
                     in_sandbox_cgroup = in_sandbox_cgroup,
-                    **kwargs
+                    # One shard: the control passes if any of its test
+                    # cases' saves find escapes.
+                    **dict(kwargs, shard_count = 1)
                 )
 
         # Add save resume variant to all other variants generated above.
