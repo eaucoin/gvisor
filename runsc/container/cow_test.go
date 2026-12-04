@@ -770,7 +770,9 @@ func TestCheckpointCoWSaveRestoreSocket(t *testing.T) {
 				// The copy outlasts the test's waits for the resume.
 				c.TestOnlyCoWCopyDelay = 3 * time.Second
 				c.CoWStagingWait = 5 * time.Second
-				c.TestOnlyCoWCopyFail = fail
+				if fail {
+					c.TestOnlyCoWCopy = config.CoWCopyFail
+				}
 				l := startCoWSocketListener(t, c)
 
 				// Leaving the container running: resumed at the save point.
