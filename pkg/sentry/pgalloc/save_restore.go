@@ -800,6 +800,11 @@ type AsyncPagesFileSave struct {
 	exited  bool
 	exitErr error
 
+	// If abortErr is not nil, the async page saver goroutine exits with it
+	// once its in-flight writes end, without making the others (abort).
+	// abortErr is protected by mu.
+	abortErr error
+
 	// stStatus communicates state from MemoryFile.SaveTo() and its callers to
 	// the goroutine.
 	stStatus syncevent.Waiter
@@ -1006,6 +1011,19 @@ func (apfs *AsyncPagesFileSave) Flush() error {
 	apfs.mu.Unlock()
 	apfs.stStatus.Notify(apsSTFlush)
 	return <-done
+}
+
+// abort ends async page saving with err as soon as the writes in flight end:
+// the pages enqueued and not yet being written are not written, their ranges
+// released. A save that failed calls it, so that it does not wait for the
+// pages it will not use to be written.
+func (apfs *AsyncPagesFileSave) abort(err error) {
+	apfs.mu.Lock()
+	if !apfs.exited && apfs.abortErr == nil {
+		apfs.abortErr = err
+	}
+	apfs.mu.Unlock()
+	apfs.stStatus.Notify(apsSTFlush)
 }
 
 // push has every page enqueued so far written, as Flush does, without waiting
@@ -1285,6 +1303,13 @@ func (apfs *AsyncPagesFileSave) main() {
 			panic("main loop invariant failed")
 		}
 		apfs.mu.Lock()
+		if err := apfs.abortErr; err != nil {
+			// The writes that will not be made release their ranges, as
+			// the deferred function does once in-flight writes end.
+			apfs.mu.Unlock()
+			apfs.err = err
+			return
+		}
 		apfs.aw.Reserve(apfs.saveOff)
 		for !apfs.unsaved.Empty() {
 			mfr := apfs.unsaved.PeekFrontPtr()
