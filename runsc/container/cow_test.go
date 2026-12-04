@@ -25,9 +25,11 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/state/statefile"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
 )
@@ -69,17 +71,88 @@ func (w *abwriter) gap() time.Duration {
 	return time.Duration(n) * time.Microsecond
 }
 
+// cowABDeltas is the number of deltas that TestCheckpointCoWAB takes of each
+// writer after its whole image, each of the one before.
+const cowABDeltas = 5
+
+// cowABSample is what TestCheckpointCoWAB measured of one checkpoint.
+type cowABSample struct {
+	// gap is the writer's longest gap during the checkpoint, and pause the
+	// pause that the sandbox reported.
+	gap, pause time.Duration
+	// cow is the checkpoint's copy-on-write summary, nil if it had none.
+	cow *summary.CoW
+}
+
+// cowABArm collects the samples of one arm of TestCheckpointCoWAB: the whole
+// checkpoints, and the deltas.
+type cowABArm struct {
+	whole, deltas []cowABSample
+}
+
+// percentile returns the p-th percentile of ds, by nearest rank.
+func percentile(ds []time.Duration, p float64) time.Duration {
+	if len(ds) == 0 {
+		return 0
+	}
+	ds = slices.Clone(ds)
+	slices.Sort(ds)
+	i := int(p/100*float64(len(ds))+0.5) - 1
+	return ds[min(max(i, 0), len(ds)-1)]
+}
+
+// describeCoWAB sums up samples in one line: the gap, the pause and what is left of
+// the gap beyond the pause, at p50 and the most; and of copy-on-write saves,
+// the freeze, the longest pre-arm step and the copy at p50, and the longest
+// staging wait.
+func describeCoWAB(samples []cowABSample) string {
+	var gaps, pauses, beyond, freezes, steps, copies, waits []time.Duration
+	for _, s := range samples {
+		gaps = append(gaps, s.gap)
+		pauses = append(pauses, s.pause)
+		beyond = append(beyond, s.gap-s.pause)
+		if c := s.cow; c != nil {
+			freezes = append(freezes, time.Duration(c.Freeze))
+			steps = append(steps, time.Duration(c.PreArmLongestStep))
+			copies = append(copies, time.Duration(c.Copy))
+			waits = append(waits, time.Duration(c.StagingLongestWait))
+		}
+	}
+	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d)/float64(time.Millisecond)) }
+	line := fmt.Sprintf("n=%d gap %s/%s pause %s/%s beyond %s/%s", len(samples), ms(percentile(gaps, 50)), ms(percentile(gaps, 100)), ms(percentile(pauses, 50)), ms(percentile(pauses, 100)), ms(percentile(beyond, 50)), ms(percentile(beyond, 100)))
+	if len(freezes) != 0 {
+		line += fmt.Sprintf(" freeze %s pre-arm-step %s/%s copy %s staging-wait %s", ms(percentile(freezes, 50)), ms(percentile(steps, 50)), ms(percentile(steps, 100)), ms(percentile(copies, 50)), ms(percentile(waits, 100)))
+	}
+	return line + " (ms, p50/max)"
+}
+
 // TestCheckpointCoWAB takes copy-on-write checkpoints of the A-B writer while
 // it rewrites random pages of its 64 MiB at 1 to 200 MiB/s, to the local disk
 // and to a store that takes 16 MiB/s, a whole image (whose save point starts
-// dirty tracking) and then a delta of it, with dirty tracking and the
-// captured pages verified: every page that a checkpoint writes must be the
-// page at its save point, and each image, restored, must pass the writer's
-// check of every page. The writer's longest gap during each checkpoint, which
-// is how long the checkpoint kept the sandbox from running, and the pause
-// that the sandbox reports, are logged beside those of checkpoints that are
-// not copy-on-write, which write their pages in the pause.
+// dirty tracking) and then deltas, each of the one before, with dirty tracking
+// and the captured pages verified: every page that a checkpoint writes must be
+// the page at its save point, and the images, restored, must pass the
+// writer's check of every page. The writer's longest gap during each
+// checkpoint, which is how long the checkpoint kept the sandbox from running,
+// and the pause that the sandbox reports, are summed up per arm beside those
+// of checkpoints that are not copy-on-write, which write their pages in the
+// pause, in a few lines at the end: the sandboxes' own logs are kept quiet,
+// so that the test's output stays small enough to be shown.
 func TestCheckpointCoWAB(t *testing.T) {
+	log.SetLevel(log.Info)
+	defer log.SetLevel(log.Debug)
+	var (
+		mu   sync.Mutex
+		arms = make(map[string]*cowABArm)
+		keys []string
+	)
+	t.Cleanup(func() {
+		slices.Sort(keys)
+		for _, k := range keys {
+			t.Logf("%s whole: %s", k, describeCoWAB(arms[k].whole))
+			t.Logf("%s deltas: %s", k, describeCoWAB(arms[k].deltas))
+		}
+	})
 	for name, conf := range configs(t, true /* noOverlay */) {
 		for _, store := range []struct {
 			name string
@@ -90,32 +163,44 @@ func TestCheckpointCoWAB(t *testing.T) {
 		} {
 			for _, rateMiB := range []int{1, 10, 50, 200} {
 				for _, cow := range []bool{false, true} {
-					t.Run(fmt.Sprintf("%s/%s/%dMiBps/cow=%v", name, store.name, rateMiB, cow), func(t *testing.T) {
-						start := time.Now()
-						w := startABWriter(t, cowConf(t, conf, store.rate, cow, config.DirtyTrackingBreakNone), "64", fmt.Sprint(rateMiB))
+					key := fmt.Sprintf("%s/%s/%dMiBps/cow=%v", name, store.name, rateMiB, cow)
+					t.Run(key, func(t *testing.T) {
+						c := cowConf(t, conf, store.rate, cow, config.DirtyTrackingBreakNone)
+						c.Debug, c.Strace, c.LogPackets = false, false, false
+						w := startABWriter(t, c, "64", fmt.Sprint(rateMiB))
 						w.gap()
-						var wholeSum, deltaSum summary.Checkpoint
-						whole, err := w.checkpoint(sandbox.CheckpointOpts{Summary: &wholeSum})
-						if err != nil {
-							t.Fatalf("error checkpointing whole: %v", err)
+						var arm cowABArm
+						take := func(parent string) (string, cowABSample) {
+							t.Helper()
+							var sum summary.Checkpoint
+							image, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: parent, Summary: &sum})
+							if err != nil {
+								t.Fatalf("error checkpointing (parent %q): %v", parent, err)
+							}
+							s := cowABSample{gap: w.gap(), pause: time.Duration(sum.Save.Pause), cow: sum.CoW}
+							checkCoWSummary(t, image, &sum, cow)
+							return image, s
 						}
-						wholeGap := w.gap()
-						delta, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole, Summary: &deltaSum})
-						if err != nil {
-							t.Fatalf("error checkpointing incrementally: %v", err)
+						whole, s := take("")
+						arm.whole = append(arm.whole, s)
+						chain := []string{whole}
+						for i := 0; i < cowABDeltas; i++ {
+							delta, s := take(chain[len(chain)-1])
+							arm.deltas = append(arm.deltas, s)
+							chain = append(chain, delta)
 						}
-						deltaGap := w.gap()
-						checkCoWSummary(t, "whole", &wholeSum, cow)
-						checkCoWSummary(t, "delta", &deltaSum, cow)
-						t.Logf("longest gap: whole %v, delta %v; the sandbox's pauses: %v", wholeGap, deltaGap, savePauses(t, start))
+						mu.Lock()
+						arms[key] = &arm
+						keys = append(keys, key)
+						mu.Unlock()
 
 						w.restore(whole, nil)
 						if got := w.check(); !strings.HasPrefix(got, "PASS ") {
 							t.Errorf("abwriter's check after restoring the whole image: %s", got)
 						}
-						w.restore(delta, []string{whole})
+						w.restore(chain[len(chain)-1], chain[:len(chain)-1])
 						if got := w.check(); !strings.HasPrefix(got, "PASS ") {
-							t.Errorf("abwriter's check after restoring the delta: %s", got)
+							t.Errorf("abwriter's check after restoring the last delta: %s", got)
 						}
 					})
 				}
@@ -142,13 +227,6 @@ func checkCoWSummary(t *testing.T, name string, sum *summary.Checkpoint, cow boo
 	default:
 		t.Logf("%s: copy-on-write summary %+v", name, *c)
 	}
-}
-
-// savePauses returns the lines that the sandboxes' boot logs wrote since
-// start in which they say how their checkpoints paused them and took their
-// save points.
-func savePauses(t *testing.T, start time.Time) []string {
-	return bootLogSince(t, start, "paused for", "Save point taken", "pre-armed", "Dirty tracking: armed", "Kernel save took", "copy-on-write save copied in", "pages written")
 }
 
 // bootLogSince returns the lines that the sandboxes' boot logs wrote since
