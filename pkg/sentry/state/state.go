@@ -354,20 +354,22 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			ValidateMetadata:     opts.ValidateMetadata,
 			RestoreValidatesFile: opts.RestoreValidatesFile,
 		}
-		// A release never fails for its staging; a live save may, and the
-		// next one saves what it would have.
-		k.SetCoWRelease(rel != nil)
-		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume || rel != nil, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.Parent, precopy, opts.LoadWaitDeadline, opts.Summary) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts, precopy
+		// A release never fails for its staging, until it is aborted; a live
+		// save may, and the next one saves what it would have.
+		err = k.SaveTo(ctx, wc, opts.PagesMetadata, opts.PagesFile, opts.AppMFExcludeCommittedZeroPages, opts.Resume || rel != nil, rel != nil, opts.FSSaveOpts, vfsOpts, opts.GraphEngine, opts.Parent, precopy, opts.LoadWaitDeadline, opts.Summary) // transfers ownership of wc, opts.PagesMetadata, opts.PagesFile, opts.FSSaveOpts, precopy
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil
-		if copying := k.TakeCoWSave(); copying != nil && rel != nil {
+		if copying, endRelease := k.TakeCoWSave(); copying != nil && rel != nil {
 			// A copy-on-write release keeps its tasks paused until its
-			// pages are written, unless it is aborted first.
+			// pages are written, unless it is aborted first: its tasks
+			// resume then, and the save goes on as a live one, which they
+			// never wait for without bound.
 			copyStart := time.Now()
 			var aborted bool
 			var resumedAfterAbort time.Duration
 			aborted, resumedAfterAbort, err = rel.copy(copying, func() {
+				endRelease()
 				opts.Resume = true
 				opts.ReleaseAborted = true
 				k.BeforeResume(ctx)
