@@ -227,7 +227,7 @@ func RegisterFlags(flagSet *flag.FlagSet) {
 	flagSet.Var(dirtyTrackingVerifyModePtr(DirtyTrackingVerifyOff), "TESTONLY-cow-verify", "TEST ONLY; off (default), or hash: with --cow=on, every checkpoint hashes its memory at its save point, and fails if the memory it writes differs.")
 	flagSet.Var(dirtyTrackingBreakPtr(DirtyTrackingBreakNone), "TESTONLY-cow-break", "TEST ONLY; do not ever use! With --cow=on, disables the copies made before the writes that one of --TESTONLY-dirty-tracking-break's paths marks, so that tests can check that --TESTONLY-cow-verify catches the writes it then misses.")
 	flagSet.Duration("TESTONLY-cow-copy-delay", 0, "TEST ONLY; with --cow=on, delays the writing of a checkpoint's memory after its save point, so that the sandbox's writes copy most pages.")
-	flagSet.Bool("TESTONLY-cow-copy-fail", false, "TEST ONLY; with --cow=on, makes the writing of every checkpoint's memory fail once --TESTONLY-cow-copy-delay has passed.")
+	flagSet.Var(cowCopyOutcomePtr(CoWCopyWrite), "TESTONLY-cow-copy", "TEST ONLY; write (default)|fail: with --cow=on and fail, makes the writing of every checkpoint's memory fail once --TESTONLY-cow-copy-delay has passed.")
 	flagSet.String("TESTONLY-autosave-image-path", "", "TEST ONLY; enable auto save for syscall tests and set path for state file.")
 	flagSet.Bool("TESTONLY-autosave-resume", false, "TEST ONLY; enable auto save and resume for syscall tests and set path for state file.")
 	flagSet.String("TESTONLY-autosave-compression", "flate-best-speed", "TEST ONLY; compression level of auto saves for syscall tests: none|flate-best-speed.")
