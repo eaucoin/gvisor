@@ -14,6 +14,14 @@ cc_binary(
 )
 
 cc_binary(
+    name = "pwriter",
+    testonly = 1,
+    srcs = ["pwriter.c"],
+    linkstatic = 1,
+    visibility = ["//runsc/container:__pkg__"],
+)
+
+cc_binary(
     name = "uringloop",
     testonly = 1,
     srcs = ["uringloop.c"],
