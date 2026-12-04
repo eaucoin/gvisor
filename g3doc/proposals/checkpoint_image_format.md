@@ -177,6 +177,21 @@ read through a checkpoint gofer find their layers as the objects
 `layers/<d>/pages_meta.img` and `layers/<d>/pages.img` under the image's prefix,
 and the Sentry checks their identity itself.
 
+An object store may keep a pages file compressed, as the object of its key with
+`.lz4`: independent [LZ4 blocks][lz4-block] that hold the pages file's bytes in
+order, at most 4 MiB of them each, then the seek table of the
+[zstd seekable format][zstd-seekable], whose entries say each block's size
+stored and decompressed and the CRC-32 of the bytes it decompresses to. The S3
+checkpoint gofer reads the files its options name so (`compressed_pages`, with
+each one's codec, `lz4`, its size, its object's size and the size and SHA-256 of
+its seek table): it reads the seek table once, with one GET, and checks it, then serves
+each read of the pages file with one GET of the frames that hold its bytes,
+decoded as they arrive, as many at once as the sandbox has CPUs.
+The pages file it serves is the raw one, byte for byte, so the image, its
+identity and every layer that refers to it are the same however it is stored,
+and an image may have layers stored either way. runsc reads local pages files
+raw only.
+
 Nothing in a layer refers to the images that use it, so any image can be the
 layer of any number of others: a template can be the parent of every sandbox
 started from it, and is stored once.
@@ -341,3 +356,16 @@ offset and updates its extent, and a tool can lay out the working set first so
 that a restore's sequential background read loads it first. Without a header,
 the pages file stays readable with `O_DIRECT` and by byte ranges from object
 stores.
+
+**Compression in the store, not in the image.** A compressed pages file is
+another stored form of the same file, not another version of the format: the
+image's identity cannot depend on how a store keeps it, so that a sandbox
+restored from a compressed copy saves deltas whose parent the node holds raw,
+and the reverse. Independent frames keep reads by byte ranges: a read fetches
+and decodes the frames that hold its bytes, at most a frame more at each end.
+The decoder is the checkpoint gofer's, outside the Sentry. LZ4 rather than zstd:
+a restore decodes within the sandbox's CPU limit, which it shares with the
+Sentry, and LZ4 decodes some four times faster for some 40 % more bytes stored.
+
+[lz4-block]: https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md
+[zstd-seekable]: https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md
