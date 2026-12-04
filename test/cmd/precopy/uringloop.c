@@ -17,14 +17,15 @@
 // the sandbox's memory: the Sentry writes the ring through a mapping that it
 // keeps, without the marks that copy-on-write checkpoints copy memory before,
 // so that only the copy of the ring at the save point keeps the image exact.
-// The ring has many more completion entries than one page holds, so that most
-// completions land on pages that uringloop never writes itself.
+// The completion ring spans 1 MiB, and uringloop completes 8192 no-ops before
+// it is ready, so that the completions that follow land in pages, and in
+// dirty tracking units of up to 64 KiB, that uringloop never writes itself.
 //
 //   uringloop COMM
 //
-// uringloop appends "READY" to COMM/out once its ring is set up, and, on
-// SIGUSR1, "COMPLETED <n>": the no-ops completed so far. On an error, it
-// appends "FAIL <what>: <errno>" and exits.
+// uringloop appends "READY" to COMM/out once it has completed its first
+// no-ops, and, on SIGUSR1, "COMPLETED <n>": the no-ops completed since. On an
+// error, it appends "FAIL <what>: <errno>" and exits.
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
@@ -46,8 +47,11 @@
 #define IORING_OFF_SQES 0x10000000ULL
 #define IORING_OP_NOP 0
 
-// Submission entries; the completion ring has twice as many.
-#define ENTRIES 2048
+// Submission entries; the completion ring has twice as many, of 16 bytes.
+#define ENTRIES 32768
+
+// The no-ops completed before uringloop is ready: 128 KiB of completions.
+#define PREFILL 8192
 
 struct sqring_offsets {
   uint32_t head, tail, ring_mask, ring_entries, flags, dropped, array, resv1;
@@ -146,14 +150,16 @@ int main(int argc, char** argv) {
   sigemptyset(&set);
   sigaddset(&set, SIGUSR1);
   if (sigprocmask(SIG_BLOCK, &set, NULL)) die("sigprocmask");
-  report("READY\n");
 
   const struct timespec pause = {0, 100 * 1000};
   const struct timespec no_wait = {0};
   uint64_t completed = 0;
   for (uint64_t n = 0;; n++) {
-    if (sigtimedwait(&set, NULL, &no_wait) == SIGUSR1) {
-      report("COMPLETED %llu\n", (unsigned long long)completed);
+    if (n == PREFILL) {
+      report("READY\n");
+    }
+    if (n >= PREFILL && sigtimedwait(&set, NULL, &no_wait) == SIGUSR1) {
+      report("COMPLETED %llu\n", (unsigned long long)(completed - PREFILL));
     }
     uint32_t tail = __atomic_load_n(sq_tail, __ATOMIC_ACQUIRE);
     uint32_t index = tail & sq_mask;
@@ -174,6 +180,8 @@ int main(int argc, char** argv) {
     }
     __atomic_store_n(cq_head, head + 1, __ATOMIC_RELEASE);
     completed++;
-    nanosleep(&pause, NULL);
+    if (n >= PREFILL) {
+      nanosleep(&pause, NULL);
+    }
   }
 }
