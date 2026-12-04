@@ -86,7 +86,8 @@ type CoWOpts struct {
 	// StagingWait is the longest that a write waits for captured pages to be
 	// written, in all: then it captures into a reserve of cowStagingReserve
 	// bytes beyond StagingMax, and if that is full too, the save fails with
-	// ErrCoWStagingFull and the write proceeds.
+	// ErrCoWStagingFull and the write proceeds; unless the save is a
+	// release (Release), whose write waits on.
 	StagingWait time.Duration
 
 	// If Verify is true, FreezeForCoWSave hashes every page that the save
@@ -98,7 +99,9 @@ type CoWOpts struct {
 	// while it copies: a write that finds the reserve full too waits for
 	// the copiers as long as they take, as the tasks of a save that stops
 	// them do, rather than fail the save. Such writes come from the Sentry
-	// itself, or from tasks resumed by the release's abort.
+	// itself. A release that is aborted resumes its tasks, and ends this
+	// first (CoWSave.EndRelease): from then on the save is a live one,
+	// and fails rather than block the tasks without bound.
 	Release bool
 
 	// CopyDelay delays the copiers, so that tests make the marks capture
@@ -120,7 +123,8 @@ var ErrCoWEscapes = errors.New("pages written without being captured")
 
 // ErrCoWStagingFull fails a copy-on-write save of which a write waited
 // CoWOpts.StagingWait for captured pages to be written, and found the
-// reserve full too: the write proceeds, and the save is abandoned.
+// reserve full too: the write proceeds, and the save is abandoned. A release
+// never fails so, until it is aborted (CoWSave.EndRelease).
 var ErrCoWStagingFull = errors.New("copy-on-write staging and its reserve are full")
 
 // cowStagingFullSaves counts the copy-on-write saves that failed with
@@ -217,6 +221,11 @@ type CoWSave struct {
 	// +checklocks:mu
 	started bool
 
+	// release is opts.Release until EndRelease.
+	//
+	// +checklocks:mu
+	release bool
+
 	// If err is not nil, the save failed: marks stop capturing, and copiers
 	// stop.
 	//
@@ -285,6 +294,7 @@ func NewCoWSave(opts CoWOpts) *CoWSave {
 		limit:    int(max(opts.StagingMax/cowBufSize, 1)),
 		sweepMax: max(min(cowSweepInFlightMax, opts.StagingMax/4), cowBufSize),
 		failed:   make(chan struct{}),
+		release:  opts.Release,
 	}
 	s.reserveLimit = s.limit + cowStagingReserve/cowBufSize
 	s.cond.L = &s.mu
@@ -604,7 +614,8 @@ type cowCaptureMode int
 
 const (
 	// cowCaptureMark is a write's mark: it waits CoWOpts.StagingWait at most
-	// for buffers, then captures into the reserve, or fails the save.
+	// for buffers, then captures into the reserve, or fails the save; or, in
+	// a release, waits on (CoWOpts.Release).
 	cowCaptureMark cowCaptureMode = iota
 
 	// cowCaptureSavePoint is the save point, which captures the pages of
@@ -688,7 +699,7 @@ func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 				// The copier may have captured pages of fr meanwhile.
 				continue
 			}
-			if !c.s.spaceLocked(c.s.reserveLimit) && c.s.opts.Release {
+			if !c.s.spaceLocked(c.s.reserveLimit) && c.s.release {
 				// A release never fails for its staging: the write
 				// waits for the copiers, as long as they take.
 				waited += c.s.waitForBuffersLocked(0)
@@ -949,6 +960,21 @@ func (s *CoWSave) Cancel(err error) {
 		}
 		c.f.mu.Unlock()
 	}
+}
+
+// EndRelease ends the release semantics of s (CoWOpts.Release), for a release
+// that is aborted before its tasks resume: from then on, a write that finds
+// the staging and its reserve full fails the save, as one of a live save
+// does, rather than wait for the copiers without bound. Writes waiting so
+// already wait no longer than StagingWait in all.
+func (s *CoWSave) EndRelease() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.release {
+		return
+	}
+	s.release = false
+	s.cond.Broadcast()
 }
 
 // Copying returns true once SaveTo of one of s's MemoryFiles started s's
