@@ -30,9 +30,66 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/state/statefile"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
 )
+
+// cowVariant is a configuration that the copy-on-write tests run in.
+type cowVariant struct {
+	conf *config.Config
+
+	// file is the file that the A-B writer keeps its buffer in, if not in
+	// anonymous memory.
+	file string
+
+	// base is true for the variant of each platform that every case runs
+	// in; the others run fewer.
+	base bool
+}
+
+// writerArgs returns the A-B writer's arguments for a buffer of mib MiB
+// rewritten at mibps MiB/s, after opts, in v.
+func (v cowVariant) writerArgs(opts []string, mib, mibps string) []string {
+	args := slices.Clone(opts)
+	if v.file != "" {
+		args = append(args, "-f", v.file)
+	}
+	return append(args, mib, mibps)
+}
+
+// cowVariants returns the variants of the copy-on-write tests for each
+// platform: without application huge pages nor overlay (the base); with
+// application huge pages, which write-protection arms and captures in 2 MiB
+// units; and with the root filesystem's overlay in a file store, a private
+// memory file that checkpoints save beside the application's, the A-B
+// writer's buffer in a file of it.
+func cowVariants(t *testing.T) map[string]cowVariant {
+	vs := make(map[string]cowVariant)
+	for name, conf := range configs(t, true /* noOverlay */) {
+		base := *conf
+		base.AppHugePages = false
+		vs[name] = cowVariant{conf: &base, base: true}
+		thp := *conf
+		thp.AppHugePages = true
+		vs[name+"-thp"] = cowVariant{conf: &thp}
+		overlay := *conf
+		overlay.AppHugePages = false
+		filestore, err := os.MkdirTemp(testutil.TmpDir(), "filestore")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.RemoveAll(filestore) })
+		if err := os.Chmod(filestore, 0777); err != nil {
+			t.Fatal(err)
+		}
+		if err := overlay.Overlay2.Set("root:dir=" + filestore); err != nil {
+			t.Fatal(err)
+		}
+		vs[name+"-overlay"] = cowVariant{conf: &overlay, file: "/abwriter.buf"}
+	}
+	return vs
+}
 
 // cowConf returns a copy of conf whose sandboxes track dirty pages with
 // write-protection, verified, write checkpoints at writeRate bytes per second
@@ -40,7 +97,6 @@ import (
 // true, with captures disabled on the path brk.
 func cowConf(t *testing.T, conf *config.Config, writeRate uint64, cow bool, brk config.DirtyTrackingBreak) *config.Config {
 	c := precopyConf(conf, writeRate)
-	c.AppHugePages = false
 	if cow {
 		c.CoW = config.CoWOn
 		c.TestOnlyCoWVerify = config.DirtyTrackingVerifyHash
@@ -128,8 +184,9 @@ func describeCoWAB(samples []cowABSample) string {
 }
 
 // TestCheckpointCoWAB takes copy-on-write checkpoints of the A-B writer while
-// it rewrites random pages of its 64 MiB at 1 to 200 MiB/s, to the local disk
-// and to a store that takes 16 MiB/s, a whole image (whose save point starts
+// it rewrites random pages of its 64 MiB at 1 to 200 MiB/s (at 50 MiB/s only
+// in the variants other than the base, cowVariants), to the local disk and to
+// a store that takes 16 MiB/s, a whole image (whose save point starts
 // dirty tracking) and then deltas, each of the one before, with dirty tracking
 // and the captured pages verified: every page that a checkpoint writes must be
 // the page at its save point, and the images, restored, must pass the
@@ -154,7 +211,11 @@ func TestCheckpointCoWAB(t *testing.T) {
 			t.Logf("%s deltas: %s", k, describeCoWAB(arms[k].deltas))
 		}
 	})
-	for name, conf := range configs(t, true /* noOverlay */) {
+	for name, v := range cowVariants(t) {
+		rates := []int{1, 10, 50, 200}
+		if !v.base {
+			rates = []int{50}
+		}
 		for _, store := range []struct {
 			name string
 			rate uint64
@@ -162,13 +223,13 @@ func TestCheckpointCoWAB(t *testing.T) {
 			{"local", 0},
 			{"16MiBps", 16 << 20},
 		} {
-			for _, rateMiB := range []int{1, 10, 50, 200} {
+			for _, rateMiB := range rates {
 				for _, cow := range []bool{false, true} {
 					key := fmt.Sprintf("%s/%s/%dMiBps/cow=%v", name, store.name, rateMiB, cow)
 					t.Run(key, func(t *testing.T) {
-						c := cowConf(t, conf, store.rate, cow, config.DirtyTrackingBreakNone)
+						c := cowConf(t, v.conf, store.rate, cow, config.DirtyTrackingBreakNone)
 						c.Debug, c.Strace, c.LogPackets = false, false, false
-						w := startABWriter(t, c, "64", fmt.Sprint(rateMiB))
+						w := startABWriter(t, c, v.writerArgs(nil, "64", fmt.Sprint(rateMiB))...)
 						w.gap()
 						var arm cowABArm
 						take := func(parent string) (string, cowABSample) {
@@ -389,21 +450,43 @@ func releaseLines(t *testing.T, start time.Time) []string {
 // the copier does: a whole image and a delta of it, whose captures must be
 // the memory of their save points and whose dirty tracking must have missed
 // no write since the first, and whose restore must pass the writer's check.
-// As negative controls, with the captures before first writes or before
-// decommits disabled, the first checkpoint must find pages written without
-// being captured.
+// It runs in every variant (cowVariants), the writer's buffer in anonymous
+// memory. As negative controls, in the base variant, with the captures before
+// first writes or before decommits disabled, or with the arming of
+// write-protection at the save point (and before it) disabled, the first
+// checkpoint must find pages written without being captured.
 func TestCheckpointCoWChurn(t *testing.T) {
 	const storeRate = 16 << 20
-	for name, conf := range configs(t, true /* noOverlay */) {
-		for _, brk := range []config.DirtyTrackingBreak{config.DirtyTrackingBreakNone, config.DirtyTrackingBreakFault, config.DirtyTrackingBreakDecommit} {
-			t.Run(fmt.Sprintf("%s/%v", name, brk), func(t *testing.T) {
-				c := cowConf(t, conf, storeRate, true /* cow */, brk)
+	type control struct {
+		// cow disables captures on a path, and arm the arming of
+		// write-protection.
+		cow config.DirtyTrackingBreak
+		arm bool
+	}
+	for name, v := range cowVariants(t) {
+		controls := []control{{}}
+		if v.base {
+			controls = append(controls, control{cow: config.DirtyTrackingBreakFault}, control{cow: config.DirtyTrackingBreakDecommit}, control{arm: true})
+		}
+		for _, ctl := range controls {
+			label := ctl.cow.String()
+			if ctl.arm {
+				label = "arm"
+			}
+			t.Run(fmt.Sprintf("%s/%s", name, label), func(t *testing.T) {
+				c := cowConf(t, v.conf, storeRate, true /* cow */, ctl.cow)
 				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
+				// Writes wait for the copier longer than it is delayed.
+				c.CoWStagingWait = 5 * time.Second
+				if ctl.arm {
+					c.TestOnlyDirtyTrackingBreak = config.DirtyTrackingBreakArm
+				}
+				broken := ctl != control{}
 				w := startABWriter(t, c, "-c", "64", "50")
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
-				if brk != config.DirtyTrackingBreakNone {
+				if broken {
 					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
-						t.Errorf("checkpoint with %v captures disabled: got %v, want pages written without being captured", brk, err)
+						t.Errorf("checkpoint with %s disabled: got %v, want pages written without being captured", label, err)
 					}
 					return
 				}
