@@ -810,3 +810,56 @@ func TestDirtyMarkPaths(t *testing.T) {
 		seen[p] = b
 	}
 }
+
+// TestCoWBreakPaths checks that the values of --TESTONLY-cow-break that
+// config accepts are those that disable copies that copy-on-write
+// checkpoints make.
+func TestCoWBreakPaths(t *testing.T) {
+	for b := config.DirtyTrackingBreakNone; b <= config.DirtyTrackingBreakUffdUnmap; b++ {
+		want := b == config.DirtyTrackingBreakNone || pgalloc.CoWCapturePathGated(dirtyMarkPaths[b])
+		if got := b.CoWCaptures(); got != want {
+			t.Errorf("--TESTONLY-cow-break=%v: accepted %t, want %t", b, got, want)
+		}
+	}
+}
+
+// TestCheckCoWDevices checks that copy-on-write checkpoints are refused for a
+// container whose spec enables a device proxy, and only then.
+func TestCheckCoWDevices(t *testing.T) {
+	devices := func(paths ...string) *specs.Spec {
+		spec := &specs.Spec{Linux: &specs.Linux{}}
+		for _, p := range paths {
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: p, Type: "c"})
+		}
+		return spec
+	}
+	for _, tc := range []struct {
+		name  string
+		spec  *specs.Spec
+		cow   bool
+		proxy string
+	}{
+		{name: "none", spec: devices("/dev/null"), cow: true},
+		{name: "nvidia", spec: devices("/dev/nvidiactl", "/dev/nvidia0"), cow: true, proxy: "nvproxy"},
+		{name: "nvidia-without-cow", spec: devices("/dev/nvidiactl", "/dev/nvidia0")},
+		{name: "tpu", spec: devices("/dev/accel0"), cow: true, proxy: "tpuproxy"},
+		{name: "vfio", spec: devices("/dev/vfio/vfio"), cow: true, proxy: "vfio"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conf := testConfig()
+			if tc.cow {
+				conf.CoW = config.CoWOn
+			}
+			err := checkCoWDevices(tc.spec, conf)
+			if tc.proxy == "" {
+				if err != nil {
+					t.Errorf("checkCoWDevices: %v, want nil", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.proxy) {
+				t.Errorf("checkCoWDevices: %v, want an error naming %s", err, tc.proxy)
+			}
+		})
+	}
+}
