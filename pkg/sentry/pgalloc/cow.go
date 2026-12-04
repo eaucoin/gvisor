@@ -363,6 +363,19 @@ type cowFile struct {
 	holeBytes uint64
 	// +checklocks:s.mu
 	holeEscapes []uint64
+
+	// dataCache and holeCache are the last data range and hole of the
+	// backing file that trimHoleLocked found, so that it seeks once for
+	// each rather than for each piece it is asked about: a pending page is
+	// data, or a hole, as it was at the save point, since a write or a
+	// punch captures it first. seeks counts its seeks, for tests.
+	//
+	// +checklocks:s.mu
+	dataCache memmap.FileRange
+	// +checklocks:s.mu
+	holeCache memmap.FileRange
+	// +checklocks:s.mu
+	seeks uint64
 }
 
 // cowCopyStats are the results of a copier.
@@ -621,6 +634,11 @@ func (f *MemoryFile) cowBeforeRelease(fr memmap.FileRange) {
 	c.s.releaseWaiters--
 }
 
+// cowScanWindow is the most bytes of the pending bitmap that a capture scans
+// at once for the next pending pages, so that a large range costs in
+// proportion to its length, however long its runs.
+const cowScanWindow = 4 << 20
+
 // captureLocked captures the pending pages of fr for a mark or the save
 // point.
 //
@@ -633,9 +651,11 @@ func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 		captured bool
 	)
 	for c.s.err == nil && c.pendingBytes != 0 && fr.Start < fr.End {
-		run := c.firstPendingLocked(fr)
+		win := memmap.FileRange{fr.Start, min(fr.End, fr.Start+cowScanWindow)}
+		run := c.firstPendingLocked(win)
 		if run.Length() == 0 {
-			break
+			fr.Start = win.End
+			continue
 		}
 		run, hole, err := c.trimHoleLocked(run)
 		if err != nil {
@@ -784,9 +804,22 @@ func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, 
 		// for dirty page cache pages.
 		return run, false, nil
 	}
-	data, err := cowDataAtOrAfter(c.f.FD(), run.Start, run.End)
-	if err != nil {
-		return memmap.FileRange{}, false, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
+	if !c.dataCache.Contains(run.Start) && !c.holeCache.Contains(run.Start) {
+		// Seek to the end of the segment, not of run: what is found is
+		// cached for the pieces that follow.
+		data, err := cowDataAtOrAfter(c.f.FD(), run.Start, segs[i].End)
+		c.seeks++
+		if err != nil {
+			return memmap.FileRange{}, false, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
+		}
+		c.holeCache = memmap.FileRange{run.Start, data.Start}
+		c.dataCache = data
+	}
+	var data memmap.FileRange
+	if c.holeCache.Contains(run.Start) {
+		data = memmap.FileRange{min(c.holeCache.End, run.End), min(c.holeCache.End, run.End)}
+	} else {
+		data = memmap.FileRange{run.Start, min(c.dataCache.End, run.End)}
 	}
 	if hole := (memmap.FileRange{run.Start, data.Start}); hole.Length() != 0 {
 		for page := hole.Start / hostarch.PageSize; page < hole.End/hostarch.PageSize; page++ {
@@ -1233,16 +1266,27 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 func (c *cowFile) sweepLocked(next *uint64) (bool, error) {
 	var run memmap.FileRange
 	for len(c.priority) != 0 && run.Length() == 0 {
-		if run = c.firstPendingLocked(c.priority[0]); run.Length() == 0 {
-			c.priority = c.priority[1:]
+		fr := c.priority[0]
+		win := memmap.FileRange{fr.Start, min(fr.End, fr.Start+cowScanWindow)}
+		if run = c.firstPendingLocked(win); run.Length() == 0 {
+			if win.End < fr.End {
+				c.priority[0].Start = win.End
+			} else {
+				c.priority = c.priority[1:]
+			}
 		}
 	}
 	inOrder := run.Length() == 0
 	if inOrder {
 		// Pages before next were all captured: the sweep captured or
 		// found zero those that marks and releases did not.
-		if run = c.firstPendingLocked(memmap.FileRange{*next, c.size}); run.Length() == 0 {
-			panic(fmt.Sprintf("%d bytes pending, none at or after %#x", c.pendingBytes, *next))
+		if *next >= c.size {
+			panic(fmt.Sprintf("%d bytes pending, none before %#x", c.pendingBytes, *next))
+		}
+		win := memmap.FileRange{*next, min(c.size, *next+cowScanWindow)}
+		if run = c.firstPendingLocked(win); run.Length() == 0 {
+			*next = win.End
+			return true, nil
 		}
 	}
 	run.End = min(run.End, run.Start+cowSweepBytes)
