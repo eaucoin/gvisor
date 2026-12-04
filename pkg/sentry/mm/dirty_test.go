@@ -249,7 +249,7 @@ func TestDirtyTrackingArmInSteps(t *testing.T) {
 
 	// Steps of 8 pages arm the 48 written pages in 6 steps or more, and the
 	// result is that of one arm.
-	steps, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 8*hostarch.PageSize)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 8*hostarch.PageSize)
 	if steps < 6 {
 		t.Errorf("armed in %d steps, want at least 6", steps)
 	}
@@ -308,7 +308,7 @@ func TestDirtyTrackingArmInStepsSplitsLargePMAs(t *testing.T) {
 
 	// Steps of a huge page arm the mapping a huge page at a time, however
 	// large its pmas: each step leaves its own pma.
-	steps, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
 	if want := length / hostarch.HugePageSize; steps < want {
 		t.Errorf("armed in %d steps, want at least %d", steps, want)
 	}
