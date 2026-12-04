@@ -105,10 +105,8 @@ type dirtyTracking struct {
 	// save; see TakeCoWSave.
 	copying func() error
 
-	// cowRelease is true while the saves that SaveTo makes are releases,
-	// whose tasks stay paused while they copy (SetCoWRelease). It is only
-	// mutated with saves serialized.
-	cowRelease bool
+	// copyingSave is the copy-on-write save that copying ends.
+	copyingSave *pgalloc.CoWSave
 
 	// copiedMu protects copied.
 	copiedMu sync.Mutex
@@ -332,7 +330,7 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited 
 // contents of saved for SaveTo to write, makes saved the tracked MemoryFiles
 // and arms every source, so that every write after the save point is marked
 // before it lands. owners identifies the private MemoryFiles of saved. It
-// returns the save.
+// returns the save, a release if release is true (see cowOpts).
 //
 // If a page that the save reads is still being loaded asynchronously,
 // beginCoWSave fails with pgalloc.ErrCoWLoading, and if memory was pinned for
@@ -341,7 +339,7 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited 
 // endCoWSave.
 //
 // Preconditions: The Kernel is paused and quiesced.
-func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages bool) (*pgalloc.CoWSave, error) {
+func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages, release bool) (*pgalloc.CoWSave, error) {
 	for _, s := range k.dirty.Sources {
 		if _, ok := s.(*WriteProtectDirtySource); !ok {
 			return nil, fmt.Errorf("copy-on-write saves require dirty tracking by write-protection, not %q", s.Name())
@@ -353,7 +351,7 @@ func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []
 			return nil, ErrCoWPinned
 		}
 	}
-	cs := pgalloc.NewCoWSave(k.cowOpts())
+	cs := pgalloc.NewCoWSave(k.cowOpts(release))
 	for _, mf := range saved {
 		mf.EnableDirtyTracking()
 		opts := pgalloc.SaveOpts{
@@ -411,29 +409,28 @@ func (k *Kernel) abandonCoWSave(ctx context.Context, e *DirtyEpochResult, cs *pg
 	return k.endCoWSave(ctx, e, cs, nil /* image */, err)
 }
 
-// SetCoWRelease tells whether the saves that SaveTo makes from now on are
-// releases, which keep their tasks paused while they copy, unless aborted: a
-// copy-on-write release never fails for its staging, its writes waiting for
-// the copiers instead (pgalloc.CoWOpts.Release).
-func (k *Kernel) SetCoWRelease(release bool) {
-	k.dirty.cowRelease = release
-}
-
-// cowOpts returns the options of the next copy-on-write save.
-func (k *Kernel) cowOpts() pgalloc.CoWOpts {
+// cowOpts returns the options of a copy-on-write save, a release if release
+// is true: a save that keeps its tasks paused while it copies, unless
+// aborted, and so never fails for its staging (pgalloc.CoWOpts.Release).
+func (k *Kernel) cowOpts(release bool) pgalloc.CoWOpts {
 	opts := *k.dirty.CoW
-	opts.Release = k.dirty.cowRelease
+	opts.Release = release
 	return opts
 }
 
 // TakeCoWSave returns a function that waits for the pages of the
 // copy-on-write save that SaveTo just returned from to be written, and returns
 // the save's result; or nil if that save was not copy-on-write. Tasks may run
-// while the function waits.
-func (k *Kernel) TakeCoWSave() func() error {
-	copying := k.dirty.copying
-	k.dirty.copying = nil
-	return copying
+// while the function waits. It also returns a function that ends the save's
+// release semantics (pgalloc.CoWSave.EndRelease), for a release that is
+// aborted, whose tasks resume.
+func (k *Kernel) TakeCoWSave() (copying func() error, endRelease func()) {
+	copying, cs := k.dirty.copying, k.dirty.copyingSave
+	k.dirty.copying, k.dirty.copyingSave = nil, nil
+	if cs == nil {
+		return copying, func() {}
+	}
+	return copying, cs.EndRelease
 }
 
 // CopyCoWSaveInBackground has the copy-on-write save that copying ends

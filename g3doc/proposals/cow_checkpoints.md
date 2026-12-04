@@ -114,9 +114,11 @@ the store longer than that; the price is that a single write to more saved
 memory than the cap and the reserve hold, and than the copiers write in the
 wait, fails the save; the next save writes what it would have. A release
 never fails so: its tasks stay paused while it copies, and a write that finds
-the reserve full (from the Sentry itself, or from tasks that an abort
-resumed) waits for the copiers as long as they take, as the tasks of a save
-that stops them do. A failed save is counted
+the reserve full, from the Sentry itself, waits for the copiers as long as
+they take, as the tasks of a save that stops them do. An aborted release
+resumes its tasks as a live save does, and so ends that first: from the
+abort on, it fails as a live save does, rather than block its tasks on the
+store without bound. A failed save is counted
 (`/checkpoint/cow_staging_full_saves`), since it has no summary. Either way,
 the save holds at most 72 MiB of buffers per sandbox, plus the io_uring rings
 that it captures at the save point (about 3 MiB each at most), plus 12 bytes
@@ -167,11 +169,12 @@ postdates the image; then it kills the sandbox. `runsc checkpoint
 --abort-release` aborts it: asked while its memory is written, the tasks resume
 at once and the rest is written while they run; asked before the save point,
 they resume as soon as it is taken. Either way the sandbox runs on, and the
-image is a live checkpoint's, if it is written. The checkpoint's answer says
-so (`aborted`, with the image's error if its writing then fails), and
-`runsc checkpoint` prints it and exits with status 3, or 4 if the image
-failed; it returns the sandbox to its application CPU limit and does not mark
-it checkpointed. The sandbox never looks dead while it runs.
+image is a live checkpoint's, if it is written: from the abort on, the save is
+a live one, which a write that finds its staging full fails rather than
+waits for. The checkpoint's answer says so (`aborted`, with the image's error
+if its writing then fails), and `runsc checkpoint` prints it and exits with
+status 3, or 4 if the image failed; it returns the sandbox to its application
+CPU limit and does not mark it checkpointed. The sandbox never looks dead while it runs.
 
 A save/restore socket is told of a release as of a save that does not leave
 the sandbox running. It is told to resume as the tasks resume: at the save
