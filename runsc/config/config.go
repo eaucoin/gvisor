@@ -438,11 +438,11 @@ type Config struct {
 	// so that the sandbox's writes are copied before they land.
 	TestOnlyCoWCopyDelay time.Duration `flag:"TESTONLY-cow-copy-delay"`
 
-	// TestOnlyCoWCopyFail should only be used in tests. It makes the writing
-	// of every copy-on-write checkpoint's memory fail, once
+	// TestOnlyCoWCopy should only be used in tests. With fail, it makes the
+	// writing of every copy-on-write checkpoint's memory fail, once
 	// TestOnlyCoWCopyDelay has passed, so that tests reach the paths of a
 	// checkpoint that fails after its save point.
-	TestOnlyCoWCopyFail bool `flag:"TESTONLY-cow-copy-fail"`
+	TestOnlyCoWCopy CoWCopyOutcome `flag:"TESTONLY-cow-copy"`
 
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
@@ -797,8 +797,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("TESTONLY-cow-break=%v disables no copy: copy-on-write checkpoints copy before the writes of mapinternal, decommit, tmpfs, iouring and fault only", c.TestOnlyCoWBreak)
 		}
 	}
-	if c.CoW == CoWOff && (c.TestOnlyCoWVerify != DirtyTrackingVerifyOff || c.TestOnlyCoWBreak != DirtyTrackingBreakNone || c.TestOnlyCoWCopyDelay != 0 || c.TestOnlyCoWCopyFail) {
-		return fmt.Errorf("TESTONLY-cow-verify, TESTONLY-cow-break, TESTONLY-cow-copy-delay and TESTONLY-cow-copy-fail require --cow")
+	if c.CoW == CoWOff && (c.TestOnlyCoWVerify != DirtyTrackingVerifyOff || c.TestOnlyCoWBreak != DirtyTrackingBreakNone || c.TestOnlyCoWCopyDelay != 0 || c.TestOnlyCoWCopy != CoWCopyWrite) {
+		return fmt.Errorf("TESTONLY-cow-verify, TESTONLY-cow-break, TESTONLY-cow-copy-delay and TESTONLY-cow-copy require --cow")
 	}
 	if len(c.ProfilingMetrics) > 0 && len(c.ProfilingMetricsLog) == 0 {
 		return fmt.Errorf("profiling-metrics flag requires defining a profiling-metrics-log for output")
@@ -1247,6 +1247,51 @@ func (m CoWMode) String() string {
 		return "on"
 	}
 	panic(fmt.Sprintf("Invalid copy-on-write mode %d", m))
+}
+
+// CoWCopyOutcome is what the writing of a copy-on-write checkpoint's memory
+// does, for tests.
+type CoWCopyOutcome int
+
+const (
+	// CoWCopyWrite writes it.
+	CoWCopyWrite CoWCopyOutcome = iota
+
+	// CoWCopyFail fails it.
+	CoWCopyFail
+)
+
+func cowCopyOutcomePtr(v CoWCopyOutcome) *CoWCopyOutcome {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (o *CoWCopyOutcome) Set(v string) error {
+	switch v {
+	case "write":
+		*o = CoWCopyWrite
+	case "fail":
+		*o = CoWCopyFail
+	default:
+		return fmt.Errorf("invalid copy-on-write copy outcome %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (o *CoWCopyOutcome) Get() any {
+	return *o
+}
+
+// String implements flag.Value.
+func (o CoWCopyOutcome) String() string {
+	switch o {
+	case CoWCopyWrite:
+		return "write"
+	case CoWCopyFail:
+		return "fail"
+	}
+	panic(fmt.Sprintf("Invalid copy-on-write copy outcome %d", o))
 }
 
 // DirtyTrackingBreak names a path by which dirty tracking marks pages written,
