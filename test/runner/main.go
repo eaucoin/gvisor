@@ -28,6 +28,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -881,9 +882,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 }
 
 // checkCoWNegativeControl returns nil if a copy-on-write save of a negative
-// control (-cow-break) found pages written without being captured, as its
-// runsc logs in runscLogDir say, and an error saying that the control passed
-// otherwise; runErr is the test's own result.
+// control (-cow-break) found pages written without being captured by the
+// path it disabled, as the boot log in runscLogDir says, and an error saying
+// that the control passed otherwise; runErr is the test's own result.
 func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 	if runscLogDir == "" {
 		return fmt.Errorf("a negative control needs runsc logs")
@@ -893,12 +894,15 @@ func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 		return err
 	}
 	for _, file := range files {
+		if !strings.HasSuffix(file.Name(), ".boot.txt") {
+			continue
+		}
 		data, err := os.ReadFile(filepath.Join(runscLogDir, file.Name()))
 		if err != nil {
 			return err
 		}
-		if strings.Contains(string(data), "pages written without being captured") {
-			log.Infof("Negative control: a save found pages written without being captured, as it must with -cow-break=%s (the test: %v).", *cowBreak, runErr)
+		if line := cowNegativeControlEscape(string(data), *cowBreak); line != "" {
+			log.Infof("Negative control: a save found pages written without being captured by the path disabled, as it must with -cow-break=%s (the test: %v): %s", *cowBreak, runErr, line)
 			// The test, killed by the save, left the file that says it
 			// exited before it ended.
 			if f, ok := os.LookupEnv("TEST_PREMATURE_EXIT_FILE"); ok {
@@ -907,7 +911,36 @@ func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("negative control -cow-break=%s: no save found pages written without being captured (the test: %v)", *cowBreak, runErr)
+	return fmt.Errorf("negative control -cow-break=%s: no save found pages written without being captured by the path disabled (the test: %v)", *cowBreak, runErr)
+}
+
+// cowEscapeRegexp matches the line of a boot log that says that a
+// copy-on-write save found pages written without being captured, while the
+// captures of a path were disabled: how many pending pages that path skipped,
+// and how many of the first pages written without being captured they hold.
+var cowEscapeRegexp = regexp.MustCompile(`pages written without being captured, starting at .*; the path whose captures are disabled skipped (\d+) pending pages, which hold (\d+) of the first (\d+)`)
+
+// cowNegativeControlEscape returns the line of bootLog, the boot log of a
+// negative control with -cow-break=path, that says that a save found pages
+// written without being captured, all of those it reports skipped by the
+// disabled path; or "" if there is none, or the path disabled is not path.
+func cowNegativeControlEscape(bootLog, path string) string {
+	if !strings.Contains(bootLog, "TESTONLY-cow-break="+path+":") {
+		return ""
+	}
+	for _, line := range strings.Split(bootLog, "\n") {
+		m := cowEscapeRegexp.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		skipped, _ := strconv.ParseUint(m[1], 10, 64)
+		held, _ := strconv.ParseUint(m[2], 10, 64)
+		first, _ := strconv.ParseUint(m[3], 10, 64)
+		if skipped != 0 && first != 0 && held == first {
+			return line
+		}
+	}
+	return ""
 }
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.

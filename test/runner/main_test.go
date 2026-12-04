@@ -16,6 +16,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -105,6 +106,32 @@ func TestPrintCheckpointDir(t *testing.T) {
 				if _, err := os.Stat(emptyDir + ext); !os.IsNotExist(err) {
 					t.Errorf("unexpected %s created for empty checkpoint dir (err=%v)", emptyDir+ext, err)
 				}
+			}
+		})
+	}
+}
+
+func TestCoWNegativeControlEscape(t *testing.T) {
+	const (
+		breakLine = "W1204 12:00:00.000000       1 loader.go:1406] TESTONLY-cow-break=fault: copy-on-write checkpoints miss the writes of a disabled path, for tests only\n"
+		escape    = "W1204 12:00:01.000000       1 cow.go:1100] MemoryFile(0xc000123456): copy-on-write save: 16 pages written without being captured, starting at [0x10000 0x11000]; the path whose captures are disabled skipped %d pending pages, which hold %d of the first 2\n"
+	)
+	for _, tc := range []struct {
+		name string
+		log  string
+		path string
+		want bool
+	}{
+		{name: "path's escapes", log: breakLine + fmt.Sprintf(escape, 16, 2), path: "fault", want: true},
+		{name: "another path", log: breakLine + fmt.Sprintf(escape, 16, 2), path: "mapinternal"},
+		{name: "escapes not skipped", log: breakLine + fmt.Sprintf(escape, 16, 1), path: "fault"},
+		{name: "nothing skipped", log: breakLine + fmt.Sprintf(escape, 0, 0), path: "fault"},
+		{name: "no escape", log: breakLine, path: "fault"},
+		{name: "escape without the path", log: "W1204 12:00:01.000000       1 cow.go:1100] MemoryFile(0xc000123456): copy-on-write save: 16 pages written without being captured, starting at [0x10000]\n", path: "fault"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := cowNegativeControlEscape(tc.log, tc.path) != ""; got != tc.want {
+				t.Errorf("cowNegativeControlEscape(%q, %q) found an escape: %t, want %t", tc.log, tc.path, got, tc.want)
 			}
 		})
 	}
