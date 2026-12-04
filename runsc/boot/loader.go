@@ -1399,6 +1399,7 @@ func configureDirtyTracking(k *kernel.Kernel, conf *config.Config, uffd bool, tr
 			StagingWait: conf.CoWStagingWait,
 			Verify:      conf.TestOnlyCoWVerify == config.DirtyTrackingVerifyHash,
 			CopyDelay:   conf.TestOnlyCoWCopyDelay,
+			FailCopy:    conf.TestOnlyCoWCopyFail,
 		}
 		log.Infof("Copy-on-write checkpoints: staging up to %d bytes, waits for it up to %v, verification %v", conf.CoWStagingMax, conf.CoWStagingWait, conf.TestOnlyCoWVerify)
 		if b := conf.TestOnlyCoWBreak; b != config.DirtyTrackingBreakNone {
