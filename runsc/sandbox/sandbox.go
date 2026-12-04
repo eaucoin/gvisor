@@ -2184,6 +2184,12 @@ type CheckpointOpts struct {
 	// If Summary is not nil, a checkpoint that succeeds sets it to the save's
 	// summary, without the description of the image (summary.Checkpoint.Image).
 	Summary *summary.Checkpoint
+
+	// If Aborted is not nil, Checkpoint sets it to whether the checkpoint,
+	// without Resume, was a copy-on-write release that was aborted (runsc
+	// checkpoint --abort-release): its image is written, and the sandbox runs
+	// on, as after a checkpoint with Resume.
+	Aborted *bool
 }
 
 // Checkpoint sends the checkpoint call for a container in the sandbox.
@@ -2263,14 +2269,28 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 		}
 		return fmt.Errorf("checkpointing container %q: %w", cid, err)
 	}
-	s.Checkpointed = true
+	return s.endCheckpoint(cid, opts, &reply)
+}
+
+// endCheckpoint completes a checkpoint of container cid that the sandbox
+// answered with reply. A checkpoint that leaves the sandbox running, as one
+// with opts.Resume does and one whose copy-on-write release was aborted does,
+// returns the sandbox to its application CPU limit; one whose release was
+// aborted leaves it not checkpointed, and says so in opts.Aborted.
+func (s *Sandbox) endCheckpoint(cid string, opts CheckpointOpts, reply *controlapi.SaveReply) error {
+	if opts.Aborted != nil {
+		*opts.Aborted = reply.Aborted
+	}
+	if !reply.Aborted {
+		s.Checkpointed = true
+	}
 	if opts.Summary != nil {
 		if reply.Summary == nil {
 			return fmt.Errorf("checkpointing container %q: the sandbox did not answer with the save's summary", cid)
 		}
 		*opts.Summary = *reply.Summary
 	}
-	if opts.Resume {
+	if opts.Resume || reply.Aborted {
 		return s.applyAppCPULimit(cpuPhaseLifecycle)
 	}
 	return nil

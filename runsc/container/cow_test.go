@@ -275,20 +275,34 @@ func (w *abwriter) release(abortAfter time.Duration) (string, bool, *summary.Che
 	if err := os.Mkdir(image, 0755); err != nil {
 		w.t.Fatal(err)
 	}
-	var sum summary.Checkpoint
+	var (
+		sum     summary.Checkpoint
+		aborted bool
+	)
 	done := make(chan error, 1)
 	go func() {
-		done <- w.cont.Checkpoint(w.conf, image, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone, Summary: &sum})
+		done <- w.cont.Checkpoint(w.conf, image, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone, Summary: &sum, Aborted: &aborted})
 	}()
 	if abortAfter < 0 {
-		return image, false, &sum, <-done
+		err := <-done
+		if aborted {
+			w.t.Errorf("the checkpoint's reply says its release was aborted; none was asked to")
+		}
+		return image, false, &sum, err
 	}
 	time.Sleep(abortAfter)
 	// The release can be aborted once the sandbox begins it.
 	for {
 		err := w.cont.Sandbox.AbortRelease()
 		if err == nil {
-			return image, true, &sum, <-done
+			err := <-done
+			if !aborted {
+				w.t.Errorf("the checkpoint's reply does not say that its release was aborted")
+			}
+			if w.cont.Sandbox.Checkpointed {
+				w.t.Errorf("the sandbox is marked checkpointed although its release was aborted and it runs on")
+			}
+			return image, true, &sum, err
 		}
 		select {
 		case err := <-done:

@@ -146,6 +146,11 @@ type SaveOpts struct {
 	// runs (control.SaveWithOpts), so that tests reach its waits in
 	// the binary and in the pause.
 	TestOnlySkipRunningLoadWait bool
+
+	// ReleaseAborted is set by Save if the save did not resume the sandbox
+	// (Resume was false) but was a copy-on-write release that was aborted
+	// (AbortRelease): it then set Resume, and the sandbox runs on.
+	ReleaseAborted bool
 }
 
 // WorkingSetRecording configures the recording of a working set.
@@ -339,6 +344,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			var resumedAfterAbort time.Duration
 			aborted, resumedAfterAbort, err = rel.copy(copying, func() {
 				opts.Resume = true
+				opts.ReleaseAborted = true
 				k.BeforeResume(ctx)
 				opts.recordWorkingSetAfterResume(k)
 				unpause()
@@ -386,6 +392,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// tasks itself, as one that failed or was made without copy-on-write
 		// does: they resume all the same.
 		opts.Resume = true
+		opts.ReleaseAborted = true
 	}
 
 	t1, _ := CPUTime()
