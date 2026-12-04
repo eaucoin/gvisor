@@ -870,6 +870,30 @@ func IsDebugCommand(conf *config.Config, command string) bool {
 	return !rv
 }
 
+// DeviceProxies returns the names of the device proxies that spec and conf
+// enable, whose devices write to the sandbox's memory directly, by DMA.
+func DeviceProxies(spec *specs.Spec, conf *config.Config) []string {
+	var proxies []string
+	if NVProxyEnabled(spec, conf) {
+		proxies = append(proxies, "nvproxy")
+	}
+	if TPUProxyEnabled(spec, conf) {
+		proxies = append(proxies, "tpuproxy")
+	}
+	if spec.Linux != nil {
+		for _, dev := range spec.Linux.Devices {
+			if strings.HasPrefix(dev.Path, "/dev/vfio/") {
+				proxies = append(proxies, "vfio")
+				break
+			}
+		}
+	}
+	if conf.RDMAProxy || RDMAEnabled(spec, conf) {
+		proxies = append(proxies, "rdmaproxy")
+	}
+	return proxies
+}
+
 // TPUProxyEnabled checks if tpuproxy is enabled in the config or annotations.
 func TPUProxyEnabled(spec *specs.Spec, conf *config.Config) bool {
 	return conf.TPUProxy || AnnotationToBool(spec, AnnotationTPU) || TPUFunctionalityRequested(spec, conf)

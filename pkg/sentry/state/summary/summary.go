@@ -91,7 +91,8 @@ type CoW struct {
 	// Fallback is why the checkpoint was saved without copy-on-write after
 	// all, writing its memory in the pause, or "" if it was copy-on-write:
 	// "loading" if pages that it saves were still being loaded at its save
-	// point. The other values are then zero, but PreArm's.
+	// point, "pinned" if memory was pinned for devices, which write to it
+	// directly. The other values are then zero, but PreArm's.
 	Fallback string `json:"fallback"`
 
 	// PreArm is how long the write-protection of memory took while the

@@ -121,6 +121,12 @@ var dirtyEscapes = metric.MustCreateNewUint64Metric("/checkpoint/dirty_tracking_
 	Description: "Pages found changed without being reported dirty by dirty tracking verification.",
 })
 
+// ErrCoWPinned fails a copy-on-write save of a Kernel of which memory was
+// pinned (mm.MemoryManager.Pin), as devices that write to it directly, by
+// DMA, pin it: their writes are not marked, so the save cannot copy the
+// memory before them.
+var ErrCoWPinned = errors.New("memory is pinned for devices")
+
 // ErrDirtyTrackingEscapes fails a save whose verification found pages changed
 // without being reported dirty.
 var ErrDirtyTrackingEscapes = errors.New("pages changed without being reported dirty")
@@ -324,15 +330,22 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited 
 // returns the save.
 //
 // If a page that the save reads is still being loaded asynchronously,
-// beginCoWSave fails with pgalloc.ErrCoWLoading, having changed nothing: the
-// save can then be made without copy-on-write. If it fails otherwise, the save
-// must fail with endCoWSave.
+// beginCoWSave fails with pgalloc.ErrCoWLoading, and if memory was pinned for
+// devices, with ErrCoWPinned, having changed nothing: the save can then be
+// made without copy-on-write. If it fails otherwise, the save must fail with
+// endCoWSave.
 //
 // Preconditions: The Kernel is paused and quiesced.
 func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages bool) (*pgalloc.CoWSave, error) {
 	for _, s := range k.dirty.Sources {
 		if _, ok := s.(*WriteProtectDirtySource); !ok {
 			return nil, fmt.Errorf("copy-on-write saves require dirty tracking by write-protection, not %q", s.Name())
+		}
+	}
+	// Devices write to pinned memory directly, by DMA, without marks.
+	for _, m := range k.memoryManagersPaused() {
+		if m.HasPinned() {
+			return nil, ErrCoWPinned
 		}
 	}
 	cs := pgalloc.NewCoWSave(*k.dirty.CoW)

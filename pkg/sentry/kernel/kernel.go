@@ -1046,15 +1046,20 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			cs, err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
 			freeze := time.Since(freezeStart)
 			switch {
-			case errors.Is(err, pgalloc.ErrCoWLoading):
+			case errors.Is(err, pgalloc.ErrCoWLoading), errors.Is(err, ErrCoWPinned):
 				// The copier cannot read pages still loading, and the save
-				// point does not wait for them: this save stops the tasks
-				// until its pages are written, its waits for them bounded as
-				// any other's.
+				// point does not wait for them; devices write to pinned
+				// memory without marks: this save stops the tasks until its
+				// pages are written, its waits for them bounded as any
+				// other's.
 				log.Infof("Copy-on-write save: %v; saving without copy-on-write", err)
+				fallback := "loading"
+				if errors.Is(err, ErrCoWPinned) {
+					fallback = "pinned"
+				}
 				cow, err = false, nil
 				if sum != nil {
-					sum.CoW = &summary.CoW{Fallback: "loading"}
+					sum.CoW = &summary.CoW{Fallback: fallback}
 				}
 			case err == nil:
 				log.Infof("Copy-on-write save point: memory frozen and write-protected in [%s].", freeze)

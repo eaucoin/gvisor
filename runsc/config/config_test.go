@@ -498,6 +498,85 @@ func TestValidationFail(t *testing.T) {
 			},
 			error: "dirty-tracking-unit must be a power of 2 of at least 4096",
 		},
+		{
+			name: "cow-without-wp",
+			flags: map[string]string{
+				"cow": "on",
+			},
+			error: "cow requires --dirty-tracking=wp",
+		},
+		{
+			name: "cow+nvproxy",
+			flags: map[string]string{
+				"cow":            "on",
+				"dirty-tracking": "wp",
+				"nvproxy":        "true",
+			},
+			error: "cow cannot be used with --nvproxy, --tpuproxy or --rdmaproxy",
+		},
+		{
+			name: "cow+tpuproxy",
+			flags: map[string]string{
+				"cow":            "on",
+				"dirty-tracking": "wp",
+				"tpuproxy":       "true",
+			},
+			error: "cow cannot be used with --nvproxy, --tpuproxy or --rdmaproxy",
+		},
+		{
+			name: "cow+rdmaproxy",
+			flags: map[string]string{
+				"cow":            "on",
+				"dirty-tracking": "wp",
+				"rdmaproxy":      "true",
+			},
+			error: "cow cannot be used with --nvproxy, --tpuproxy or --rdmaproxy",
+		},
+		{
+			name: "cow-staging-max",
+			flags: map[string]string{
+				"cow":             "on",
+				"dirty-tracking":  "wp",
+				"cow-staging-max": "65536",
+			},
+			error: "cow-staging-max must be at least 1 MiB",
+		},
+		{
+			name: "cow-staging-wait",
+			flags: map[string]string{
+				"cow":              "on",
+				"dirty-tracking":   "wp",
+				"cow-staging-wait": "0",
+			},
+			error: "cow-staging-wait must be positive",
+		},
+		{
+			name: "cow-break-arm",
+			flags: map[string]string{
+				"cow":                "on",
+				"dirty-tracking":     "wp",
+				"TESTONLY-cow-break": "arm",
+			},
+			error: "TESTONLY-cow-break=arm disables no copy",
+		},
+		{
+			name: "cow-break-uffd-internal",
+			flags: map[string]string{
+				"cow":                "on",
+				"dirty-tracking":     "wp",
+				"TESTONLY-cow-break": "uffd-internal",
+			},
+			error: "TESTONLY-cow-break=uffd-internal disables no copy",
+		},
+		{
+			name: "cow-break-uffd-unmap",
+			flags: map[string]string{
+				"cow":                "on",
+				"dirty-tracking":     "wp",
+				"TESTONLY-cow-break": "uffd-unmap",
+			},
+			error: "TESTONLY-cow-break=uffd-unmap disables no copy",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -509,6 +588,26 @@ func TestValidationFail(t *testing.T) {
 			}
 			if _, err := NewFromFlags(testFlags); err == nil || !strings.Contains(err.Error(), tc.error) {
 				t.Errorf("NewFromFlags() wrong error reported: %v", err)
+			}
+		})
+	}
+}
+
+// TestCoWValidation checks that copy-on-write checkpoints are accepted with
+// write-protection, and with each --TESTONLY-cow-break value that disables
+// copies.
+func TestCoWValidation(t *testing.T) {
+	for _, b := range []string{"none", "mapinternal", "decommit", "tmpfs", "iouring", "fault"} {
+		t.Run(b, func(t *testing.T) {
+			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
+			RegisterFlags(testFlags)
+			for name, val := range map[string]string{"cow": "on", "dirty-tracking": "wp", "TESTONLY-cow-break": b} {
+				if err := testFlags.Lookup(name).Value.Set(val); err != nil {
+					t.Fatalf("%s=%q: %v", name, val, err)
+				}
+			}
+			if _, err := NewFromFlags(testFlags); err != nil {
+				t.Errorf("NewFromFlags(): %v", err)
 			}
 		})
 	}
