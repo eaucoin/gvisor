@@ -906,6 +906,10 @@ func setMemoryFileSaveOpts(opts *pgalloc.SaveOpts, mf *pgalloc.MemoryFile, owner
 // stateFile before, such as its header, and what precopy wrote are
 // incomplete.
 //
+// If release is true and the save is copy-on-write, it is a release, whose
+// tasks stay paused while it copies: it never fails for its staging, until
+// TakeCoWSave's endRelease ends that (pgalloc.CoWOpts.Release).
+//
 // If sum is not nil, SaveTo records in it how long the parts of the save that
 // it runs took, what it wrote of the kernel's state, and where the pages of
 // the MemoryFiles went (sum.Save, but for the pause and the collection after
@@ -914,7 +918,7 @@ func setMemoryFileSaveOpts(opts *pgalloc.SaveOpts, mf *pgalloc.MemoryFile, owner
 // +checklocksexclude:k.extMu
 // +checklocksexclude:k.runningTasksMu
 // +checklocksexclude:k.tasks.mu
-func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint) error {
+func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, release bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, graphEngine *bool, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint) error {
 	// A copy-on-write save still writing its pages in the background ends
 	// first: it defines the parent of this one.
 	k.WaitCoWSave()
@@ -957,14 +961,14 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 			state.EnableGraphEngine(*graphEngine)
 			defer state.EnableGraphEngine(prevGraphEngine)
 		}
-		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, fsOpts, vfsOpts, parent, precopy, loadWaitDeadline, sum, &stateFileCleanup, &pagesCleanup, &fsCleanup)
+		return k.saveToLocked(ctx, stateFile, pagesMetadata, pagesFile, appMFExcludeCommittedZeroPages, resume, release, fsOpts, vfsOpts, parent, precopy, loadWaitDeadline, sum, &stateFileCleanup, &pagesCleanup, &fsCleanup)
 	})
 }
 
 // saveToLocked saves the kernel state while the kernel is paused and quiesced.
 //
 // Preconditions: The kernel must be paused and quiesced.
-func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) (retErr error) {
+func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, release bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) (retErr error) {
 	saveStart := time.Now()
 
 	// Discard unsavable mappings, such as those for host file descriptors.
@@ -1043,7 +1047,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		var cs *pgalloc.CoWSave
 		if cow && err == nil {
 			freezeStart := time.Now()
-			cs, err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages)
+			cs, err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages, release)
 			freeze := time.Since(freezeStart)
 			switch {
 			case errors.Is(err, pgalloc.ErrCoWLoading), errors.Is(err, ErrCoWPinned):
@@ -1081,6 +1085,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 					mfSaveWg.Wait()
 					return k.endCoWSave(ctx, saveEpoch, cs, image, mfSaveErr)
 				}
+				k.dirty.copyingSave = cs
 			}()
 		} else {
 			// This must run after k.saveMemoryFiles() completes, so it must be
