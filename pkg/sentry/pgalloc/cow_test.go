@@ -503,6 +503,25 @@ func TestCoWSaveStagingFull(t *testing.T) {
 	}
 }
 
+// TestCoWSaveStagingFullRelease checks that a release's write that waited
+// CoWOpts.StagingWait and found the reserve full waits for the copiers rather
+// than fail the save, and that the save is still of its save point.
+func TestCoWSaveStagingFullRelease(t *testing.T) {
+	tf := newCoWTestFile(t, (2*cowBufSize+cowStagingReserve)/page)
+	want := contents(tf.f, tf.fr)
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: 20 * time.Millisecond, Verify: true, CopyDelay: 200 * time.Millisecond, Release: true})
+	finish := newTestPagesWriter(t).startSave(tf.f, nil, opts)
+	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, tf.fr)
+	for _, off := range pageOffsets(tf.fr) {
+		fillPage(tf.f, off, 9)
+	}
+	ti := finish(t)
+	if bufs, _, _, _, _ := stagingOf(s); bufs > s.reserveLimit {
+		t.Errorf("the save allocated %d buffers, want at most %d", bufs, s.reserveLimit)
+	}
+	checkContents(t, loadTestImage(t, ti), tf.fr, want)
+}
+
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
 // larger than CoWOpts.StagingMax while the save copies, such as a 1 GiB
 // MADV_DONTNEED, holds no more buffers than StagingMax, and reads no page that
