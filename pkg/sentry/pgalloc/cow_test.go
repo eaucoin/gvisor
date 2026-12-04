@@ -352,10 +352,23 @@ func TestCoWSaveNegativeControls(t *testing.T) {
 				go func() {
 					saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
 				}()
-				w.write(t, tf.f, tf.fr)
+				c := tf.f.cow.Load()
+				written := w.write(t, tf.f, tf.fr)
 				TestOnlyDisableCoWCapturePath(DirtyMarkNone)
 				if err := <-saved; disabled != errors.Is(err, ErrCoWEscapes) {
 					t.Errorf("SaveTo: %v, want ErrCoWEscapes: %t", err, disabled)
+				}
+				// The pages written are recorded as skipped by the
+				// disabled path, and only then, so that the escapes can
+				// be told to be that path's.
+				c.s.mu.Lock()
+				skippedBytes, skipped := c.skippedBytes, c.skippedLocked(written)
+				c.s.mu.Unlock()
+				if !disabled && (skippedBytes != 0 || skipped != 0) {
+					t.Errorf("%d bytes recorded as skipped, %d of the %d pages written, want none", skippedBytes, skipped, len(written))
+				}
+				if disabled && (skippedBytes == 0 || skipped != len(written)) {
+					t.Errorf("%d bytes recorded as skipped, %d of the %d pages written, want all of them", skippedBytes, skipped, len(written))
 				}
 			})
 		}
