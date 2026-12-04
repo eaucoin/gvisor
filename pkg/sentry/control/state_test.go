@@ -15,6 +15,7 @@
 package control
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/state"
 	"gvisor.dev/gvisor/pkg/sentry/watchdog"
 	pkgstate "gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/state/statefile"
@@ -106,7 +108,7 @@ func TestStateSaveGraphEngineOverride(t *testing.T) {
 			}
 
 			s := &State{Kernel: k, Watchdog: w}
-			if err := s.Save(opts, &struct{}{}); err != nil {
+			if err := s.Save(opts, &controlapi.SaveReply{}); err != nil {
 				t.Fatalf("State.Save() failed: %v", err)
 			}
 
@@ -152,6 +154,105 @@ func TestResumeAfterSaveRequestLeavesCuda(t *testing.T) {
 	}
 	if got := k.PopCheckpointState(cudaCheckpointPathKey); got != "/cuda-checkpoint" {
 		t.Errorf("CUDA's checkpoint state after the resume: got %v, want it left as it was", got)
+	}
+}
+
+// TestRunsOnAfterSave checks which saves that did not resume the tasks early
+// leave the sandbox to be resumed as after a save: a failed save that was to
+// leave it running only with copy-on-write saves enabled, as upstream without.
+func TestRunsOnAfterSave(t *testing.T) {
+	failed := errors.New("save failed")
+	for _, tc := range []struct {
+		name   string
+		cow    bool
+		resume bool
+		err    error
+		want   bool
+	}{
+		{name: "resume", resume: true, want: true},
+		{name: "stop"},
+		{name: "resume-failed", resume: true, err: failed},
+		{name: "stop-failed", err: failed},
+		{name: "load-wait-expired", err: pgalloc.ErrLoadWaitExpired, want: true},
+		{name: "cow-resume", cow: true, resume: true, want: true},
+		{name: "cow-resume-failed", cow: true, resume: true, err: failed, want: true},
+		{name: "cow-stop-failed", cow: true, err: failed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			k := &kernel.Kernel{}
+			if tc.cow {
+				k.SetDirtyTracking(kernel.DirtyTrackingOpts{CoW: &pgalloc.CoWOpts{}})
+			}
+			if got := runsOnAfterSave(k, &state.SaveOpts{Resume: tc.resume}, tc.err); got != tc.want {
+				t.Errorf("runsOnAfterSave(Resume %t, %v) = %t, want %t", tc.resume, tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAnswerSave checks that a save RPC that was an aborted release succeeds,
+// saying that the sandbox runs on, with the save's error if it failed, and
+// that one that was not fails with the save's error.
+func TestAnswerSave(t *testing.T) {
+	failed := errors.New("save failed")
+	for _, tc := range []struct {
+		name    string
+		aborted bool
+		err     error
+		want    controlapi.SaveReply
+		wantErr error
+	}{
+		{name: "saved"},
+		{name: "failed", err: failed, wantErr: failed},
+		{name: "aborted", aborted: true, want: controlapi.SaveReply{Aborted: true}},
+		{name: "aborted-failed", aborted: true, err: failed, want: controlapi.SaveReply{Aborted: true, AbortedSaveError: failed.Error()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reply controlapi.SaveReply
+			if err := AnswerSave(&reply, tc.aborted, tc.err); err != tc.wantErr {
+				t.Errorf("AnswerSave: %v, want %v", err, tc.wantErr)
+			}
+			if reply.Aborted != tc.want.Aborted || reply.AbortedSaveError != tc.want.AbortedSaveError {
+				t.Errorf("AnswerSave: reply %+v, want %+v", reply, tc.want)
+			}
+		})
+	}
+}
+
+// TestEndSave checks that a save RPC whose post-resume work fails after an
+// aborted release kills the sandbox before it fails, and that one whose
+// post-resume work succeeds after an aborted release succeeds, saying so.
+func TestEndSave(t *testing.T) {
+	saveFailed, resumeFailed := errors.New("save failed"), errors.New("resume failed")
+	for _, tc := range []struct {
+		name      string
+		aborted   bool
+		saveErr   error
+		resumeErr error
+		wantErr   error
+		wantKill  bool
+		want      controlapi.SaveReply
+	}{
+		{name: "aborted", aborted: true, want: controlapi.SaveReply{Aborted: true}},
+		{name: "aborted-failed", aborted: true, saveErr: saveFailed, want: controlapi.SaveReply{Aborted: true, AbortedSaveError: saveFailed.Error()}},
+		{name: "aborted-resume-failed", aborted: true, resumeErr: resumeFailed, wantErr: resumeFailed, wantKill: true},
+		{name: "resume-failed", resumeErr: resumeFailed, wantErr: resumeFailed},
+		{name: "failed", saveErr: saveFailed, wantErr: saveFailed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reply controlapi.SaveReply
+			killed := false
+			err := endSave(func() error { return tc.resumeErr }, tc.aborted, tc.saveErr, &reply, func() { killed = true })
+			if (tc.wantErr == nil) != (err == nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
+				t.Errorf("endSave: %v, want %v", err, tc.wantErr)
+			}
+			if killed != tc.wantKill {
+				t.Errorf("endSave killed the sandbox: %t, want %t", killed, tc.wantKill)
+			}
+			if reply.Aborted != tc.want.Aborted || reply.AbortedSaveError != tc.want.AbortedSaveError {
+				t.Errorf("endSave: reply %+v, want %+v", reply, tc.want)
+			}
+		})
 	}
 }
 
