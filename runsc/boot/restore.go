@@ -150,7 +150,7 @@ func (l *Loader) SaveAsync() (err error) {
 	l.saveFDs = nil
 
 	go func() {
-		_ = l.save(o, nil /* sum */)
+		_, _ = l.save(o, nil /* sum */)
 	}()
 	// Loader.save() takes over the responsibility of calling OnCheckpointAttempt() when
 	// it completes.
@@ -1066,14 +1066,16 @@ func tscOffsetFromSnapshot(baseCycle, baseFreq, baseRealtime, curCycle, curRealt
 
 // save saves the sandbox as o says. If sum is not nil, it records in sum how
 // long the parts of the save took and what it wrote (state.SaveOpts.Summary).
-func (l *Loader) save(o *controlapi.SaveOpts, sum *summary.Checkpoint) error {
+// It returns whether the save was a copy-on-write release that was aborted,
+// so that the sandbox runs on (state.SaveOpts.ReleaseAborted).
+func (l *Loader) save(o *controlapi.SaveOpts, sum *summary.Checkpoint) (releaseAborted bool, err error) {
 	saveOpts, err := control.ConvertToStateSaveOpts(o)
 	if err != nil {
 		l.k.OnCheckpointAttempt(err)
 		if len(o.SplitFSCheckpointPaths) > 0 {
 			l.k.SignalAllFSSaveWaiters(err)
 		}
-		return err
+		return false, err
 	}
 	defer saveOpts.Close()
 	if rate := l.root.conf.TestOnlyCheckpointWriteRate; rate != 0 && saveOpts.PagesFile != nil {
@@ -1085,7 +1087,8 @@ func (l *Loader) save(o *controlapi.SaveOpts, sum *summary.Checkpoint) error {
 		saveOpts.WorkingSetAfterResume = &state.WorkingSetRecording{Unit: uint64(conf.WorkingSetUnit), Window: conf.WorkingSetWindow}
 	}
 
-	return l.saveWithOpts(saveOpts, &o.ExecOpts)
+	err = l.saveWithOpts(saveOpts, &o.ExecOpts)
+	return saveOpts.ReleaseAborted, err
 }
 
 // saveWithOpts saves the kernel with the given options.
