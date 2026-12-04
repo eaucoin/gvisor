@@ -373,19 +373,13 @@ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi
 		sum = &summary.Checkpoint{Schema: summary.Schema}
 	}
 	aborted, err := cm.l.save(o, sum)
-	if err != nil {
-		if aborted {
-			// The sandbox runs on: say so, rather than fail as a release
-			// that killed it does.
-			reply.Aborted = true
-			reply.AbortedSaveError = err.Error()
-			return nil
-		}
-		return err
+	if err == nil {
+		reply.Summary = sum
 	}
-	reply.Summary = sum
-	reply.Aborted = aborted
-	return nil
+	// An aborted release leaves the sandbox running, even if its save then
+	// failed: the reply says so, rather than fail as a release that killed
+	// it does.
+	return control.AnswerSave(reply, aborted, err)
 }
 
 // AbortRelease aborts the copy-on-write release under way, a checkpoint that
