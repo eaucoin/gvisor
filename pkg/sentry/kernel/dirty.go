@@ -28,6 +28,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // Dirty tracking.
@@ -94,7 +95,9 @@ type dirtyTracking struct {
 	// last is the image that the Kernel was last saved to or restored from,
 	// if it has a pages file: the parent of the next incremental save. last
 	// is only mutated during saves and restores, which are serialized, with
-	// the Kernel paused but at the end of a copy-on-write save.
+	// the Kernel paused but at the end of a copy-on-write save: those whose
+	// pages are written in the background mutate it in the background, and
+	// readers wait for them first (WaitCoWSave).
 	last *checkpointimage.Image
 
 	// If copying is not nil, it waits for the pages of the copy-on-write save
@@ -102,9 +105,14 @@ type dirtyTracking struct {
 	// save; see TakeCoWSave.
 	copying func() error
 
+	// copiedMu protects copied.
+	copiedMu sync.Mutex
+
 	// If copied is not nil, it is closed once the copy-on-write save whose
 	// pages are written in the background (CopyCoWSaveInBackground) has
 	// written them.
+	//
+	// +checklocks:copiedMu
 	copied chan struct{}
 }
 
@@ -132,6 +140,9 @@ func (k *Kernel) DirtyTrackingEnabled() bool {
 // restored from, which an incremental save may have as its parent, and true;
 // or false if there is none.
 func (k *Kernel) LastImageDigest() (checkpointimage.Digest, bool) {
+	// A copy-on-write save writing its pages in the background ends first:
+	// its image is the last.
+	k.WaitCoWSave()
 	if k.dirty.last == nil {
 		return checkpointimage.Digest{}, false
 	}
@@ -309,7 +320,8 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited 
 // returned e and delta: it verifies e (with verification), freezes the
 // contents of saved for SaveTo to write, makes saved the tracked MemoryFiles
 // and arms every source, so that every write after the save point is marked
-// before it lands. owners identifies the private MemoryFiles of saved.
+// before it lands. owners identifies the private MemoryFiles of saved. It
+// returns the save.
 //
 // If a page that the save reads is still being loaded asynchronously,
 // beginCoWSave fails with pgalloc.ErrCoWLoading, having changed nothing: the
@@ -317,44 +329,45 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited 
 // must fail with endCoWSave.
 //
 // Preconditions: The Kernel is paused and quiesced.
-func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages bool) error {
+func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, owners map[*pgalloc.MemoryFile]*checkpoint.ResourceID, delta *incrementalSave, appMFExcludeCommittedZeroPages bool) (*pgalloc.CoWSave, error) {
 	for _, s := range k.dirty.Sources {
 		if _, ok := s.(*WriteProtectDirtySource); !ok {
-			return fmt.Errorf("copy-on-write saves require dirty tracking by write-protection, not %q", s.Name())
+			return nil, fmt.Errorf("copy-on-write saves require dirty tracking by write-protection, not %q", s.Name())
 		}
 	}
-	for i, mf := range saved {
+	cs := pgalloc.NewCoWSave(*k.dirty.CoW)
+	for _, mf := range saved {
 		mf.EnableDirtyTracking()
 		opts := pgalloc.SaveOpts{
 			ExcludeCommittedZeroPages: mf == k.mf && appMFExcludeCommittedZeroPages,
 			PageHashes:                true,
 		}
 		setMemoryFileSaveOpts(&opts, mf, owners[mf], delta, nil /* precopy */, nil /* lastRound */)
-		if err := mf.FreezeForCoWSave(&opts, *k.dirty.CoW); err != nil {
-			for _, frozen := range saved[:i] {
-				frozen.CancelCoWSave()
-			}
-			return fmt.Errorf("MemoryFile %p: %w", mf, err)
+		if err := mf.FreezeForCoWSave(&opts, cs); err != nil {
+			err = fmt.Errorf("MemoryFile %p: %w", mf, err)
+			cs.Cancel(err)
+			return nil, err
 		}
 	}
 	if e != nil && k.dirty.Verify {
 		if err := verifyDirty(e, saved); err != nil {
-			return err
+			return cs, err
 		}
 	}
-	return k.trackDirty(ctx, saved)
+	return cs, k.trackDirty(ctx, saved)
 }
 
-// endCoWSave ends a copy-on-write save that began with beginCoWSave, as
+// endCoWSave ends a copy-on-write save cs that began with beginCoWSave, as
 // endDirtySave ends other saves: if the save succeeded (err is nil), image
-// becomes the parent of the next incremental save; otherwise the copying of
-// saved stops, and e's pages are returned to the dirty sets, so that the next
-// save writes them, and every source is armed again. Tracking continued with
-// saved at the save point, unless the save failed before it.
-func (k *Kernel) endCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*pgalloc.MemoryFile, image *checkpointimage.Image, err error) error {
+// becomes the parent of the next incremental save; otherwise cs stops
+// copying, and e's pages are returned to the dirty sets, so that the next save
+// writes them, and every source is armed again. Tracking continued with the
+// saved MemoryFiles at the save point, unless the save failed before it. cs is
+// nil if beginCoWSave failed to freeze.
+func (k *Kernel) endCoWSave(ctx context.Context, e *DirtyEpochResult, cs *pgalloc.CoWSave, image *checkpointimage.Image, err error) error {
 	if err != nil {
-		for _, mf := range saved {
-			mf.CancelCoWSave()
+		if cs != nil {
+			cs.Cancel(err)
 		}
 		if e != nil {
 			e.Abort()
@@ -366,6 +379,18 @@ func (k *Kernel) endCoWSave(ctx context.Context, e *DirtyEpochResult, saved []*p
 	}
 	k.dirty.last = image
 	return nil
+}
+
+// abandonCoWSave fails a copy-on-write save cs that failed in its pause, with
+// err: it stops cs's copiers first, so that the pause does not last until
+// they would have written every page, then waits for the save of the
+// MemoryFiles (mfSaveWg) to return, and ends cs with endCoWSave.
+func (k *Kernel) abandonCoWSave(ctx context.Context, e *DirtyEpochResult, cs *pgalloc.CoWSave, mfSaveWg *sync.WaitGroup, err error) error {
+	if cs != nil {
+		cs.Cancel(err)
+	}
+	mfSaveWg.Wait()
+	return k.endCoWSave(ctx, e, cs, nil /* image */, err)
 }
 
 // TakeCoWSave returns a function that waits for the pages of the
@@ -380,10 +405,13 @@ func (k *Kernel) TakeCoWSave() func() error {
 
 // CopyCoWSaveInBackground has the copy-on-write save that copying ends
 // (TakeCoWSave) write its pages in the background, and calls done with its
-// result. The next save, and Release, wait for it (WaitCoWSave).
+// result. The next save, and Release, wait for it (WaitCoWSave), as do the
+// readers of the image it saves to (LastImageDigest, AwaitSaveLoads, Precopy).
 func (k *Kernel) CopyCoWSaveInBackground(copying func() error, done func(error)) {
 	copied := make(chan struct{})
+	k.dirty.copiedMu.Lock()
 	k.dirty.copied = copied
+	k.dirty.copiedMu.Unlock()
 	go func() {
 		defer close(copied)
 		done(copying())
@@ -393,9 +421,11 @@ func (k *Kernel) CopyCoWSaveInBackground(copying func() error, done func(error))
 // WaitCoWSave waits for the copy-on-write save whose pages are written in the
 // background, if any, to have written them.
 func (k *Kernel) WaitCoWSave() {
-	if k.dirty.copied != nil {
-		<-k.dirty.copied
-		k.dirty.copied = nil
+	k.dirty.copiedMu.Lock()
+	copied := k.dirty.copied
+	k.dirty.copiedMu.Unlock()
+	if copied != nil {
+		<-copied
 	}
 }
 

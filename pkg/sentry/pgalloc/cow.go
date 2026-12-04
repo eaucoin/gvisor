@@ -22,10 +22,13 @@ import (
 	"io"
 	"math/bits"
 	"runtime"
+	"slices"
+	"sort"
 	"sync/atomic"
 	"time"
 
 	"github.com/cespare/xxhash/v2"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/gohacks"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
@@ -41,14 +44,16 @@ import (
 // of a save (FreezeForCoWSave), and copies the pages it saves after the pause
 // ends, while tasks run. Every write to a page of the MemoryFile passes one of
 // its dirty marks before it can land (dirty.go): the mark of a first write to
-// write-protected application memory, MapInternal's, decommit's and release's,
-// tmpfs's. While a save is copying, each mark first copies the pages it
-// covers that the save has not copied yet ("captures" them, to a staging
-// buffer), and only then lets the write proceed. The save's copier captures
-// the rest in file order. Each page is captured exactly once, by whichever
-// comes first, under cowSave.mu; its captured contents are its contents at
-// the save point, and the copier writes the image from them, never from the
-// MemoryFile's mappings.
+// write-protected application memory, MapInternal's, decommit's, tmpfs's.
+// While a save is copying, each mark first copies the pages it covers that the
+// save has not copied yet ("captures" them, to a staging buffer), and only
+// then lets the write proceed. The save's copiers, one for each MemoryFile,
+// capture the rest in file order. Each page is captured exactly once, by
+// whichever comes first, under CoWSave.mu; its captured contents are its
+// contents at the save point, and the copier writes the image from them,
+// never from the MemoryFile's mappings. Pages released after the save point
+// are not captured by a mark: the releaser waits for the copier to capture
+// them first, so that releasing memory costs the save no staging.
 //
 // This requires that no writer bypass the marks after the save point: the
 // MemoryManagers' write-protection must be armed at the save point
@@ -57,20 +62,30 @@ import (
 // the contract of SwapDirty with paused true, which dirty tracking
 // verification checks; with --TESTONLY-cow-verify, a save also hashes every
 // page at the save point and checks the captured pages against the hashes.
+// Devices that write to application memory by DMA bypass the marks: a
+// copy-on-write save must not be made of a sandbox that has them.
+//
+// The MemoryFiles of one save share its staging: the save holds their
+// captured pages in at most StagingMax bytes of buffers, and at most
+// cowStagingReserve bytes beyond for writes that waited StagingWait, until it
+// has written them. Beyond that, it holds per page that it saves an 8-byte
+// hash and a 4-byte result (and an 8-byte hash at the save point with
+// verification), as a save without copy-on-write holds the image's hashes.
 
 // CoWOpts are the options of a copy-on-write save.
 type CoWOpts struct {
-	// StagingMax is the most bytes that the marks may hold captured and not
-	// yet written to the pages file; a mark that would hold more waits for
-	// the copier to write what is staged.
+	// StagingMax is the most bytes of buffers that the save holds captured
+	// pages in, for all the MemoryFiles it saves, until it has written them:
+	// the pages that writes captured, and those that its copiers read
+	// ahead. It is counted in buffers of cowBufSize bytes, one at least. A
+	// write that would capture more waits for the copiers to write what is
+	// held.
 	StagingMax uint64
 
-	// If StagingWait is not zero, a mark waits for staged bytes to be written
-	// at most StagingWait: then it captures into a reserve of
-	// cowStagingReserve bytes beyond StagingMax, and waits again only if that
-	// is full too. A write is so delayed by the staging limit for about
-	// StagingWait at most, rather than for as long as the copier takes to
-	// write what is staged.
+	// StagingWait is the longest that a write waits for captured pages to be
+	// written, in all: then it captures into a reserve of cowStagingReserve
+	// bytes beyond StagingMax, and if that is full too, the save fails with
+	// ErrCoWStagingFull and the write proceeds.
 	StagingWait time.Duration
 
 	// If Verify is true, FreezeForCoWSave hashes every page that the save
@@ -78,8 +93,8 @@ type CoWOpts struct {
 	// (ErrCoWEscapes).
 	Verify bool
 
-	// CopyDelay delays the copier's sweep, so that tests make the marks
-	// capture most pages. It must only be used by tests.
+	// CopyDelay delays the copiers, so that tests make the marks capture
+	// most pages. It must only be used by tests.
 	CopyDelay time.Duration
 }
 
@@ -87,127 +102,33 @@ type CoWOpts struct {
 // between the save point and its capture without a mark capturing it first.
 var ErrCoWEscapes = errors.New("pages written without being captured")
 
-// cowStagingReserve is the most bytes that marks may hold captured beyond
-// CoWOpts.StagingMax, once they have waited CoWOpts.StagingWait.
+// ErrCoWStagingFull fails a copy-on-write save of which a write waited
+// CoWOpts.StagingWait for captured pages to be written, and found the
+// reserve full too: the write proceeds, and the save is abandoned.
+var ErrCoWStagingFull = errors.New("copy-on-write staging and its reserve are full")
+
+// ErrCoWLoading fails FreezeForCoWSave for a MemoryFile of which pages that
+// the save would read are still being loaded asynchronously: the copier
+// cannot read them, and the save point must not wait for them. The save can
+// be made without copy-on-write instead, whose waits for them are bounded.
+var ErrCoWLoading = errors.New("pages that the save reads are still loading")
+
+// cowStagingReserve is the most bytes of buffers that a save holds beyond
+// CoWOpts.StagingMax, for writes that waited CoWOpts.StagingWait.
 const cowStagingReserve = 8 << 20
 
-// cowSweepBytes is the most bytes that the copier captures at once, with
-// cowSave.mu locked.
+// cowSweepBytes is the most bytes that a copier captures at once, with
+// CoWSave.mu locked.
 const cowSweepBytes = 256 << 10
 
-// cowSweepInFlightMax is the most bytes that the copier keeps captured by its
-// sweep and not yet written.
+// cowSweepInFlightMax is the most bytes that the copiers of a save keep
+// captured and not yet written, all together, of CoWOpts.StagingMax: the
+// rest is left to writes.
 const cowSweepInFlightMax = 16 << 20
 
-// cowPage values: the result of a captured page, from which SaveTo builds the
-// image's extents. Other values are 1 + the offset in the pages file at which
-// the page is written.
-const (
-	cowPageUncaptured = 0
-	cowPageZero       = ^uint64(0)
-	cowPageBase       = ^uint64(0) - 1
-)
-
-// cowSave is the state of a copy-on-write save of a MemoryFile, from
-// FreezeForCoWSave until SaveTo has written its metadata.
-type cowSave struct {
-	f *MemoryFile
-
-	// Immutable after FreezeForCoWSave:
-
-	// meta is f's metadata at the save point. Its MemAcct is the memory
-	// accounting at the save point, which SaveTo replaces with the
-	// commitment it finds.
-	meta *pgallocpb.MemoryFileMetadataProto
-
-	// opts are the options of the save.
-	opts CoWOpts
-	base *checkpointimage.MemoryFileImage
-
-	// size is the size of f at the save point; pages beyond it are not saved.
-	size uint64
-
-	// tHashes holds the XXH64 of each page in pending at the save point, if
-	// opts.Verify, indexed by page.
-	tHashes []uint64
-
-	// results holds the result of each captured page, indexed by page, and
-	// hashes its XXH64. They are written by the copier only.
-	results []uint64
-	hashes  []uint64
-
-	mu cowMutex
-
-	// pending marks the pages that are still to be captured, one bit per
-	// page.
-	//
-	// +checklocks:mu
-	pending []uint64
-
-	// +checklocks:mu
-	pendingBytes uint64
-
-	// captured holds the runs captured and not yet taken by the copier.
-	//
-	// +checklocks:mu
-	captured []cowRun
-
-	// staged is the number of bytes captured by marks and not yet written or
-	// found not to need writing; stagedCond is broadcast when it shrinks, or
-	// when the save fails.
-	//
-	// +checklocks:mu
-	staged     uint64
-	stagedCond sync.Cond
-
-	// sweepInFlight is the number of bytes captured by the copier and not
-	// yet written.
-	//
-	// +checklocks:mu
-	sweepInFlight uint64
-
-	// If err is not nil, the save failed: marks stop capturing.
-	//
-	// +checklocks:mu
-	err error
-
-	// Counters for logging.
-	//
-	// +checklocks:mu
-	markCaptures uint64
-	// +checklocks:mu
-	markBytes uint64
-	// +checklocks:mu
-	markWaits uint64
-	// markWaited is how long marks waited for staged bytes to be written, in
-	// all, and markWaitedLongest the longest that one mark did.
-	//
-	// +checklocks:mu
-	markWaited time.Duration
-	// +checklocks:mu
-	markWaitedLongest time.Duration
-	// +checklocks:mu
-	stagedPeak uint64
-	// reserveCaptures is how many times a mark captured into the reserve,
-	// past its wait (CoWOpts.StagingWait).
-	//
-	// +checklocks:mu
-	reserveCaptures uint64
-
-	// free holds the buffers that captured pages are all written from,
-	// for captures to reuse: the save allocates no more buffers than it
-	// holds captured pages at once.
-	//
-	// +checklocks:mu
-	free []*cowBuf
-
-	// wake is notified when a run is captured or a write completes.
-	wake chan struct{}
-}
-
-// cowBufSize is the size of the buffers that pages are captured to: runs
-// are captured in pieces of at most this many bytes, each in a buffer of its
-// own, which is reused once every byte of it is written.
+// cowBufSize is the size of the buffers that pages are captured to. Captures
+// fill one buffer after another, whoever makes them; a buffer is reused once
+// every page captured to it is written.
 const cowBufSize = 64 << 10
 
 // cowBuf is a buffer that pages are captured to.
@@ -216,7 +137,7 @@ type cowBuf struct {
 
 	// left is the number of bytes captured to the buffer that are not yet
 	// written to the pages file nor found not to need writing. left is
-	// protected by the cowSave's mu.
+	// protected by the CoWSave's mu.
 	left uint64
 }
 
@@ -225,21 +146,215 @@ type cowRun struct {
 	fr   memmap.FileRange
 	data []byte
 	buf  *cowBuf
-	// mark is true if a mark captured the run, and false if the copier did.
-	mark bool
+	// sweep is true if a copier captured the run, or the save point did, and
+	// false if a mark did.
+	sweep bool
 }
 
-// ErrCoWLoading fails FreezeForCoWSave for a MemoryFile of which pages that
-// the save would read are still being loaded asynchronously: the copier
-// cannot read them, and the save point must not wait for them. The save can
-// be made without copy-on-write instead, whose waits for them are bounded.
-var ErrCoWLoading = errors.New("pages that the save reads are still loading")
+// Page results: the result of each captured page, from which SaveTo builds the
+// image's extents. Other values are 1 + the index of the page in the pages
+// file.
+const (
+	cowPageUncaptured = 0
+	cowPageZero       = ^uint32(0)
+	cowPageBase       = ^uint32(0) - 1
+)
 
-// FreezeForCoWSave starts a copy-on-write save of f, defining its contents at
-// the save point: SaveTo with the same options then saves them. opts are the
-// options SaveTo will be called with. If opts.Base and opts.Dirty are not nil,
-// the save is a delta, and only the pages in opts.Dirty are read; otherwise
-// every page is.
+// CoWSave is a copy-on-write save of the MemoryFiles that FreezeForCoWSave
+// froze at one save point. They share its staging.
+type CoWSave struct {
+	opts CoWOpts
+
+	// limit and reserveLimit are the most buffers that the save holds, without
+	// and with the reserve; sweepMax is the most bytes that the copiers hold
+	// captured and not yet written.
+	limit        int
+	reserveLimit int
+	sweepMax     uint64
+
+	// failed is closed when the save fails.
+	failed chan struct{}
+
+	// copiers counts the copiers running.
+	copiers sync.WaitGroup
+
+	mu cowMutex
+
+	// cond is broadcast when buffers are freed, when pages that a release
+	// waits for are captured, and when the save fails.
+	cond sync.Cond
+
+	// files are the MemoryFiles frozen for the save, in the order they were.
+	//
+	// +checklocks:mu
+	files []*cowFile
+
+	// started is true once the copiers have started (SaveTo).
+	//
+	// +checklocks:mu
+	started bool
+
+	// If err is not nil, the save failed: marks stop capturing, and copiers
+	// stop.
+	//
+	// +checklocks:mu
+	err error
+
+	// bufs is the number of buffers allocated; free holds those that hold no
+	// captured page. fill is the buffer that captures are appended to, if
+	// any, of which fillLen bytes are used: fillLen < cowBufSize.
+	//
+	// +checklocks:mu
+	bufs int
+	// +checklocks:mu
+	free []*cowBuf
+	// +checklocks:mu
+	fill *cowBuf
+	// +checklocks:mu
+	fillLen uint64
+
+	// sweepInFlight is the number of bytes captured by the copiers or the
+	// save point and not yet written.
+	//
+	// +checklocks:mu
+	sweepInFlight uint64
+
+	// markWaiters is the number of marks waiting for buffers: copiers leave
+	// buffers to them. releaseWaiters is the number of releases waiting for
+	// copiers to capture their pages.
+	//
+	// +checklocks:mu
+	markWaiters int
+	// +checklocks:mu
+	releaseWaiters int
+
+	// Counters for the summary and logging.
+	//
+	// +checklocks:mu
+	markCaptures uint64
+	// +checklocks:mu
+	markBytes uint64
+	// +checklocks:mu
+	markWaits uint64
+	// markWaited is how long marks waited for buffers, in all, and
+	// markWaitedLongest the longest that one mark did.
+	//
+	// +checklocks:mu
+	markWaited time.Duration
+	// +checklocks:mu
+	markWaitedLongest time.Duration
+	// reserveCaptures is how many times a mark captured into the reserve,
+	// past its wait.
+	//
+	// +checklocks:mu
+	reserveCaptures uint64
+	// metadataBytes is the size of the per-page arrays of the save.
+	//
+	// +checklocks:mu
+	metadataBytes uint64
+}
+
+// NewCoWSave returns a copy-on-write save with the given options, to freeze
+// MemoryFiles for with FreezeForCoWSave.
+func NewCoWSave(opts CoWOpts) *CoWSave {
+	s := &CoWSave{
+		opts:     opts,
+		limit:    int(max(opts.StagingMax/cowBufSize, 1)),
+		sweepMax: max(min(cowSweepInFlightMax, opts.StagingMax/4), cowBufSize),
+		failed:   make(chan struct{}),
+	}
+	s.reserveLimit = s.limit + cowStagingReserve/cowBufSize
+	s.cond.L = &s.mu
+	return s
+}
+
+// cowFile is the copy-on-write save of one MemoryFile, from FreezeForCoWSave
+// until SaveTo has written its metadata.
+type cowFile struct {
+	s *CoWSave
+	f *MemoryFile
+
+	// Immutable after FreezeForCoWSave:
+
+	// meta is f's metadata at the save point. Its MemAcct is the memory
+	// accounting at the save point, which SaveTo replaces with the
+	// commitment it finds.
+	meta *pgallocpb.MemoryFileMetadataProto
+	base *checkpointimage.MemoryFileImage
+
+	// size is the size of f at the save point; pages beyond it are not saved.
+	size uint64
+
+	// saved marks the pages that the save saves, one bit per page, and
+	// ranks holds the number of them before each word of saved: the arrays
+	// below are indexed by the rank of a page among them (index).
+	saved []uint64
+	ranks []uint64
+
+	// tHashes holds the XXH64 of each saved page at the save point, if
+	// opts.Verify.
+	tHashes []uint64
+
+	// results holds the result of each captured page (cowPage*), and hashes
+	// its XXH64. They are written by the copier, and with mu locked for the
+	// pages found zero without reading them.
+	results []uint32
+	hashes  []uint64
+
+	// wake is notified when a run is captured, when a write completes, and
+	// when the save fails.
+	wake chan struct{}
+
+	// done is closed when the copier returns, with copyErr its error.
+	done    chan struct{}
+	copyErr error
+
+	// Copier results, written by the copier before done is closed.
+	copyStats cowCopyStats
+
+	// pending marks the pages that are still to be captured, one bit per
+	// page.
+	//
+	// +checklocks:s.mu
+	pending []uint64
+
+	// +checklocks:s.mu
+	pendingBytes uint64
+
+	// captured holds the runs captured and not yet taken by the copier.
+	//
+	// +checklocks:s.mu
+	captured []cowRun
+
+	// priority holds the ranges that releases wait for the copier to
+	// capture.
+	//
+	// +checklocks:s.mu
+	priority []memmap.FileRange
+
+	// holeBytes is the number of bytes of pages found zero without reading
+	// them, and holeEscapes those of them that were not zero at the save
+	// point.
+	//
+	// +checklocks:s.mu
+	holeBytes uint64
+	// +checklocks:s.mu
+	holeEscapes []uint64
+}
+
+// cowCopyStats are the results of a copier.
+type cowCopyStats struct {
+	writtenBytes, baseBytes, zeroBytes uint64
+	escapes                            uint64
+	firstEscapes                       []uint64
+	took                               time.Duration
+}
+
+// FreezeForCoWSave freezes f for s at its save point, defining f's contents
+// that SaveTo with the same options then saves. opts are the options SaveTo
+// will be called with. If opts.Base and opts.Dirty are not nil, the save is a
+// delta, and only the pages in opts.Dirty are read; otherwise every page is.
+// Every MemoryFile frozen for s must be saved to the same pages file.
 //
 // FreezeForCoWSave does not wait for pages being loaded asynchronously: if any
 // page that the save reads is still loading, it fails with ErrCoWLoading, and f
@@ -251,8 +366,9 @@ var ErrCoWLoading = errors.New("pages that the save reads are still loading")
 //   - Writers that keep mappings returned by MapInternal across the pause
 //     are registered with MarkAlwaysDirty.
 //   - f is dirty-tracked, and every write to it is marked before it lands.
+//   - No device writes to f's pages directly.
 //   - f.mu must not be locked.
-func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, cowOpts CoWOpts) error {
+func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 	if !opts.PageHashes {
 		return fmt.Errorf("a copy-on-write save requires page hashes")
 	}
@@ -268,6 +384,13 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, cowOpts CoWOpts) error {
 	}
 	start := gohacks.Nanotime()
 
+	// Writers that keep internal mappings write without marks: their pages
+	// are captured at the save point. Their registrations do not change
+	// while writers are paused.
+	f.dirty.swapMu.Lock()
+	always := slices.Clone(f.dirty.always)
+	f.dirty.swapMu.Unlock()
+
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for f.haveWaste {
@@ -278,56 +401,54 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, cowOpts CoWOpts) error {
 	if len(f.evictable) != 0 {
 		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before FreezeForCoWSave", len(f.evictable)))
 	}
-	if f.cowSave != nil {
+	if f.cowFrozen != nil {
 		return fmt.Errorf("a copy-on-write save of MemoryFile %p is already in progress", f)
 	}
 
 	size := uint64(len(f.chunksLoad())) * chunkSize
 	pages := size / hostarch.PageSize
-	c := &cowSave{
-		f:       f,
-		meta:    f.exportMetadataProto(),
-		opts:    cowOpts,
-		base:    opts.Base,
-		size:    size,
-		results: make([]uint64, pages),
-		hashes:  make([]uint64, pages),
-		pending: make([]uint64, (pages+63)/64),
-		wake:    make(chan struct{}, 1),
+	words := (pages + 63) / 64
+	c := &cowFile{
+		s:     s,
+		f:     f,
+		meta:  f.exportMetadataProto(),
+		base:  opts.Base,
+		size:  size,
+		saved: make([]uint64, words),
+		ranks: make([]uint64, words),
+		wake:  make(chan struct{}, 1),
+		done:  make(chan struct{}),
 	}
-	c.stagedCond.L = &c.mu
-	c.mu.Lock()
-	defer c.mu.Unlock()
 	for seg := f.memAcct.FirstSegment(); seg.Ok(); seg = seg.NextSegment() {
 		if seg.ValuePtr().wasteOrReleasing {
 			panic(fmt.Sprintf("found waste or releasing pages %v during pgalloc.MemoryFile.FreezeForCoWSave()", seg.Range()))
 		}
-		c.addPendingLocked(seg.Range())
+		fr := seg.Range()
+		for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
+			c.saved[page/64] |= 1 << (page % 64)
+		}
 	}
 	if dirty != nil {
-		for i := range c.pending {
+		for i := range c.saved {
 			if i < len(dirty.words) {
-				c.pending[i] &= dirty.words[i]
+				c.saved[i] &= dirty.words[i]
 			} else {
-				c.pending[i] = 0
+				c.saved[i] = 0
 			}
 		}
 	}
-	c.pendingBytes = 0
-	for _, w := range c.pending {
-		c.pendingBytes += uint64(bits.OnesCount64(w)) * hostarch.PageSize
+	var savedPages uint64
+	for i, w := range c.saved {
+		c.ranks[i] = savedPages
+		savedPages += uint64(bits.OnesCount64(w))
 	}
 	if loads := f.asyncPageLoad.Load(); loads != nil {
 		var frs []memmap.FileRange
-		c.forEachPendingLocked(memmap.FileRange{0, size}, func(fr memmap.FileRange) {
+		(&DirtySet{words: c.saved}).ForEachRange(memmap.FileRange{0, size}, func(fr memmap.FileRange) bool {
 			frs = append(frs, fr)
+			return true
 		})
-		// Without c.mu, which no one else holds yet: loads' locks are not
-		// to be taken under it.
-		c.mu.Unlock()
-		loading := loads.unloadedIn(frs)
-		c.mu.Lock()
-		if len(loading) != 0 {
+		if loading := loads.unloadedIn(frs); len(loading) != 0 {
 			var n uint64
 			for _, fr := range loading {
 				n += fr.Length()
@@ -335,56 +456,109 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, cowOpts CoWOpts) error {
 			return fmt.Errorf("%d bytes of MemoryFile %p: %w", n, f, ErrCoWLoading)
 		}
 	}
-	if cowOpts.Verify {
-		c.tHashes = make([]uint64, pages)
-		c.forEachPendingLocked(memmap.FileRange{0, size}, func(fr memmap.FileRange) {
-			off := fr.Start
+	c.results = make([]uint32, savedPages)
+	c.hashes = make([]uint64, savedPages)
+	metadataBytes := savedPages*(4+8) + words*(8+8+8)
+	if s.opts.Verify {
+		c.tHashes = make([]uint64, savedPages)
+		metadataBytes += savedPages * 8
+		(&DirtySet{words: c.saved}).ForEachRange(memmap.FileRange{0, size}, func(fr memmap.FileRange) bool {
+			i := c.index(fr.Start / hostarch.PageSize)
 			f.forEachMappingSlice(fr, func(bs []byte) {
-				for i := 0; i < len(bs); i += hostarch.PageSize {
-					c.tHashes[off/hostarch.PageSize] = xxhash.Sum64(bs[i : i+hostarch.PageSize])
-					off += hostarch.PageSize
+				for off := 0; off < len(bs); off += hostarch.PageSize {
+					c.tHashes[i] = xxhash.Sum64(bs[off : off+hostarch.PageSize])
+					i++
 				}
 			})
+			return true
 		})
 	}
 
-	// Writers that keep internal mappings write without marks: capture
-	// their pages now.
-	f.dirty.swapMu.Lock()
-	always := append([]memmap.FileRange(nil), f.dirty.always...)
-	f.dirty.swapMu.Unlock()
-	for _, fr := range always {
-		c.captureLocked(fr, false /* mark */)
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	if err := c.freezeLocked(always, savedPages, metadataBytes); err != nil {
+		return err
 	}
-
-	f.cowSave = c
-	if c.pendingBytes != 0 {
-		f.cow.Store(c)
-	}
-	log.Infof("MemoryFile(%p): copy-on-write save point: %d bytes pending of %d bytes, frozen in %s", f, c.pendingBytes, size, time.Duration(gohacks.Nanotime()-start))
+	f.cowFrozen = c
+	log.Infof("MemoryFile(%p): copy-on-write save point: %d bytes pending of %d bytes, %d bytes of per-page metadata, frozen in %s", f, savedPages*hostarch.PageSize, size, metadataBytes, time.Duration(gohacks.Nanotime()-start))
 	return nil
 }
 
-// addPendingLocked marks every page of fr pending.
+// freezeLocked makes c's saved pages pending, captures the pages of always,
+// and adds c to its save.
 //
-// +checklocks:c.mu
-func (c *cowSave) addPendingLocked(fr memmap.FileRange) {
-	for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
-		c.pending[page/64] |= 1 << (page % 64)
+// +checklocks:c.s.mu
+func (c *cowFile) freezeLocked(always []memmap.FileRange, savedPages, metadataBytes uint64) error {
+	if c.s.started {
+		return fmt.Errorf("a copy-on-write save cannot freeze MemoryFiles once it is copying")
 	}
+	if c.s.err != nil {
+		return c.s.err
+	}
+	c.s.files = append(c.s.files, c)
+	c.s.metadataBytes += metadataBytes
+	c.pending = slices.Clone(c.saved)
+	c.pendingBytes = savedPages * hostarch.PageSize
+	if c.pendingBytes != 0 {
+		c.f.cow.Store(c)
+	}
+	if cowCapturePathEnabled(DirtyMarkIOUring) {
+		for _, fr := range always {
+			c.captureLocked(fr, cowCaptureSavePoint)
+		}
+	}
+	return nil
 }
 
-// forEachPendingLocked calls fn on each maximal run of pending pages in fr, in
-// increasing order.
-//
-// +checklocks:c.mu
-func (c *cowSave) forEachPendingLocked(fr memmap.FileRange, fn func(memmap.FileRange)) {
-	s := DirtySet{words: c.pending}
-	s.ForEachRange(fr, func(r memmap.FileRange) bool {
-		fn(r)
-		return true
-	})
+// index returns the index of a saved page in c's per-page arrays.
+func (c *cowFile) index(page uint64) uint64 {
+	w := page / 64
+	return c.ranks[w] + uint64(bits.OnesCount64(c.saved[w]&(1<<(page%64)-1)))
 }
+
+// firstPendingLocked returns the first maximal run of pending pages in fr, or
+// an empty range if there is none.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) firstPendingLocked(fr memmap.FileRange) memmap.FileRange {
+	var run memmap.FileRange
+	(&DirtySet{words: c.pending}).ForEachRange(fr, func(r memmap.FileRange) bool {
+		run = r
+		return false
+	})
+	return run
+}
+
+// unpendLocked makes the pages of fr, which are all pending, captured.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) unpendLocked(fr memmap.FileRange) {
+	for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
+		c.pending[page/64] &^= 1 << (page % 64)
+	}
+	c.pendingBytes -= fr.Length()
+	if c.pendingBytes == 0 {
+		// Marks have nothing left to capture.
+		c.f.cow.CompareAndSwap(c, nil)
+	}
+	if c.s.releaseWaiters != 0 {
+		c.s.cond.Broadcast()
+	}
+	c.notify()
+}
+
+// cowCaptureMode is who captures pages.
+type cowCaptureMode int
+
+const (
+	// cowCaptureMark is a write's mark: it waits CoWOpts.StagingWait at most
+	// for buffers, then captures into the reserve, or fails the save.
+	cowCaptureMark cowCaptureMode = iota
+
+	// cowCaptureSavePoint is the save point, which captures the pages of
+	// writers that keep internal mappings, and never waits.
+	cowCaptureSavePoint
+)
 
 // cowBeforeWrite captures the pages of fr that a copy-on-write save of f
 // still has to capture, before they are written by a writer whose mark is
@@ -394,345 +568,374 @@ func (f *MemoryFile) cowBeforeWrite(p DirtyMarkPath, fr memmap.FileRange) {
 	if c == nil || !cowCapturePathEnabled(p) {
 		return
 	}
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.captureLocked(fr, true /* mark */)
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	c.captureLocked(fr, cowCaptureMark)
 }
 
-// captureLocked captures the pending pages of fr. If mark is true, a mark
-// captures them, and waits for staged bytes to be written first if the
-// staging limit is reached.
+// cowBeforeRelease waits for a copy-on-write save of f to capture the pages of
+// fr that it still has to, before the releaser decommits them: the copier
+// captures them ahead of the rest, so that the release costs the save no
+// staging beyond the copiers'. Only the releaser may wait so, since it holds
+// no lock that writers need.
+func (f *MemoryFile) cowBeforeRelease(fr memmap.FileRange) {
+	c := f.cow.Load()
+	if c == nil || !cowCapturePathEnabled(DirtyMarkDecommit) {
+		return
+	}
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	fr.End = min(fr.End, c.size)
+	if fr.Start >= fr.End || c.firstPendingLocked(fr).Length() == 0 {
+		return
+	}
+	c.priority = append(c.priority, fr)
+	c.notify()
+	c.s.releaseWaiters++
+	for c.s.err == nil && c.firstPendingLocked(fr).Length() != 0 {
+		c.s.cond.Wait()
+	}
+	c.s.releaseWaiters--
+}
+
+// captureLocked captures the pending pages of fr for a mark or the save
+// point.
 //
-// +checklocks:c.mu
-func (c *cowSave) captureLocked(fr memmap.FileRange, mark bool) {
+// +checklocks:c.s.mu
+func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 	fr.Start = hostarch.PageRoundDown(fr.Start)
 	fr.End = min(hostarch.MustPageRoundUp(fr.End), c.size)
-	var waited time.Duration
-	for c.err == nil && c.pendingBytes != 0 && fr.Start < fr.End {
-		var run memmap.FileRange
-		c.forEachPendingLocked(fr, func(r memmap.FileRange) {
-			if run.Length() == 0 {
-				run = r
-			}
-		})
+	var (
+		waited   time.Duration
+		captured bool
+	)
+	for c.s.err == nil && c.pendingBytes != 0 && fr.Start < fr.End {
+		run := c.firstPendingLocked(fr)
 		if run.Length() == 0 {
 			break
 		}
-		if mark && c.staged != 0 && c.staged+run.Length() > c.opts.StagingMax {
-			if wait := c.opts.StagingWait; wait != 0 && waited >= wait && c.staged+hostarch.PageSize <= c.opts.StagingMax+cowStagingReserve {
-				// Past its wait, the mark captures into the reserve, as
-				// much of the run as it holds.
-				run.End = min(run.End, run.Start+hostarch.PageRoundDown(c.opts.StagingMax+cowStagingReserve-c.staged))
-				c.reserveCaptures++
-			} else {
-				c.markWaits++
-				var timer *time.Timer
-				if wait != 0 && waited < wait {
-					// Wake the mark once its wait is over, if the copier
-					// has not by then.
-					timer = time.AfterFunc(wait-waited, func() {
-						c.mu.Lock()
-						c.stagedCond.Broadcast()
-						c.mu.Unlock()
-					})
-				}
-				waitStart := gohacks.Nanotime()
-				c.stagedCond.Wait()
-				waited += time.Duration(gohacks.Nanotime() - waitStart)
-				if timer != nil {
-					timer.Stop()
-				}
+		run, hole, err := c.trimHoleLocked(run)
+		if err != nil {
+			c.s.failLocked(err)
+			break
+		}
+		if hole {
+			fr.Start = run.End
+			continue
+		}
+		if mode == cowCaptureMark && !c.s.spaceLocked(c.s.limit) {
+			if wait := c.s.opts.StagingWait; waited < wait {
+				waited += c.s.waitForBuffersLocked(wait - waited)
 				// The copier may have captured pages of fr meanwhile.
 				continue
 			}
+			if !c.s.spaceLocked(c.s.reserveLimit) {
+				c.s.failLocked(fmt.Errorf("a write waited %v for captured pages to be written: %w", waited, ErrCoWStagingFull))
+				break
+			}
+			c.s.reserveCaptures++
 		}
-		c.captureRunLocked(run, mark)
-		fr.Start = run.End
+		fr.Start = c.capturePieceLocked(run, mode == cowCaptureSavePoint)
+		captured = true
 	}
-	if waited != 0 {
-		c.markWaited += waited
-		c.markWaitedLongest = max(c.markWaitedLongest, waited)
+	if mode == cowCaptureMark {
+		if captured {
+			c.s.markCaptures++
+		}
+		if waited != 0 {
+			c.s.markWaited += waited
+			c.s.markWaitedLongest = max(c.s.markWaitedLongest, waited)
+		}
 	}
 }
 
-// captureRunLocked copies the pages of run, which are all pending, and makes
-// them captured.
+// waitForBuffersLocked waits for buffers to be freed, at most d, and returns
+// how long it waited.
 //
-// +checklocks:c.mu
-func (c *cowSave) captureRunLocked(run memmap.FileRange, mark bool) {
-	for start := run.Start; start < run.End; start += cowBufSize {
-		piece := memmap.FileRange{start, min(start+cowBufSize, run.End)}
-		var buf *cowBuf
-		if n := len(c.free); n != 0 {
-			buf = c.free[n-1]
-			c.free = c.free[:n-1]
-		} else {
-			buf = new(cowBuf)
-		}
-		buf.left = piece.Length()
-		data := buf.data[:piece.Length()]
-		n := 0
-		c.f.forEachMappingSlice(piece, func(bs []byte) {
-			n += copy(data[n:], bs)
-		})
-		c.captured = append(c.captured, cowRun{fr: piece, data: data, buf: buf, mark: mark})
+// +checklocks:s.mu
+func (s *CoWSave) waitForBuffersLocked(d time.Duration) time.Duration {
+	s.markWaits++
+	s.markWaiters++
+	// Wake the mark once its wait is over, if a write has not by then.
+	timer := time.AfterFunc(d, func() {
+		s.mu.Lock()
+		s.cond.Broadcast()
+		s.mu.Unlock()
+	})
+	start := gohacks.Nanotime()
+	s.cond.Wait()
+	waited := time.Duration(gohacks.Nanotime() - start)
+	timer.Stop()
+	s.markWaiters--
+	if s.markWaiters == 0 {
+		// Copiers left buffers to marks.
+		s.notifyAllLocked()
 	}
-	for page := run.Start / hostarch.PageSize; page < run.End/hostarch.PageSize; page++ {
-		c.pending[page/64] &^= 1 << (page % 64)
-	}
-	c.pendingBytes -= run.Length()
-	if mark {
-		c.markCaptures++
-		c.markBytes += run.Length()
-		c.staged += run.Length()
-		c.stagedPeak = max(c.stagedPeak, c.staged)
-	} else {
-		c.sweepInFlight += run.Length()
-	}
-	if c.pendingBytes == 0 {
-		// Marks have nothing left to capture.
-		c.f.cow.Store(nil)
-	}
-	c.notify()
+	return waited
 }
 
-func (c *cowSave) notify() {
+// spaceLocked returns true if a capture fits in limit buffers.
+//
+// +checklocks:s.mu
+func (s *CoWSave) spaceLocked(limit int) bool {
+	return s.fill != nil || s.bufs-len(s.free) < limit
+}
+
+// takeFillLocked returns the buffer that captures are appended to, taking a
+// free buffer, or allocating one, if there is none.
+//
+// +checklocks:s.mu
+func (s *CoWSave) takeFillLocked() *cowBuf {
+	if s.fill == nil {
+		if n := len(s.free); n != 0 {
+			s.fill = s.free[n-1]
+			s.free = s.free[:n-1]
+		} else {
+			s.fill = new(cowBuf)
+			s.bufs++
+		}
+		s.fillLen = 0
+	}
+	return s.fill
+}
+
+// capturePieceLocked copies the first pages of run, which are all pending, to
+// the buffer being filled, as many as it holds, makes them captured, and
+// returns the end of the pages it captured.
+//
+// Preconditions: s.spaceLocked(limit) for the limit that applies.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) capturePieceLocked(run memmap.FileRange, sweep bool) uint64 {
+	buf := c.s.takeFillLocked()
+	piece := memmap.FileRange{run.Start, run.Start + min(run.Length(), cowBufSize-c.s.fillLen)}
+	data := buf.data[c.s.fillLen : c.s.fillLen+piece.Length()]
+	n := 0
+	c.f.forEachMappingSlice(piece, func(bs []byte) {
+		n += copy(data[n:], bs)
+	})
+	buf.left += piece.Length()
+	c.s.fillLen += piece.Length()
+	if c.s.fillLen == cowBufSize {
+		c.s.fill = nil
+	}
+	if sweep {
+		c.s.sweepInFlight += piece.Length()
+	} else {
+		c.s.markBytes += piece.Length()
+	}
+	c.captured = append(c.captured, cowRun{fr: piece, data: data, buf: buf, sweep: sweep})
+	c.unpendLocked(piece)
+	return piece.End
+}
+
+// trimHoleLocked returns the first pages of run, which are all pending: if
+// they were never committed, as far as the save point's memory accounting
+// knows, and the backing file has no data there, they are zero, and
+// trimHoleLocked records them so, without reading them, which would commit
+// them, and returns true; otherwise it returns the pages of run up to the
+// first such hole, and false.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, error) {
+	segs := c.meta.MemAcct
+	i := sort.Search(len(segs), func(i int) bool { return segs[i].End > run.Start })
+	if i == len(segs) || segs[i].Start > run.Start {
+		panic(fmt.Sprintf("pending page %#x of MemoryFile %p is not in its memory accounting", run.Start, c.f))
+	}
+	run.End = min(run.End, segs[i].End)
+	if segs[i].KnownCommitted || c.f.opts.DiskBackedFile {
+		// Filesystems such as FUSE may answer SEEK_DATA without accounting
+		// for dirty page cache pages.
+		return run, false, nil
+	}
+	data, err := cowDataAtOrAfter(c.f.FD(), run.Start, run.End)
+	if err != nil {
+		return memmap.FileRange{}, false, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
+	}
+	if hole := (memmap.FileRange{run.Start, data.Start}); hole.Length() != 0 {
+		for page := hole.Start / hostarch.PageSize; page < hole.End/hostarch.PageSize; page++ {
+			i := c.index(page)
+			c.results[i] = cowPageZero
+			c.hashes[i] = zeroPageXXH64
+			if c.tHashes != nil && c.tHashes[i] != zeroPageXXH64 {
+				c.holeEscapes = append(c.holeEscapes, page*hostarch.PageSize)
+			}
+		}
+		c.holeBytes += hole.Length()
+		c.unpendLocked(hole)
+		return hole, true, nil
+	}
+	return data, false, nil
+}
+
+// cowDataAtOrAfter returns the first page-aligned data range of the file at
+// fd at or after off, ending at end at most, or an empty range at end if there
+// is none before end.
+func cowDataAtOrAfter(fd int, off, end uint64) (memmap.FileRange, error) {
+	data, err := unix.Seek(fd, int64(off), unix.SEEK_DATA)
+	if err == unix.ENXIO || (err == nil && uint64(data) >= end) {
+		return memmap.FileRange{end, end}, nil
+	}
+	if err != nil {
+		return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x: %w", off, err)
+	}
+	hole, err := unix.Seek(fd, data, unix.SEEK_HOLE)
+	if err != nil {
+		return memmap.FileRange{}, fmt.Errorf("SEEK_HOLE from %#x: %w", data, err)
+	}
+	if data < int64(off) || hole <= data {
+		return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x returned %#x, SEEK_HOLE returned %#x", off, data, hole)
+	}
+	return memmap.FileRange{
+		Start: max(hostarch.PageRoundDown(uint64(data)), off),
+		End:   min(hostarch.MustPageRoundUp(uint64(hole)), end),
+	}, nil
+}
+
+func (c *cowFile) notify() {
 	select {
 	case c.wake <- struct{}{}:
 	default:
 	}
 }
 
+// +checklocks:s.mu
+func (s *CoWSave) notifyAllLocked() {
+	for _, c := range s.files {
+		c.notify()
+	}
+}
+
 // written releases n bytes of r once they are written or found not to need
-// writing; its buffer is reused once all of them are.
-func (c *cowSave) written(r cowRun, n uint64) {
-	c.mu.Lock()
+// writing; its buffer is reused once all of its bytes are.
+func (s *CoWSave) written(r cowRun, n uint64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	if r.buf.left -= n; r.buf.left == 0 {
-		c.free = append(c.free, r.buf)
+		if r.buf == s.fill {
+			s.fillLen = 0
+		} else {
+			s.free = append(s.free, r.buf)
+		}
 	}
-	if r.mark {
-		c.staged -= n
-		c.stagedCond.Broadcast()
-	} else {
-		c.sweepInFlight -= n
+	if r.sweep {
+		s.sweepInFlight -= n
 	}
-	c.mu.Unlock()
-	c.notify()
+	s.cond.Broadcast()
+	// Every copier may be waiting for buffers.
+	s.notifyAllLocked()
 }
 
-// fail fails the save: marks stop capturing, and those waiting return.
-func (c *cowSave) fail(err error) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.err == nil {
-		c.err = err
+// failLocked fails the save: marks stop capturing, those waiting return, and
+// copiers stop.
+//
+// +checklocks:s.mu
+func (s *CoWSave) failLocked(err error) {
+	if s.err != nil {
+		return
 	}
-	c.f.cow.Store(nil)
-	c.stagedCond.Broadcast()
+	s.err = err
+	close(s.failed)
+	for _, c := range s.files {
+		c.f.cow.CompareAndSwap(c, nil)
+	}
+	s.notifyAllLocked()
+	s.cond.Broadcast()
 }
 
-// CancelCoWSave ends the copy-on-write save of f that FreezeForCoWSave
-// started, if SaveTo has not ended it: the save failed before SaveTo saved
-// f.
-func (f *MemoryFile) CancelCoWSave() {
-	f.mu.Lock()
-	c := f.cowSave
-	f.cowSave = nil
-	f.mu.Unlock()
-	if c != nil {
-		c.fail(fmt.Errorf("copy-on-write save of MemoryFile %p cancelled", f))
+func (s *CoWSave) fail(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.failLocked(err)
+}
+
+// Cancel fails the save with err, unless it ended: it stops copying, writes
+// stop capturing, and SaveTo of its MemoryFiles fails promptly. MemoryFiles
+// that SaveTo did not save can be frozen again.
+func (s *CoWSave) Cancel(err error) {
+	s.mu.Lock()
+	files := slices.Clone(s.files)
+	s.failLocked(fmt.Errorf("copy-on-write save cancelled: %w", err))
+	s.mu.Unlock()
+	for _, c := range files {
+		c.f.mu.Lock()
+		if c.f.cowFrozen == c {
+			c.f.cowFrozen = nil
+		}
+		c.f.mu.Unlock()
 	}
+}
+
+// Copying returns true once SaveTo of one of s's MemoryFiles started s's
+// copiers.
+func (s *CoWSave) Copying() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.started
 }
 
 // takeCoWSave returns the copy-on-write save of f that FreezeForCoWSave
 // started, if any, and ends it as far as f is concerned.
-func (f *MemoryFile) takeCoWSave() *cowSave {
+func (f *MemoryFile) takeCoWSave() *cowFile {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	c := f.cowSave
-	f.cowSave = nil
+	c := f.cowFrozen
+	f.cowFrozen = nil
 	return c
 }
 
-// cowSaveTo is SaveTo for a MemoryFile frozen by FreezeForCoWSave: it
-// captures every page still pending, writes the captured pages to
-// opts.PagesFile, and writes the metadata of f at the save point to w.
-func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opts *SaveOpts) (retErr error) {
+// startCopies starts the copier of every MemoryFile of s, writing to pf, once.
+func (s *CoWSave) startCopies(pf *AsyncPagesFileSave) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.started {
+		return
+	}
+	s.started = true
+	for _, c := range s.files {
+		s.copiers.Add(1)
+		go func() {
+			defer s.copiers.Done()
+			err := c.copy(pf)
+			if err != nil {
+				s.fail(err)
+			}
+			c.copyErr = err
+			close(c.done)
+		}()
+	}
+}
+
+// cowSaveTo is SaveTo for a MemoryFile frozen by FreezeForCoWSave: it starts
+// the copiers of every MemoryFile of the save, waits for f's to have written
+// its pages to opts.PagesFile, and writes the metadata of f at the save point
+// to w.
+func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opts *SaveOpts) (retErr error) {
+	s := c.s
 	defer func() {
 		if retErr != nil {
-			c.fail(retErr)
+			// No copier may write to the pages file once SaveTo fails.
+			s.fail(retErr)
+			s.copiers.Wait()
 		}
 	}()
 	if opts.PagesFile == nil || opts.PagesFile.aw.NeedRegisterSourceFD() {
 		return fmt.Errorf("a copy-on-write save requires a pages file written from the Sentry's buffers")
 	}
-	start := gohacks.Nanotime()
-	amfs := &asyncMemoryFileSave{f: f, pf: opts.PagesFile}
-	if c.opts.CopyDelay != 0 {
-		time.Sleep(c.opts.CopyDelay)
+	s.startCopies(opts.PagesFile)
+	<-c.done
+	if c.copyErr != nil {
+		return c.copyErr
 	}
-
-	var (
-		writtenBytes, baseBytes, zeroBytes, escapes uint64
-		firstEscapes                                []uint64
-	)
-	// process writes the pages of r that hold data that is not in base.
-	process := func(r cowRun) {
-		release := func(n uint64) { c.written(r, n) }
-		var runStart uint64
-		var runData []byte
-		flush := func() {
-			if len(runData) == 0 {
-				return
-			}
-			fr := memmap.FileRange{runStart, runStart + uint64(len(runData))}
-			off := opts.PagesFile.enqueue(apsRange{amfs: amfs, FileRange: fr, src: runData, release: release})
-			for page := fr.Start; page < fr.End; page += hostarch.PageSize {
-				c.results[page/hostarch.PageSize] = 1 + off + (page - fr.Start)
-			}
-			writtenBytes += fr.Length()
-			runData = nil
-		}
-		var unwritten uint64
-		for i := 0; i < len(r.data); i += hostarch.PageSize {
-			off := r.fr.Start + uint64(i)
-			page := off / hostarch.PageSize
-			pg := r.data[i : i+hostarch.PageSize]
-			h := xxhash.Sum64(pg)
-			c.hashes[page] = h
-			if c.tHashes != nil && c.tHashes[page] != h {
-				escapes++
-				if len(firstEscapes) < maxDirtyEscapesReported {
-					firstEscapes = append(firstEscapes, off)
-				}
-			}
-			result := uint64(cowPageUncaptured)
-			if c.base != nil {
-				if _, hasExtent := c.base.ExtentAt(off); hasExtent {
-					if bh, hasHash := c.base.HashAt(off); hasHash && bh == h {
-						result = cowPageBase
-					}
-				}
-			}
-			if result == cowPageUncaptured && h == zeroPageXXH64 && bytes.Equal(pg, zeroPageBytes[:]) {
-				result = cowPageZero
-			}
-			if result != cowPageUncaptured {
-				flush()
-				c.results[page] = result
-				unwritten += hostarch.PageSize
-				if result == cowPageBase {
-					baseBytes += hostarch.PageSize
-				} else {
-					zeroBytes += hostarch.PageSize
-				}
-				continue
-			}
-			if len(runData) == 0 {
-				runStart = off
-				runData = pg
-			} else {
-				runData = runData[:len(runData)+hostarch.PageSize]
-			}
-		}
-		flush()
-		if unwritten != 0 {
-			c.written(r, unwritten)
-		}
-	}
-
-	dataSeeker := f.newHostFileDataSeeker()
-	segs := c.meta.MemAcct
-	segIndex := 0
-	// sweep captures the next pending pages, up to cowSweepBytes, skipping
-	// the holes of ranges not known to be committed, which are zero.
-	var sweepNext uint64
-	sweep := func() error {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		for c.err == nil && c.pendingBytes != 0 {
-			var run memmap.FileRange
-			c.forEachPendingLocked(memmap.FileRange{sweepNext, c.size}, func(r memmap.FileRange) {
-				if run.Length() == 0 {
-					run = r
-				}
-			})
-			if run.Length() == 0 {
-				panic(fmt.Sprintf("%d bytes pending, none at or after %#x", c.pendingBytes, sweepNext))
-			}
-			run.End = min(run.End, run.Start+cowSweepBytes)
-			for segIndex < len(segs) && segs[segIndex].End <= run.Start {
-				segIndex++
-			}
-			if seg := segs[segIndex]; !seg.KnownCommitted && dataSeeker != nil {
-				run.End = min(run.End, seg.End)
-				data, err := dataSeeker.dataAtOrAfter(run.Start)
-				if err != nil {
-					return fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
-				}
-				if hole := (memmap.FileRange{run.Start, min(data.Start, run.End)}); hole.Length() != 0 {
-					for page := hole.Start / hostarch.PageSize; page < hole.End/hostarch.PageSize; page++ {
-						c.pending[page/64] &^= 1 << (page % 64)
-						c.results[page] = cowPageZero
-						c.hashes[page] = zeroPageXXH64
-						if c.tHashes != nil && c.tHashes[page] != zeroPageXXH64 {
-							escapes++
-							if len(firstEscapes) < maxDirtyEscapesReported {
-								firstEscapes = append(firstEscapes, page*hostarch.PageSize)
-							}
-						}
-					}
-					c.pendingBytes -= hole.Length()
-					zeroBytes += hole.Length()
-					sweepNext = hole.End
-					if c.pendingBytes == 0 {
-						f.cow.Store(nil)
-					}
-					continue
-				}
-				run.End = min(run.End, data.End)
-			}
-			c.captureRunLocked(run, false /* mark */)
-			sweepNext = run.End
-			return nil
-		}
-		return nil
-	}
-
-	for {
-		c.mu.Lock()
-		runs := c.captured
-		c.captured = nil
-		inFlight := c.sweepInFlight
-		pendingBytes := c.pendingBytes
-		err := c.err
-		c.mu.Unlock()
-		if err != nil {
-			return err
-		}
-		if err := opts.PagesFile.exitError(); err != nil {
-			return err
-		}
-		for _, r := range runs {
-			process(r)
-		}
-		if len(runs) != 0 {
-			continue
-		}
-		if pendingBytes == 0 {
-			break
-		}
-		if inFlight < cowSweepInFlightMax {
-			if err := sweep(); err != nil {
-				return err
-			}
-			continue
-		}
-		<-c.wake
-	}
-	durCopy := time.Duration(gohacks.Nanotime() - start)
-
+	st := &c.copyStats
+	c.s.mu.Lock()
+	escapes := st.escapes + uint64(len(c.holeEscapes))
+	firstEscapes := append(slices.Clone(c.holeEscapes), st.firstEscapes...)
+	zeroBytes := st.zeroBytes + c.holeBytes
+	c.s.mu.Unlock()
 	if escapes != 0 {
+		firstEscapes = firstEscapes[:min(len(firstEscapes), maxDirtyEscapesReported)]
 		log.Warningf("MemoryFile(%p): copy-on-write save: %d pages written without being captured, starting at %#x", f, escapes, firstEscapes)
 		return fmt.Errorf("copy-on-write save of MemoryFile %p: %d %w", f, escapes, ErrCoWEscapes)
 	}
@@ -764,8 +967,8 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 		})
 	}
 	var committedBytes uint64
-	for _, s := range memAcct {
-		for off := s.Start; off < s.End; off += hostarch.PageSize {
+	for _, ma := range memAcct {
+		for off := ma.Start; off < ma.End; off += hostarch.PageSize {
 			page := off / hostarch.PageSize
 			var (
 				e         checkpointimage.Extent
@@ -777,18 +980,26 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 				e, hasExtent, baseHash, hasHash = img.baseCursor.Lookup(off)
 			}
 			clean := img.isClean(off)
-			result := c.results[page]
-			var zero bool
+			var (
+				result uint32
+				i      uint64
+				zero   bool
+			)
 			if clean {
 				zero = !hasExtent
 			} else {
+				if c.saved[page/64]&(1<<(page%64)) == 0 {
+					panic(fmt.Sprintf("page %#x of MemoryFile %p is neither clean nor saved", off, f))
+				}
+				i = c.index(page)
+				result = c.results[i]
 				if result == cowPageUncaptured {
 					panic(fmt.Sprintf("page %#x of MemoryFile %p is neither clean nor captured", off, f))
 				}
 				zero = result == cowPageZero
 			}
-			committed := !zero || (s.KnownCommitted && !opts.ExcludeCommittedZeroPages)
-			appendMemAcct(s, memmap.FileRange{off, off + hostarch.PageSize}, committed)
+			committed := !zero || (ma.KnownCommitted && !opts.ExcludeCommittedZeroPages)
+			appendMemAcct(ma, memmap.FileRange{off, off + hostarch.PageSize}, committed)
 			if !committed {
 				continue
 			}
@@ -806,14 +1017,14 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 			case result == cowPageZero:
 				img.appendHash(zeroPageXXH64)
 			case result == cowPageBase:
-				img.appendHash(c.hashes[page])
+				img.appendHash(c.hashes[i])
 				if !hasExtent {
 					panic(fmt.Sprintf("page %#x of MemoryFile %p refers to a base page that has no extent", off, f))
 				}
 				img.emitBase(e, off)
 			default:
-				img.appendHash(c.hashes[page])
-				img.appendExtent(pageFR, 0, result-1)
+				img.appendHash(c.hashes[i])
+				img.appendExtent(pageFR, 0, uint64(result-1)*hostarch.PageSize)
 			}
 		}
 	}
@@ -823,25 +1034,191 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowSave, opt
 		return fmt.Errorf("failed to write metadata: %w", err)
 	}
 
-	c.mu.Lock()
-	markCaptures, markBytes, markWaits, markWaited, markWaitedLongest, stagedPeak, reserveCaptures := c.markCaptures, c.markBytes, c.markWaits, c.markWaited, c.markWaitedLongest, c.stagedPeak, c.reserveCaptures
-	c.mu.Unlock()
+	s.mu.Lock()
+	markCaptures, markBytes, markWaits, markWaited, markWaitedLongest, reserveCaptures := s.markCaptures, s.markBytes, s.markWaits, s.markWaited, s.markWaitedLongest, s.reserveCaptures
+	peakBytes, metadataBytes := uint64(s.bufs)*cowBufSize, s.metadataBytes
+	s.mu.Unlock()
 	if st := opts.Stats; st != nil {
-		st.WrittenBytes += writtenBytes
-		st.BaseBytes += baseBytes
+		st.WrittenBytes += c.copyStats.writtenBytes
+		st.BaseBytes += c.copyStats.baseBytes
 		st.ZeroBytes += zeroBytes
 		st.Extents += len(pb.Extents)
-		st.CoWCaptures += markCaptures
-		st.CoWCapturedBytes += markBytes
-		st.CoWStagingWaits += markWaits
-		st.CoWStagingWaited += markWaited
-		st.CoWStagingLongestWait = max(st.CoWStagingLongestWait, markWaitedLongest)
-		st.CoWStagingPeakBytes = max(st.CoWStagingPeakBytes, stagedPeak)
-		st.CoWStagingReserveCaptures += reserveCaptures
+		// The save's own counters, for all of its MemoryFiles: those saved
+		// before f ended their copies before f's.
+		st.CoWCaptures = markCaptures
+		st.CoWCapturedBytes = markBytes
+		st.CoWStagingWaits = markWaits
+		st.CoWStagingWaited = markWaited
+		st.CoWStagingLongestWait = markWaitedLongest
+		st.CoWStagingPeakBytes = peakBytes
+		st.CoWStagingReserveCaptures = reserveCaptures
+		st.CoWMetadataBytes = metadataBytes
 	}
-	log.Infof("MemoryFile(%p): copy-on-write save copied in %s: %d bytes written to the pages file, %d bytes in the base image, %d bytes zero, %d bytes committed; marks captured %d bytes in %d runs (%d into the reserve), waited %d times for %s, one mark %s at most, staging peak %d bytes; metadata in %s",
-		f, durCopy, writtenBytes, baseBytes, zeroBytes, committedBytes, markBytes, markCaptures, reserveCaptures, markWaits, markWaited, markWaitedLongest, stagedPeak, time.Duration(gohacks.Nanotime()-timeMetadataStart))
+	log.Infof("MemoryFile(%p): copy-on-write save copied in %s: %d bytes written to the pages file, %d bytes in the base image, %d bytes zero, %d bytes committed; metadata in %s. The save so far: marks captured %d bytes in %d marks (%d pieces into the reserve), waited %d times for %s, one mark %s at most; %d bytes of buffers, %d bytes of per-page metadata",
+		f, c.copyStats.took, c.copyStats.writtenBytes, c.copyStats.baseBytes, zeroBytes, committedBytes, time.Duration(gohacks.Nanotime()-timeMetadataStart), markBytes, markCaptures, reserveCaptures, markWaits, markWaited, markWaitedLongest, peakBytes, metadataBytes)
 	return nil
+}
+
+// copy captures every page of c still pending, and writes the captured pages
+// to pf, until none is pending or the save fails.
+func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
+	if d := c.s.opts.CopyDelay; d != 0 {
+		select {
+		case <-time.After(d):
+		case <-c.s.failed:
+		}
+	}
+	start := gohacks.Nanotime()
+	amfs := &asyncMemoryFileSave{f: c.f, pf: pf}
+	st := &c.copyStats
+	var processErr error
+	// process writes the pages of r that hold data that is not in base.
+	process := func(r cowRun) {
+		release := func(n uint64) { c.s.written(r, n) }
+		var runStart uint64
+		var runData []byte
+		flush := func() {
+			if len(runData) == 0 {
+				return
+			}
+			fr := memmap.FileRange{runStart, runStart + uint64(len(runData))}
+			off := pf.enqueue(apsRange{amfs: amfs, FileRange: fr, src: runData, release: release})
+			if (off+fr.Length())/hostarch.PageSize >= uint64(cowPageBase) {
+				processErr = fmt.Errorf("pages file of %d bytes too large for a copy-on-write save", off+fr.Length())
+			}
+			i := c.index(fr.Start / hostarch.PageSize)
+			for k := uint64(0); k < fr.Length()/hostarch.PageSize; k++ {
+				c.results[i+k] = uint32(1 + off/hostarch.PageSize + k)
+			}
+			st.writtenBytes += fr.Length()
+			runData = nil
+		}
+		var unwritten uint64
+		for k := 0; k < len(r.data); k += hostarch.PageSize {
+			off := r.fr.Start + uint64(k)
+			i := c.index(off / hostarch.PageSize)
+			pg := r.data[k : k+hostarch.PageSize]
+			h := xxhash.Sum64(pg)
+			c.hashes[i] = h
+			if c.tHashes != nil && c.tHashes[i] != h {
+				st.escapes++
+				if len(st.firstEscapes) < maxDirtyEscapesReported {
+					st.firstEscapes = append(st.firstEscapes, off)
+				}
+			}
+			result := uint32(cowPageUncaptured)
+			if c.base != nil {
+				if _, hasExtent := c.base.ExtentAt(off); hasExtent {
+					if bh, hasHash := c.base.HashAt(off); hasHash && bh == h {
+						result = cowPageBase
+					}
+				}
+			}
+			if result == cowPageUncaptured && h == zeroPageXXH64 && bytes.Equal(pg, zeroPageBytes[:]) {
+				result = cowPageZero
+			}
+			if result != cowPageUncaptured {
+				flush()
+				c.results[i] = result
+				unwritten += hostarch.PageSize
+				if result == cowPageBase {
+					st.baseBytes += hostarch.PageSize
+				} else {
+					st.zeroBytes += hostarch.PageSize
+				}
+				continue
+			}
+			if len(runData) == 0 {
+				runStart = off
+				runData = pg
+			} else {
+				runData = runData[:len(runData)+hostarch.PageSize]
+			}
+		}
+		flush()
+		if unwritten != 0 {
+			c.s.written(r, unwritten)
+		}
+	}
+
+	var sweepNext uint64
+	for {
+		c.s.mu.Lock()
+		runs := c.captured
+		c.captured = nil
+		err := c.s.err
+		swept := false
+		if err == nil && len(runs) == 0 && c.pendingBytes != 0 && c.s.sweepInFlight < c.s.sweepMax && c.s.markWaiters == 0 && c.s.spaceLocked(c.s.limit) {
+			swept, err = c.sweepLocked(&sweepNext)
+			runs = c.captured
+			c.captured = nil
+		}
+		pendingBytes := c.pendingBytes
+		c.s.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if err := pf.exitError(); err != nil {
+			return err
+		}
+		for _, r := range runs {
+			process(r)
+		}
+		if processErr != nil {
+			return processErr
+		}
+		if len(runs) != 0 || swept {
+			continue
+		}
+		if pendingBytes == 0 {
+			break
+		}
+		// Have the pages enqueued so far written, rather than held until
+		// more fill the pages file's write, before waiting for buffers.
+		pf.push()
+		<-c.wake
+	}
+	st.took = time.Duration(gohacks.Nanotime() - start)
+	return nil
+}
+
+// sweepLocked captures the next pending pages of c, those that releases wait
+// for first, up to cowSweepBytes, as far as the copiers' share of buffers
+// allows; pages never committed are found zero without reading them. It
+// returns true if it made progress.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) sweepLocked(next *uint64) (bool, error) {
+	var run memmap.FileRange
+	for len(c.priority) != 0 && run.Length() == 0 {
+		if run = c.firstPendingLocked(c.priority[0]); run.Length() == 0 {
+			c.priority = c.priority[1:]
+		}
+	}
+	inOrder := run.Length() == 0
+	if inOrder {
+		// Pages before next were all captured: the sweep captured or
+		// found zero those that marks and releases did not.
+		if run = c.firstPendingLocked(memmap.FileRange{*next, c.size}); run.Length() == 0 {
+			panic(fmt.Sprintf("%d bytes pending, none at or after %#x", c.pendingBytes, *next))
+		}
+	}
+	run.End = min(run.End, run.Start+cowSweepBytes)
+	run, hole, err := c.trimHoleLocked(run)
+	if err != nil {
+		return false, err
+	}
+	end := run.End
+	if !hole {
+		end = run.Start
+		for end < run.End && c.s.sweepInFlight < c.s.sweepMax && c.s.spaceLocked(c.s.limit) {
+			end = c.capturePieceLocked(memmap.FileRange{end, run.End}, true /* sweep */)
+		}
+	}
+	if inOrder {
+		*next = end
+	}
+	return true, nil
 }
 
 // enqueue enqueues r for writing and returns the offset in the pages file at
@@ -876,9 +1253,22 @@ var disabledCoWCapturePath atomic.Uint32
 
 // TestOnlyDisableCoWCapturePath disables the captures made before the writes
 // that p marks, and enables those of every other path; DirtyMarkNone enables
-// every path. It must only be used by tests.
+// every path. Only the paths for which CoWCapturePathGated is true have
+// captures to disable. It must only be used by tests.
 func TestOnlyDisableCoWCapturePath(p DirtyMarkPath) {
 	disabledCoWCapturePath.Store(uint32(p))
+}
+
+// CoWCapturePathGated returns true if p's captures can be disabled by
+// TestOnlyDisableCoWCapturePath: p is a path that copy-on-write saves capture
+// before.
+func CoWCapturePathGated(p DirtyMarkPath) bool {
+	switch p {
+	case DirtyMarkMapInternal, DirtyMarkDecommit, DirtyMarkTmpfsWrite, DirtyMarkIOUring, DirtyMarkWriteProtectFault:
+		return true
+	default:
+		return false
+	}
 }
 
 // cowCapturePathEnabled returns false if p's captures were disabled by
