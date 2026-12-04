@@ -1196,13 +1196,14 @@ func awaitResumed(resumed <-chan struct{}, deadline time2.Time) error {
 }
 
 // postResume runs post-resume work, resume, and then completes the checkpoint
-// attempt, which ended with saveErr: nil, or the expiry of its load wait or the
+// attempt, which ended with saveErr: nil, or an error after which the sandbox
+// runs on as after a save that resumes it: the expiry of its load wait, the
 // failure of its sync of the sandbox's filesystems after the save/restore
-// socket's save request, after either of which the sandbox runs on as after a
-// save that resumes it. The checkpoint's
-// caller was answered before, so that its answer is not held by the
-// save/restore binary's resume, which may wait for the very pages that the
-// load wait gave up on: a sandbox whose post-resume work fails is killed
+// socket's save request, or the failure of a copy-on-write save that resumed
+// the sandbox at its save point (a live save, or a release that was aborted),
+// such as its staging filling up. The checkpoint's caller was answered
+// before, so that its answer is not held by the save/restore binary's resume,
+// which may wait for the very pages that the load wait gave up on: a sandbox whose post-resume work fails is killed
 // either way, as the end of a sandbox that its caller left running, and the
 // checkpoint attempt's waiters (Kernel.CheckpointWait) are told why.
 func (l *Loader) postResume(resume func() error, saveErr error) {
