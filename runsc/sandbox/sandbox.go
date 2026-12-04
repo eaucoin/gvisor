@@ -2296,10 +2296,16 @@ func (s *Sandbox) endCheckpoint(cid string, opts CheckpointOpts, reply *controla
 		return err
 	}
 	if opts.Summary != nil {
-		if reply.Summary == nil {
+		switch {
+		case reply.Summary != nil:
+			*opts.Summary = *reply.Summary
+		case reply.Aborted:
+			// The image is written and the container runs on, which is
+			// what the caller must hear; the summary is only missing.
+			log.Warningf("Checkpointing container %q: the sandbox did not answer with the save's summary", cid)
+		default:
 			return fmt.Errorf("checkpointing container %q: the sandbox did not answer with the save's summary", cid)
 		}
-		*opts.Summary = *reply.Summary
 	}
 	if opts.Resume || reply.Aborted {
 		return s.applyAppCPULimit(cpuPhaseLifecycle)
