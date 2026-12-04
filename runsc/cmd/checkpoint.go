@@ -194,8 +194,14 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		opts.Summary = &summary.Checkpoint{}
 	}
 
+	var aborted bool
+	opts.Aborted = &aborted
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
 		util.Fatalf("checkpoint failed: %v", err)
+	}
+	if aborted {
+		// The image is written, but the container was not released.
+		fmt.Println("checkpoint written; its release was aborted: the container runs on")
 	}
 
 	if c.summaryFile != "" {

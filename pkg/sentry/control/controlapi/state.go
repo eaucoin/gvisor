@@ -133,6 +133,11 @@ type SaveReply struct {
 	// the description of the image (summary.Checkpoint.Image), which the
 	// caller has. It is nil otherwise.
 	Summary *summary.Checkpoint `json:"summary,omitempty"`
+
+	// Aborted is true if the save did not leave the sandbox running
+	// (SaveOpts.Resume was false), but was a copy-on-write release that was
+	// aborted: the sandbox then runs on, as after a save with Resume.
+	Aborted bool `json:"aborted,omitempty"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary
