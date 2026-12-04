@@ -149,8 +149,30 @@ type SaveOpts struct {
 
 	// ReleaseAborted is set by Save if the save did not resume the sandbox
 	// (Resume was false) but was a copy-on-write release that was aborted
-	// (AbortRelease): it then set Resume, and the sandbox runs on.
+	// (AbortRelease): it then set Resume, and the sandbox runs on, whether
+	// or not the save then succeeds.
 	ReleaseAborted bool
+
+	// If OnResume is not nil, Save calls it as soon as it resumes the tasks
+	// before it ends, which a copy-on-write save does at its save point and
+	// an aborted copy-on-write release at its abort: what its caller does
+	// once the sandbox runs again (control.PostResume), it can then do
+	// while the pages are written. Save calls it at most once.
+	OnResume func()
+
+	// ResumedEarly is set by Save if it called OnResume.
+	ResumedEarly bool
+}
+
+// resumedEarly calls OnResume, as Save resumes the tasks before it ends.
+func (opts *SaveOpts) resumedEarly() {
+	if opts.ResumedEarly {
+		return
+	}
+	opts.ResumedEarly = true
+	if opts.OnResume != nil {
+		opts.OnResume()
+	}
 }
 
 // WorkingSetRecording configures the recording of a working set.
@@ -351,6 +373,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 				k.BeforeResume(ctx)
 				opts.recordWorkingSetAfterResume(k)
 				unpause()
+				opts.resumedEarly()
 			})
 			resumed = aborted
 			if c := opts.cowSummary(); c != nil {
@@ -366,6 +389,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			opts.recordWorkingSetAfterResume(k)
 			resumed = true
 			unpause()
+			opts.resumedEarly()
 			if opts.Autosave {
 				// A test goes on while its save writes, as a sandbox does
 				// beside a live save, so that its writes are captured before
