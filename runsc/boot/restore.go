@@ -1210,7 +1210,7 @@ func (l *Loader) postResume(resume func() error, saveErr error) {
 		return
 	}
 	if saveErr != nil {
-		err = fmt.Errorf("post resume work after a save whose load wait ran out: %w", err)
+		err = fmt.Errorf("post resume work after a failed save: %w", err)
 	}
 	l.k.OnCheckpointAttempt(err)
 	log.Warningf("Killing the sandbox after post resume work failed: %v", err)

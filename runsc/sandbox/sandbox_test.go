@@ -536,19 +536,25 @@ func TestEndCheckpoint(t *testing.T) {
 		name             string
 		resume           bool
 		aborted          bool
+		saveErr          string
 		wantCheckpointed bool
 		wantApp          bool
 	}{
 		{name: "release", wantCheckpointed: true},
 		{name: "leave-running", resume: true, wantCheckpointed: true, wantApp: true},
 		{name: "release-aborted", aborted: true, wantApp: true},
+		{name: "release-aborted-failed", aborted: true, saveErr: "copy failed", wantApp: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := &fakeCgroup{}
 			s := &Sandbox{CgroupJSON: cgroup.CgroupJSON{Cgroup: cg}, CPULimits: limits}
 			aborted := !tc.aborted
-			if err := s.endCheckpoint("c", CheckpointOpts{Resume: tc.resume, Aborted: &aborted}, &controlapi.SaveReply{Aborted: tc.aborted}); err != nil {
+			err := s.endCheckpoint("c", CheckpointOpts{Resume: tc.resume, Aborted: &aborted}, &controlapi.SaveReply{Aborted: tc.aborted, AbortedSaveError: tc.saveErr})
+			if tc.saveErr == "" && err != nil {
 				t.Fatalf("endCheckpoint() failed: %v", err)
+			}
+			if tc.saveErr != "" && !errors.Is(err, ErrAbortedReleaseFailed) {
+				t.Errorf("endCheckpoint() = %v, want ErrAbortedReleaseFailed", err)
 			}
 			if aborted != tc.aborted {
 				t.Errorf("Aborted = %t, want %t", aborted, tc.aborted)
