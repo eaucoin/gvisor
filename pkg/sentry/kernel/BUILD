@@ -443,6 +443,7 @@ go_test(
     name = "kernel_test",
     size = "small",
     srcs = [
+        "cow_test.go",
         "dirty_test.go",
         "fd_table_test.go",
         "incremental_test.go",
