@@ -81,6 +81,9 @@ var (
 	dirtyUnit        = flag.Uint64("dirty-tracking-unit", 0, "with --dirty-tracking-verify, the size in bytes of the units in which dirty tracking records first writes; 0 for runsc's default")
 	dirtyTracking    = flag.String("dirty-tracking", "wp", "dirty source of -dirty-tracking-verify and -save-incremental")
 	cow              = flag.Bool("cow", false, "with -save-resume and -dirty-tracking-verify, makes saves copy-on-write, writing their memory while the test goes on, and checks that the memory each writes is the memory at its save point")
+	cowBreak         = flag.String("cow-break", "", "with -cow, a negative control: disables the copies that copy-on-write saves make before the writes of the dirty tracking path named (--TESTONLY-cow-break), and passes only if a save finds pages written without being captured")
+	cowCopyDelay     = flag.Duration("cow-copy-delay", 20*time.Millisecond, "with -cow, how long the copier of each save starts late (--TESTONLY-cow-copy-delay), so that the test's writes after a save point reach most pages first")
+	cowStagingWait   = flag.Duration("cow-staging-wait", 5*time.Second, "with -cow, --cow-staging-wait: by default longer than -cow-copy-delay, so that writes wait for the delayed copier rather than fail the save")
 	saveIncremental  = flag.Bool("save-incremental", false, "with -save, makes saves incremental, of the image the sandbox was restored from, in chains of at most incrementalChainLength images that each start with a full save, and restores from the chain of images")
 	nftables         = flag.Bool("nftables", false, "enables nftables")
 	kvmUseCPUNums    = flag.Bool("kvm-use-cpu-nums", false, "use cpu numbers in kvm platform")
@@ -522,8 +525,12 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		// point reach most pages before it does; writes wait for it longer
 		// than it is delayed, rather than fail the save once the staging
 		// reserve is full: the tests check what saves write, not how
-		// long writes wait.
-		args = append(args, "-cow=on", "-TESTONLY-cow-verify=hash", "-TESTONLY-cow-copy-delay=20ms", "-cow-staging-wait=5s")
+		// long writes wait. -cow-copy-delay=0 -cow-staging-wait=10ms runs
+		// the default.
+		args = append(args, "-cow=on", "-TESTONLY-cow-verify=hash", fmt.Sprintf("-TESTONLY-cow-copy-delay=%v", *cowCopyDelay), fmt.Sprintf("-cow-staging-wait=%v", *cowStagingWait))
+		if *cowBreak != "" {
+			args = append(args, "-TESTONLY-cow-break="+*cowBreak)
+		}
 	}
 
 	testLogDir := ""
@@ -836,6 +843,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			}
 		}
 	}
+	if *cowBreak != "" {
+		return checkCoWNegativeControl(runscLogDir, err)
+	}
 	if err == nil && len(testLogDir) > 0 {
 		var warningsFound []string
 		files, err := os.ReadDir(runscLogDir)
@@ -863,6 +873,31 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 
 	return err
+}
+
+// checkCoWNegativeControl returns nil if a copy-on-write save of a negative
+// control (-cow-break) found pages written without being captured, as its
+// runsc logs in runscLogDir say, and an error saying that the control passed
+// otherwise; runErr is the test's own result.
+func checkCoWNegativeControl(runscLogDir string, runErr error) error {
+	if runscLogDir == "" {
+		return fmt.Errorf("a negative control needs runsc logs")
+	}
+	files, err := os.ReadDir(runscLogDir)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		data, err := os.ReadFile(filepath.Join(runscLogDir, file.Name()))
+		if err != nil {
+			return err
+		}
+		if strings.Contains(string(data), "pages written without being captured") {
+			log.Infof("Negative control: a save found pages written without being captured, as it must with -cow-break=%s (the test: %v).", *cowBreak, runErr)
+			return nil
+		}
+	}
+	return fmt.Errorf("negative control -cow-break=%s: no save found pages written without being captured (the test: %v)", *cowBreak, runErr)
 }
 
 // Regex matching some performance-related warnings that are safe to ignore in tests.

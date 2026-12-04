@@ -102,6 +102,7 @@ def _syscall_test(
         dirty_tracking = "wp",
         save_incremental = False,
         cow = False,
+        cow_break = "",
         nftables = False,
         kvm_use_cpu_nums = True,
         in_sandbox_cgroup = "v1",
@@ -142,6 +143,8 @@ def _syscall_test(
         name += "_incremental"
     if cow:
         name += "_cow"
+    if cow_break:
+        name += "_break_" + cow_break
     if nftables:
         name += "_nftables"
 
@@ -228,6 +231,7 @@ def _syscall_test(
         "--save-incremental=" + str(save_incremental),
         "--dirty-tracking=" + dirty_tracking,
         "--cow=" + str(cow),
+        "--cow-break=" + cow_break,
         "--nftables=" + str(nftables),
         "--kvm-use-cpu-nums=" + str(kvm_use_cpu_nums),
     ]
@@ -480,6 +484,7 @@ def syscall_test(
         perf = False,
         kvm_use_cpu_nums = False,
         in_sandbox_cgroup = "v1",
+        cow_negative_control = "",
         **kwargs):
     """syscall_test is a macro that will create targets for all platforms.
 
@@ -508,6 +513,10 @@ def syscall_test(
       perf: test is a benchmark.
       kvm_use_cpu_nums: use cpu numbers in kvm platform.
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
+      cow_negative_control: if not empty, a dirty tracking path (as
+        --TESTONLY-cow-break names it) whose copies a negative control of the
+        copy-on-write variant disables, on systrap: it passes only if a save
+        finds pages written without being captured.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
     """
     if not tags:
@@ -755,6 +764,32 @@ def syscall_test(
                 in_sandbox_cgroup = in_sandbox_cgroup,
                 **kwargs
             )
+            if cow_negative_control and platform == "systrap":
+                _syscall_test(
+                    test = test,
+                    platform = platform,
+                    use_tmpfs = use_tmpfs,
+                    add_host_uds = add_host_uds,
+                    add_host_connector = add_host_connector,
+                    add_host_fifo = add_host_fifo,
+                    add_host_tty = add_host_tty,
+                    tags = platform_tags + tags,
+                    iouring = iouring,
+                    debug = debug,
+                    container = container,
+                    one_sandbox = one_sandbox,
+                    leak_check = leak_check,
+                    save_resume = True,
+                    dirty_tracking_verify = True,
+                    cow = True,
+                    cow_break = cow_negative_control,
+                    size = "large",
+                    timeout = "long",
+                    nftables = nftables,
+                    kvm_use_cpu_nums = kvm_use_cpu_nums,
+                    in_sandbox_cgroup = in_sandbox_cgroup,
+                    **kwargs
+                )
 
         # Add save resume variant to all other variants generated above.
         syscall_test_variants(
