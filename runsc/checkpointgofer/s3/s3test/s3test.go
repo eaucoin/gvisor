@@ -94,6 +94,13 @@ func (s *Store) SetObject(key string, obj []byte) {
 	s.objects[key] = obj
 }
 
+// DeleteObject deletes the object with the given key, if any.
+func (s *Store) DeleteObject(key string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.objects, key)
+}
+
 // ETag returns the ETag of an object with the given bytes, as S3 makes it
 // for an object written in one part, and as a Store answers GetObject with.
 func ETag(obj []byte) string {

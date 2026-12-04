@@ -107,6 +107,17 @@ type FileServer struct {
 	// served, if not nil, counts the bytes of pages files read
 	// (FileServerOptions.ServedFile).
 	served *servedBytes
+
+	// compressed holds the pages files stored compressed, by the path they
+	// are read at (FileServerOptions.CompressedPages).
+	compressed map[string]*compressedFile
+
+	// decoding holds a token for each frame of a compressed pages file being
+	// decoded: as many as the CPUs the gofer may use (decodingCPUs), those
+	// of the sandbox's cgroup it runs in, so that decoding takes no more of
+	// them than there are, which the Sentry shares. It is nil if no pages
+	// file is stored compressed.
+	decoding chan struct{}
 }
 
 // FileServerOptions provides options to NewFileServer.
@@ -248,11 +259,46 @@ type FileServerOptions struct {
 	// destroyed, so that whoever reads it reads whole counts.
 	ServedFile string
 
+	// CompressedPages, if not nil, holds the pages files to read that are
+	// stored compressed, by the path the file is opened at (as ETags): each
+	// is read from the object of its key with compressedPagesSuffix, ".lz4",
+	// a seekable file of LZ4 blocks of its bytes (see seekable.go), as the
+	// file it holds. ETags and URLs of such a file are those of that object;
+	// ServedFile counts the bytes of the pages file its reads deliver,
+	// decompressed, as it counts those of one stored as it is.
+	CompressedPages map[string]CompressedPages
+
 	// If Trace is true, each GET of a pages file is logged as it ends, as a
-	// line beginning "S3 read trace:", with the kind of the read it serves,
-	// and each pages file's reader logs its GETs and the process's CPU time
-	// as it closes.
+	// line beginning "S3 read trace:", with the kind of the read it serves
+	// and, of a compressed one, how long decoding its frames took; and each
+	// pages file's reader logs its GETs, how many frames it decodes at once
+	// and the process's CPU time as it closes.
 	Trace bool
+}
+
+// CompressedPages describes a pages file stored compressed
+// (FileServerOptions.CompressedPages).
+type CompressedPages struct {
+	// Codec is the codec it is stored with: "lz4", the one a FileServer
+	// reads, which the options name so that a reader of another refuses them.
+	Codec string `json:"codec"`
+
+	// Size is the size of the pages file, decompressed.
+	Size int64 `json:"size"`
+
+	// StoredSize is the size of the object that holds it, compressed.
+	StoredSize int64 `json:"stored_size"`
+
+	// SeekTableBytes is the size of the skippable frame that holds the
+	// stored file's seek table, at its end: the FileServer reads it, and no
+	// more, with one GET.
+	SeekTableBytes int64 `json:"seek_table_bytes"`
+
+	// SeekTableSHA256 is the SHA-256 of that skippable frame, in lowercase
+	// hex, which its reader checks: the table says where each frame of the
+	// file begins and what it decodes to, and so where each of the file's
+	// bytes is, which each frame's own checks cannot tell.
+	SeekTableSHA256 string `json:"seek_table_sha256"`
 }
 
 // ParsePagesRetry returns the FileServerOptions.PagesRetryWhileRunning that
@@ -362,6 +408,23 @@ func NewFileServer(ctx context.Context, opts *FileServerOptions) (*FileServer, e
 			return nil, err
 		}
 	}
+	if len(o.CompressedPages) != 0 && (o.AllowCheckpointWrites || o.AllowFSCheckpointWrites) {
+		return nil, fmt.Errorf("compressed pages files are read, and cannot be written: they are given to a FileServer that reads checkpoints only")
+	}
+	compressed := make(map[string]*compressedFile, len(o.CompressedPages))
+	for path, c := range o.CompressedPages {
+		if _, layerFile, ok := checkpointimage.ParseLayerPath(path); path != checkpointfiles.PagesFileName && (!ok || layerFile != checkpointfiles.PagesFileName) {
+			return nil, fmt.Errorf("%q, said to be stored compressed, is not a pages file", path)
+		}
+		if c.Size <= 0 || c.SeekTableBytes < seekableHeaderBytes+seekableFooterBytes || c.StoredSize <= c.SeekTableBytes {
+			return nil, fmt.Errorf("compressed pages file %q of %d bytes, stored in %d with a seek table of %d: it must hold some, in frames before its seek table", path, c.Size, c.StoredSize, c.SeekTableBytes)
+		}
+		f, err := newCompressedFile(c)
+		if err != nil {
+			return nil, fmt.Errorf("compressed pages file %q: %w", path, err)
+		}
+		compressed[path] = f
+	}
 
 	var urls *urlSource
 	if o.URLsFile != "" {
@@ -448,7 +511,11 @@ func NewFileServer(ctx context.Context, opts *FileServerOptions) (*FileServer, e
 			timeout:     o.RequestTimeout,
 			bandwidth:   o.MinRequestBandwidth,
 		},
-		urls: urls,
+		urls:       urls,
+		compressed: compressed,
+	}
+	if len(compressed) != 0 {
+		s.decoding = make(chan struct{}, decodingCPUs())
 	}
 	if o.ServedFile != "" {
 		s.served = newServedBytes(o.ServedFile)
@@ -599,6 +666,9 @@ func (s *FileServer) OpenRead(path string) (stateio.AsyncReader, error) {
 		r.cache, r.cacheFile = s.cache, s.cache.file(path)
 	}
 	r.trace = s.opts.Trace && path == checkpointfiles.PagesFileName
+	if f := s.compressed[path]; f != nil {
+		r.readFramesOf(f)
+	}
 	return r, nil
 }
 
@@ -649,12 +719,17 @@ func (s *FileServer) OpenWrite(path string) (stateio.AsyncWriter, error) {
 	return newWriter(s.ctx, s.client, obj, s.retry, maxWriteBytes, maxRanges, maxParallel, partBytes, maxParallelParts), nil
 }
 
-// object returns the object holding the file at path.
+// object returns the object holding the file at path: for a pages file stored
+// compressed, the one with compressedPagesSuffix.
 func (s *FileServer) object(path string) object {
-	if d, name, ok := checkpointimage.ParseLayerPath(path); ok && s.opts.LayersPrefix != "" {
-		return object{bucket: s.opts.Bucket, key: s.opts.LayersPrefix + d.String() + "/" + name}
+	var suffix string
+	if s.compressed[path] != nil {
+		suffix = compressedPagesSuffix
 	}
-	return object{bucket: s.opts.Bucket, key: s.opts.ObjectPrefix + path}
+	if d, name, ok := checkpointimage.ParseLayerPath(path); ok && s.opts.LayersPrefix != "" {
+		return object{bucket: s.opts.Bucket, key: s.opts.LayersPrefix + d.String() + "/" + name + suffix}
+	}
+	return object{bucket: s.opts.Bucket, key: s.opts.ObjectPrefix + path + suffix}
 }
 
 // object identifies an object.

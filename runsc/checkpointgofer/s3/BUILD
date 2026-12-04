@@ -12,6 +12,7 @@ go_library(
         "errors.go",
         "reader.go",
         "s3.go",
+        "seekable.go",
         "served.go",
         "url.go",
         "writer.go",
@@ -39,6 +40,7 @@ go_library(
         "@com_github_aws_smithy_go//middleware:go_default_library",
         "@com_github_aws_smithy_go//transport/http:go_default_library",
         "@com_github_cespare_xxhash_v2//:go_default_library",
+        "@com_github_pierrec_lz4_v4//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -49,6 +51,7 @@ go_test(
     srcs = [
         "cache_test.go",
         "s3_test.go",
+        "seekable_test.go",
         "served_test.go",
         "url_test.go",
     ],
@@ -68,6 +71,7 @@ go_test(
         "//runsc/checkpointgofer/s3/s3test",
         "@com_github_aws_aws_sdk_go_v2_credentials//:go_default_library",
         "@com_github_cespare_xxhash_v2//:go_default_library",
+        "@com_github_pierrec_lz4_v4//:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

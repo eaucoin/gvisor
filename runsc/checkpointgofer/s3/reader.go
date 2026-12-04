@@ -106,8 +106,16 @@ type Reader struct {
 	// begin at or past it then ends there, without a GET the store would
 	// refuse (see read). It is kept for as long as the Reader is, as a
 	// checkpoint's objects, its layers' among them, are written once and
-	// never change while they are read.
+	// never change while they are read. For a compressed file, it is the
+	// file's logical size, from the start.
 	size atomic.Int64
+
+	// compressed, if not nil, is the file, a pages file stored compressed,
+	// whose reads readFrames makes (FileServerOptions.CompressedPages), and
+	// slots holds the slots of the frames of its reads not in flight. These
+	// fields are set before r is used.
+	compressed *compressedFile
+	slots      chan *frameSlot
 }
 
 type readSubmission struct {
@@ -260,7 +268,11 @@ func (r *Reader) Close() error {
 		if err := unix.Getrusage(unix.RUSAGE_SELF, &ru); err != nil {
 			log.Warningf("Getrusage: %v", err)
 		}
-		log.Infof("S3 read trace: closed %s after %d GETs of %d bytes; process CPU user %v system %v", r.obj, r.gets.Load(), r.bytes.Load(), time.Duration(ru.Utime.Nano()), time.Duration(ru.Stime.Nano()))
+		var decoding int
+		if r.compressed != nil {
+			decoding = cap(r.fs.decoding)
+		}
+		log.Infof("S3 read trace: closed %s after %d GETs of %d bytes, decoding up to %d frames at once; process CPU user %v system %v", r.obj, r.gets.Load(), r.bytes.Load(), decoding, time.Duration(ru.Utime.Nano()), time.Duration(ru.Stime.Nano()))
 	}
 	return nil
 }
@@ -372,7 +384,13 @@ func (r *Reader) read(ctx context.Context, sub *readSubmission, worker int) (uin
 		if size := r.size.Load(); size >= 0 && sub.off+int64(done) >= size {
 			return done, io.EOF
 		}
-		n, err := r.readOnce(ctx, sub.off+int64(done), sub.total-done, &dst, s, sub.kind, worker)
+		var n uint64
+		var err error
+		if r.compressed != nil {
+			n, err = r.readFrames(ctx, sub.off+int64(done), sub.total-done, &dst, s, sub.kind, worker)
+		} else {
+			n, err = r.readOnce(ctx, sub.off+int64(done), sub.total-done, &dst, s, sub.kind, worker)
+		}
 		done += n
 		if r.whileRunning && transient(err) {
 			if n != 0 {

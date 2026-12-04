@@ -140,6 +140,16 @@ type S3Options struct {
 	// s3.FileServerOptions.ServedFile).
 	ServedFile string `json:"served_file,omitzero"`
 
+	// CompressedPages, if not empty, holds the pages files to read that are
+	// stored compressed, by the path the gofer serves them at (as ETags), each
+	// as the object of its key with ".lz4", a seekable file of LZ4 blocks of
+	// its bytes, with their codec, their size decompressed, their object's
+	// size and the size and SHA-256 of its seek table; their ETags and URLs
+	// are that object's, and ServedFile counts
+	// the bytes of the pages files read, decompressed (see
+	// s3.FileServerOptions.CompressedPages).
+	CompressedPages map[string]s3.CompressedPages `json:"compressed_pages,omitzero"`
+
 	// ReadBytes and ReadParallel are the size of reads of the pages file and
 	// the number of reads in flight (default 16 MiB and 8).
 	ReadBytes    uint64 `json:"read_bytes,omitzero"`
@@ -333,6 +343,7 @@ func (cmd *checkpointGoferCmd) runS3(ctx context.Context, sock *unet.Socket, opt
 		ETags:                   opts.ETags,
 		URLsFile:                opts.URLsFile,
 		ServedFile:              opts.ServedFile,
+		CompressedPages:         opts.CompressedPages,
 		SharedCredentialsFile:   opts.CredentialsFile,
 		Profile:                 opts.Profile,
 		MaxAttempts:             opts.MaxAttempts,

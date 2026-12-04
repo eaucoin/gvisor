@@ -31,6 +31,7 @@ import (
 	"github.com/cespare/xxhash/v2"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateipc"
@@ -659,6 +660,9 @@ func fdatasync(f *os.File) error {
 
 // fill reads len(buf) bytes of obj, served at p, at off from the store.
 func (c *pagesCache) fill(ctx context.Context, obj object, p string, off int64, buf []byte) error {
+	if f := c.fs.compressed[p]; f != nil {
+		return c.fillFrames(ctx, obj, p, f, off, buf)
+	}
 	in := &s3.GetObjectInput{
 		Bucket: aws.String(obj.bucket),
 		Key:    aws.String(obj.key),
@@ -682,6 +686,28 @@ func (c *pagesCache) fill(ctx context.Context, obj object, p string, off int64, 
 	}
 	if _, err := io.ReadFull(body, buf); err != nil {
 		return fmt.Errorf("reading %s at %d: %w", obj, off, err)
+	}
+	return nil
+}
+
+// fillFrames reads len(buf) bytes of f, served at p and stored compressed in
+// obj, at off, as fill does a file stored as it is: with a reader of its own,
+// which reads its frames and writes nothing to the cache.
+func (c *pagesCache) fillFrames(ctx context.Context, obj object, p string, f *compressedFile, off int64, buf []byte) error {
+	r := newReader(c.fs.ctx, c.fs, p, obj, c.fs.retry, false /* whileRunning */, uint64(len(buf)), 1 /* maxRanges */, 1 /* maxParallel */)
+	defer r.Close()
+	r.served = c.fs.served
+	r.etag = c.fs.opts.ETags[p]
+	r.readFramesOf(f)
+	r.AddRead(0, off, nil, memmap.FileRange{}, buf)
+	cs, _ := r.WaitOr(nil, ctx.Done())
+	switch {
+	case len(cs) == 0:
+		return fmt.Errorf("reading %s at %d: %w", obj, off, context.Cause(ctx))
+	case cs[0].Err != nil:
+		return fmt.Errorf("reading %s at %d: %w", obj, off, cs[0].Err)
+	case cs[0].N != uint64(len(buf)):
+		return fmt.Errorf("reading %s at %d: %d bytes of %d", obj, off, cs[0].N, len(buf))
 	}
 	return nil
 }

@@ -28,12 +28,16 @@ import (
 // mapError returns the error of the operation op on obj, with the errno that
 // stateipc conveys to the Sentry: ENOENT if the bucket or object does not
 // exist, ESTALE if the object is not the version that was asked for (If-Match),
-// EACCES if the credentials may not access it, and EIO otherwise.
+// EACCES if the credentials may not access it, EBADMSG if a compressed file is
+// not as its seek table, or its options, say (errCorruptFrames, errBadSeekTable),
+// and EIO otherwise.
 func mapError(err error, op string, obj object) error {
 	errno := unix.EIO
 	var apiErr smithy.APIError
 	var respErr *awshttp.ResponseError
 	switch {
+	case errors.Is(err, errCorruptFrames) || errors.Is(err, errBadSeekTable):
+		errno = unix.EBADMSG
 	case errors.As(err, &apiErr) && (apiErr.ErrorCode() == "NoSuchKey" || apiErr.ErrorCode() == "NoSuchBucket"):
 		errno = unix.ENOENT
 	case errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed",

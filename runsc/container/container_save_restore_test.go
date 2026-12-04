@@ -1137,6 +1137,74 @@ func TestCheckpointRestoreS3PagesCache(t *testing.T) {
 	}
 }
 
+// TestCheckpointRestoreS3Compressed checks that a container restores with
+// --background from an S3-compatible object store that keeps its pages file
+// compressed, as a seekable file of LZ4 blocks that its options name, alone, with the
+// pages cache written as the pages file the compressed one holds, complete.
+func TestCheckpointRestoreS3Compressed(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name, func(t *testing.T) {
+			store := s3test.NewStore(t)
+			dir := s3ImageDir(t, store, "")
+			cacheDir := filepath.Join(dir, sandbox.PagesCacheDir)
+			cached := filepath.Join(cacheDir, checkpointfiles.PagesFileName)
+			var pages []byte
+			testCheckpointRestoreBackground(t, conf, dir, func() {
+				var ok bool
+				if pages, ok = store.Object("image/" + checkpointfiles.PagesFileName); !ok {
+					t.Fatalf("checkpoint did not write %s to the object store", checkpointfiles.PagesFileName)
+				}
+				// The store keeps the pages file compressed, and nothing else of it.
+				stored, seekTableBytes := s3test.Seekable(t, pages, 256<<10)
+				store.SetObject("image/"+checkpointfiles.PagesFileName+".lz4", stored)
+				store.DeleteObject("image/" + checkpointfiles.PagesFileName)
+				optsFile := filepath.Join(dir, "s3_opts.json")
+				b, err := os.ReadFile(optsFile)
+				if err != nil {
+					t.Fatal(err)
+				}
+				var opts map[string]any
+				if err := json.Unmarshal(b, &opts); err != nil {
+					t.Fatal(err)
+				}
+				opts["compressed_pages"] = map[string]any{
+					checkpointfiles.PagesFileName: map[string]any{"codec": "lz4", "size": len(pages), "stored_size": len(stored), "seek_table_bytes": seekTableBytes, "seek_table_sha256": s3test.SeekTableSHA256(stored, seekTableBytes)},
+				}
+				if b, err = json.Marshal(opts); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(optsFile, b, 0600); err != nil {
+					t.Fatalf("error writing S3 options: %v", err)
+				}
+				// Staged as a node would: a sparse file of the pages file's size.
+				if err := os.MkdirAll(cacheDir, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(cached, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Truncate(cached, int64(len(pages))); err != nil {
+					t.Fatal(err)
+				}
+			}, func(cont *Container) {
+				if err := cont.WaitRestore(); err != nil {
+					t.Fatalf("waiting for the restore: %v", err)
+				}
+				marks, err := os.ReadFile(cached + ".marks")
+				if err != nil {
+					t.Fatalf("reading the cache's marks: %v", err)
+				}
+				if len(marks) < 16 || string(marks[:8]) != "gvcmarks" || marks[12]&1 == 0 {
+					t.Errorf("the cache's marks do not say it is complete: %q", marks[:min(len(marks), 16)])
+				}
+				if got, err := os.ReadFile(cached); err != nil || !bytes.Equal(got, pages) {
+					t.Errorf("the cached pages file differs from the pages file (%v)", err)
+				}
+			})
+		})
+	}
+}
+
 // TestCheckpointRestoreS3URLs checks that a container checkpointed to an
 // S3-compatible object store restores from it with --background by the URLs
 // its options give each file, presigned, holding no credentials: every GET of
