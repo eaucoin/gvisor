@@ -140,6 +140,7 @@ int main(int argc, char** argv) {
       NULL, p.sq_entries * sizeof(struct uring_sqe), PROT_READ | PROT_WRITE,
       MAP_SHARED | MAP_POPULATE, ring, IORING_OFF_SQES);
   if (sqes == MAP_FAILED) die("mmap sqes");
+  uint32_t* sq_head = (uint32_t*)(rings + p.sq_off.head);
   uint32_t* sq_tail = (uint32_t*)(rings + p.sq_off.tail);
   uint32_t sq_mask = *(uint32_t*)(rings + p.sq_off.ring_mask);
   uint32_t* sq_array = (uint32_t*)(rings + p.sq_off.array);
@@ -168,9 +169,12 @@ int main(int argc, char** argv) {
     sqes[index].user_data = n;
     sq_array[index] = index;
     __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
-    if (syscall(NR_IO_URING_ENTER, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL,
-                0) < 0) {
-      die("io_uring_enter");
+    // A checkpoint's pause may interrupt the call, before or after it
+    // submitted the no-op: submit what is left, and wait again.
+    while (syscall(NR_IO_URING_ENTER, ring,
+                   tail + 1 - __atomic_load_n(sq_head, __ATOMIC_ACQUIRE), 1,
+                   IORING_ENTER_GETEVENTS, NULL, 0) < 0) {
+      if (errno != EINTR) die("io_uring_enter");
     }
     // Consume the completion: only the head moves; the entries are read.
     uint32_t head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
