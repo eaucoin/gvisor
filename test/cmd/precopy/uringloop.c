@@ -168,9 +168,11 @@ int main(int argc, char** argv) {
     sqes[index].user_data = n;
     sq_array[index] = index;
     __atomic_store_n(sq_tail, tail + 1, __ATOMIC_RELEASE);
-    if (syscall(NR_IO_URING_ENTER, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL,
-                0) < 0) {
-      die("io_uring_enter");
+    // A checkpoint's pause interrupts the call with EINTR, which gVisor
+    // returns only before it submits an entry: submit the no-op again.
+    while (syscall(NR_IO_URING_ENTER, ring, 1, 1, IORING_ENTER_GETEVENTS, NULL,
+                   0) < 0) {
+      if (errno != EINTR) die("io_uring_enter");
     }
     // Consume the completion: only the head moves; the entries are read.
     uint32_t head = __atomic_load_n(cq_head, __ATOMIC_ACQUIRE);
