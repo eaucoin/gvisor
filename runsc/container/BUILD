@@ -76,6 +76,7 @@ go_test(
         "//test/cmd/dirty_tracking:escapes",
         "//test/cmd/dirty_tracking:mem_touch",
         "//test/cmd/precopy:abwriter",
+        "//test/cmd/precopy:uringloop",
         "//test/cmd/test_app",
     ],
     embed = [":container"],
