@@ -526,6 +526,45 @@ func TestCoWSaveStagingFullRelease(t *testing.T) {
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
+// TestCoWSaveEndRelease checks that a release's write that waits for the
+// copiers returns once the release is aborted (CoWSave.EndRelease), failing
+// the save with ErrCoWStagingFull as a live save's write does, rather than
+// wait for the copiers without bound.
+func TestCoWSaveEndRelease(t *testing.T) {
+	// More than StagingMax and the reserve hold.
+	tf := newCoWTestFile(t, (2*cowBufSize+cowStagingReserve)/page)
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: 20 * time.Millisecond, CopyDelay: time.Hour, Release: true})
+	pw := newTestPagesWriter(t)
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+	}()
+	marked := make(chan struct{})
+	go func() {
+		tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, tf.fr)
+		close(marked)
+	}()
+	select {
+	case <-marked:
+		t.Fatalf("a release's write returned before its copier wrote, with the staging and its reserve full")
+	case <-time.After(200 * time.Millisecond):
+	}
+	s.EndRelease()
+	select {
+	case <-marked:
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("a write still waits for the copier after the release ended")
+	}
+	select {
+	case err := <-saved:
+		if !errors.Is(err, ErrCoWStagingFull) {
+			t.Errorf("SaveTo: %v, want ErrCoWStagingFull", err)
+		}
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("SaveTo did not return after the save failed")
+	}
+}
+
 // TestCoWSaveRecyclesOnlyCapturedPages checks that pages freed after the save
 // point that are still to be copied are not recycled for a new allocation
 // while the save copies, which would capture them, but that pages that are
