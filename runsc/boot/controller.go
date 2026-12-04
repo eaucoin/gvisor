@@ -372,10 +372,12 @@ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi
 	if o.Summary {
 		sum = &summary.Checkpoint{Schema: summary.Schema}
 	}
-	if err := cm.l.save(o, sum); err != nil {
+	aborted, err := cm.l.save(o, sum)
+	if err != nil {
 		return err
 	}
 	reply.Summary = sum
+	reply.Aborted = aborted
 	return nil
 }
 
