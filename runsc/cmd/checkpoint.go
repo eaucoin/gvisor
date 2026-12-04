@@ -24,6 +24,7 @@ import (
 
 	"github.com/google/subcommands"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -206,21 +207,35 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 		if aborted {
 			// The container runs on, without an image.
 			util.Errorf("checkpoint failed, but its release was aborted: the container runs on: %v", err)
-			return ExitReleaseAbortedImageFailed
+			return exitWith(args, ExitReleaseAbortedImageFailed)
 		}
 		util.Fatalf("checkpoint failed: %v", err)
 	}
 
 	if c.summaryFile != "" {
 		if err := writeCheckpointSummary(conf, c.summaryFile, c.imagePath, opts.Summary); err != nil {
-			util.Fatalf("checkpoint succeeded, but writing its summary failed: %v", err)
+			if !aborted {
+				util.Fatalf("checkpoint succeeded, but writing its summary failed: %v", err)
+			}
+			// The container runs on, and its image is written: that is
+			// what the exit status says.
+			util.Errorf("checkpoint succeeded, but writing its summary failed: %v", err)
 		}
 	}
 	if aborted {
 		// The image is written, but the container was not released.
 		fmt.Println("checkpoint written; its release was aborted: the container runs on")
-		return ExitReleaseAborted
+		return exitWith(args, ExitReleaseAborted)
 	}
+	return subcommands.ExitSuccess
+}
+
+// exitWith makes status runsc's exit status, through the wait status, as
+// for commands that run a container: runsc exits with a status of its own
+// when a command fails.
+func exitWith(args []any, status subcommands.ExitStatus) subcommands.ExitStatus {
+	waitStatus := args[1].(*unix.WaitStatus)
+	*waitStatus = unix.WaitStatus(status << 8)
 	return subcommands.ExitSuccess
 }
 
