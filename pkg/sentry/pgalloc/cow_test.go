@@ -674,6 +674,90 @@ func TestCoWSaveSeeksOncePerRange(t *testing.T) {
 	}
 }
 
+// TestCoWSaveHoleCacheStaysRight checks that the data ranges and holes that
+// a save caches stay right for the pages it still has to capture, as the
+// file's data changes around them: pages no longer pending are freed and
+// allocated again, or written, inside a cached data range and a cached hole,
+// and a pending page of a cached hole is read, which makes it zero data. The
+// image must be the save point's. (Verification would read every page at the
+// save point, which makes the holes zero data: the image is checked instead.)
+// The copier is held until the writes are done.
+func TestCoWSaveHoleCacheStaysRight(t *testing.T) {
+	f := newTestMemoryFile(t, testMemoryFileOpts{})
+	// Data at pages [0, 8) and [24, 32), holes elsewhere, of which the save
+	// point's memory accounting knows nothing, so that it seeks. Reading the
+	// holes would make them data: what the save point holds is built aside.
+	fr := allocate(t, f, 64*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+	want := make([]byte, fr.Length())
+	for _, p := range [][2]uint64{{0, 8}, {24, 32}} {
+		for i := p[0]; i < p[1]; i++ {
+			fillPage(f, fr.Start+i*page, 1)
+			patternPage(want[i*page:(i+1)*page], fr.Start+i*page, 2)
+		}
+	}
+	trackForCoW(f)
+	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute})
+	// The copier waits until the writes below are done, so that only they
+	// use and change the caches.
+	gate := make(chan struct{})
+	s.copyGate = gate
+	defer s.Cancel(errors.New("test failed"))
+	finish := newTestPagesWriter(t).startSave(f, nil, opts)
+	c := f.cow.Load()
+	cached := func() (data, hole memmap.FileRange) {
+		c.s.mu.Lock()
+		defer c.s.mu.Unlock()
+		return c.dataCache, c.holeCache
+	}
+	seeksOf := func() uint64 {
+		c.s.mu.Lock()
+		defer c.s.mu.Unlock()
+		return c.seeks
+	}
+
+	// A write to page 0 captures it, and caches the data range [0, 8).
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 0, 1))
+	if data, _ := cached(); data != pageRange(fr, 0, 8) {
+		t.Fatalf("cached data range %v, want %v", data, pageRange(fr, 0, 8))
+	}
+	// Page 0, no longer pending, is freed, released, allocated again, and
+	// written.
+	f.DecRef(pageRange(fr, 0, 1))
+	waitForRelease(t, f)
+	again := allocate(t, f, page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	defer f.DecRef(again)
+	if again != pageRange(fr, 0, 1) {
+		t.Fatalf("allocated %v, want page 0 %v again", again, pageRange(fr, 0, 1))
+	}
+	fillPage(f, again.Start, 2)
+	// A write to page 8 finds it a hole, and caches the hole [8, 24) and the
+	// data range [24, 32) after it; page 8, no longer pending, is written.
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 8, 1))
+	if data, hole := cached(); hole != pageRange(fr, 8, 16) || data != pageRange(fr, 24, 8) {
+		t.Fatalf("cached hole %v and data range %v, want %v and %v", hole, data, pageRange(fr, 8, 16), pageRange(fr, 24, 8))
+	}
+	fillPage(f, fr.Start+8*page, 2)
+	// A read of pending page 12, in the cached hole, makes it zero data.
+	if b := f.pageSlice(fr.Start + 12*page); b[0] != 0 {
+		t.Fatalf("page 12 holds %#x, want zero", b[0])
+	}
+	// Writes to every page still pending of [1, 32): the cached hole
+	// answers for [9, 24), page 12 included, and the cached data range for
+	// [24, 32); a seek then for [1, 8).
+	seeks := seeksOf()
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 9, 23))
+	if n := seeksOf() - seeks; n != 0 {
+		t.Errorf("the write to [9, 32) seeked %d times, want the caches to answer", n)
+	}
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 1, 7))
+	for i := uint64(1); i < 32; i++ {
+		fillPage(f, fr.Start+i*page, 3)
+	}
+	close(gate)
+	checkContents(t, loadTestImage(t, finish(t)), fr, want)
+}
+
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
 // larger than CoWOpts.StagingMax while the save copies, such as a 1 GiB
 // MADV_DONTNEED, holds no more buffers than StagingMax, and reads no page that
