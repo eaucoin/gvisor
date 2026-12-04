@@ -145,6 +145,12 @@ func (k *Kernel) DirtyTrackingEnabled() bool {
 	return len(k.dirty.Sources) != 0
 }
 
+// CoWSavesEnabled returns true if saves that leave the Kernel running may be
+// copy-on-write (see CoWSaveApplies).
+func (k *Kernel) CoWSavesEnabled() bool {
+	return k.dirty.CoW != nil
+}
+
 // LastImageDigest returns the digest of the image that k was last saved to or
 // restored from, which an incremental save may have as its parent, and true;
 // or false if there is none.
