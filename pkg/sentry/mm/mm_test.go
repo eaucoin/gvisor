@@ -392,6 +392,35 @@ func readPinnedRange(t *testing.T, pr PinnedRange) []byte {
 // TestPinnedPagesCopiedOnFork tests that Fork copies pinned pages to the
 // child immediately instead of making them copy-on-write, so that the
 // parent's mappings never diverge from pages registered for DMA.
+// TestHasPinned checks that HasPinned reports a MemoryManager whose pages were
+// ever pinned, after they are unpinned too, so that copy-on-write saves,
+// which cannot copy memory before devices write to it, are not made of it.
+func TestHasPinned(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm := testMemoryManager(ctx, t)
+	defer mm.DecUsers(ctx)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   pageSize,
+		Private:  true,
+		Perms:    hostarch.ReadWrite,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap got err %v want nil", err)
+	}
+	if mm.HasPinned() {
+		t.Errorf("HasPinned() = true before any pin")
+	}
+	prs, err := mm.Pin(ctx, hostarch.AddrRange{Start: addr, End: addr + pageSizeAddr}, hostarch.ReadWrite, false /* ignorePermissions */)
+	if err != nil {
+		t.Fatalf("Pin got err %v want nil", err)
+	}
+	Unpin(prs)
+	if !mm.HasPinned() {
+		t.Errorf("HasPinned() = false after a pin")
+	}
+}
+
 func TestPinnedPagesCopiedOnFork(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm := testMemoryManager(ctx, t)
