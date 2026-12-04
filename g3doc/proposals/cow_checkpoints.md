@@ -84,8 +84,13 @@ mappings across the pause (`MarkAlwaysDirty`) are captured at the save point.
 Memory freed after the save point is not captured by a mark: the releaser,
 which decommits freed pages in the background, waits for the copier to capture
 those still pending first, and the copier captures them ahead of the rest. A
-1 GiB `MADV_DONTNEED` while the save copies so costs the save no staging, and
-the memory is returned once the copier has passed it.
+1 GiB `MADV_DONTNEED` while the save copies so costs the save no staging. The
+memory freed is returned to the host as the copier passes it: the releaser
+waits for one batch (128 MiB at most) at a time, and the memory freed later
+waits behind it, until the copy ends or fails at the latest. Nor are pages
+freed while a save copies recycled for new allocations, which would capture
+them for memory thrown away: the MemoryFile allocates fresh pages instead
+until the copy ends.
 
 All the MemoryFiles of a save share its staging: captured pages are packed into
 64 KiB buffers, reused once written, of which the save holds at most
@@ -100,10 +105,12 @@ wait, fails the save; the next save writes what it would have. A release
 never fails so: its tasks stay paused while it copies, and a write that finds
 the reserve full (from the Sentry itself, or from tasks that an abort
 resumed) waits for the copiers as long as they take, as the tasks of a save
-that stops them do. Either way, the save holds at most 72 MiB of buffers per
-sandbox, plus 12 bytes for each page it saves (its hashes and where each page
-went), 20 with verification, as a save without copy-on-write holds the image's
-hashes.
+that stops them do. A failed save is counted
+(`/checkpoint/cow_staging_full_saves`), since it has no summary. Either way,
+the save holds at most 72 MiB of buffers per sandbox, plus the io_uring rings
+that it captures at the save point (about 3 MiB each at most), plus 12 bytes
+for each page it saves (its hashes and where each page went), 20 with
+verification, as a save without copy-on-write holds the image's hashes.
 
 ### Pages still loading
 
@@ -134,8 +141,11 @@ for a device (`mm.MemoryManager.Pin`) is made without copy-on-write
 
 A save that fails after its save point, while its tasks are still paused (its
 state file cannot be written, for example), stops its copiers before it waits
-for its MemoryFiles' save, so that its pause does not last until every page
-would have been written.
+for its MemoryFiles' save, and the pages they enqueued are not written but for
+the writes under way, so that its pause does not last until every page would
+have been written. A save that fails leaves its files incomplete: a state file
+that may be complete, beside a partial pages file and partial metadata, which
+nothing adopts; its caller discards them.
 
 ### Releases and their abort
 
@@ -146,11 +156,17 @@ postdates the image; then it kills the sandbox. `runsc checkpoint
 --abort-release` aborts it: asked while its memory is written, the tasks resume
 at once and the rest is written while they run; asked before the save point,
 they resume as soon as it is taken. Either way the sandbox runs on, and the
-image is a live checkpoint's. The checkpoint's answer says so (`aborted`), and
-`runsc checkpoint` prints it, returns the sandbox to its application CPU limit
-and does not mark it checkpointed. A save/restore socket is told of a release
-as of a save that does not leave the sandbox running, and of its abort by the
-resume that follows, as after a save that does.
+image is a live checkpoint's, if it is written. The checkpoint's answer says
+so (`aborted`, with the image's error if its writing then fails), and
+`runsc checkpoint` prints it and exits with status 3, or 4 if the image
+failed; it returns the sandbox to its application CPU limit and does not mark
+it checkpointed. The sandbox never looks dead while it runs.
+
+A save/restore socket is told of a release as of a save that does not leave
+the sandbox running. It is told to resume as the tasks resume: at the save
+point of a copy-on-write save that leaves the sandbox running, at the abort of
+an aborted release, while their memory is still being written, and whether
+or not that writing then fails.
 
 ### Verification
 
@@ -161,7 +177,9 @@ fails a checkpoint of which a page was written without being captured.
 and are refused), as a negative control under which verification must fail;
 `--TESTONLY-dirty-tracking-break=arm` disables the arm at the save point, under
 which it must fail too. The syscall tests have a save-resume variant with
-copy-on-write saves, verified, on systrap and kvm.
+copy-on-write saves, verified, on systrap and kvm, and a negative control of it
+(madvise_test with the captures before first writes disabled) that passes only
+if a save finds pages written without being captured.
 
 ## Summary
 
