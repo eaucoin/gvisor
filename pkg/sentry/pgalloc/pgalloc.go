@@ -766,7 +766,11 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	if alloc.willCommit {
+	// While a copy-on-write save copies f, waste pages may still be pending
+	// (freed after its save point): recycling them would capture them, into
+	// the save's staging, for memory that was thrown away. Fresh pages are
+	// allocated instead, which costs their commitment while the copy lasts.
+	if alloc.willCommit && f.cow.Load() == nil {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
 		var uwgap unwasteGapIterator
