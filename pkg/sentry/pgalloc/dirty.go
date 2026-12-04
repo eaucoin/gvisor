@@ -325,12 +325,15 @@ func (f *MemoryFile) MarkAlwaysDirty(fr memmap.FileRange) {
 // Preconditions: fr was registered by MarkAlwaysDirty and not yet
 // unregistered.
 func (f *MemoryFile) ClearAlwaysDirty(fr memmap.FileRange) {
+	// Mark fr before unregistering it, so that no swap misses it, and
+	// without swapMu, since a copy-on-write save's mark may wait for its
+	// staging.
+	f.MarkDirty(fr)
 	f.dirty.swapMu.Lock()
 	defer f.dirty.swapMu.Unlock()
 	for i, always := range f.dirty.always {
 		if always == fr {
 			f.dirty.always = append(f.dirty.always[:i], f.dirty.always[i+1:]...)
-			f.MarkDirty(fr)
 			return
 		}
 	}
