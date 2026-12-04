@@ -257,21 +257,24 @@ type SaveStats struct {
 	// Extents is the number of extents of the MemoryFiles' pages.
 	Extents int
 
-	// CoWCaptures and CoWCapturedBytes are how many times, and how many
-	// bytes, writes captured before they landed during copy-on-write saves
-	// (cow.go); CoWStagingWaits is how many times a write waited for staged
-	// bytes to be written, CoWStagingWaited how long in all, and
+	// The counters of a copy-on-write save (cow.go), for all of its
+	// MemoryFiles: CoWCaptures and CoWCapturedBytes are how many writes
+	// captured pages before they landed, and how many bytes;
+	// CoWStagingWaits is how many times a write waited for captured pages
+	// to be written, CoWStagingWaited how long in all, and
 	// CoWStagingLongestWait how long one did at most; CoWStagingPeakBytes is
-	// the largest staging peak of a MemoryFile.
+	// the most bytes of buffers that the save held captured pages in, and
+	// CoWMetadataBytes the size of its per-page arrays.
 	CoWCaptures           uint64
 	CoWCapturedBytes      uint64
 	CoWStagingWaits       uint64
 	CoWStagingWaited      time.Duration
 	CoWStagingLongestWait time.Duration
 	CoWStagingPeakBytes   uint64
+	CoWMetadataBytes      uint64
 
-	// CoWStagingReserveCaptures is how many times a write captured into the
-	// staging reserve, having waited CoWOpts.StagingWait.
+	// CoWStagingReserveCaptures is how many times a write captured pages
+	// into the staging reserve, having waited CoWOpts.StagingWait.
 	CoWStagingReserveCaptures uint64
 }
 
@@ -869,7 +872,7 @@ const (
 )
 
 // apsFlush is a call to Flush, waiting for the first target bytes of the
-// pages file to be written.
+// pages file to be written, or to push, which does not wait (done is nil).
 type apsFlush struct {
 	target uint64
 	done   chan error
@@ -1005,6 +1008,20 @@ func (apfs *AsyncPagesFileSave) Flush() error {
 	return <-done
 }
 
+// push has every page enqueued so far written, as Flush does, without waiting
+// for them: a write that they do not fill is made rather than held for more
+// pages.
+func (apfs *AsyncPagesFileSave) push() {
+	apfs.mu.Lock()
+	if apfs.exited || apfs.bytesSaved >= apfs.saveOff {
+		apfs.mu.Unlock()
+		return
+	}
+	apfs.flushes = append(apfs.flushes, apsFlush{target: apfs.saveOff})
+	apfs.mu.Unlock()
+	apfs.stStatus.Notify(apsSTFlush)
+}
+
 // errAPFSCompleted is returned by Flush when async page saving completed,
 // after MemoryFilesDone, before writing the pages it waits for.
 var errAPFSCompleted = errors.New("async page saving completed before all pages were written")
@@ -1017,9 +1034,13 @@ func (apfs *AsyncPagesFileSave) completeFlushesLocked(err error) {
 	waiting := apfs.flushes[:0]
 	for _, fl := range apfs.flushes {
 		if err != nil {
-			fl.done <- err
+			if fl.done != nil {
+				fl.done <- err
+			}
 		} else if apfs.bytesSaved >= fl.target {
-			fl.done <- nil
+			if fl.done != nil {
+				fl.done <- nil
+			}
 		} else {
 			waiting = append(waiting, fl)
 		}

@@ -209,13 +209,14 @@ type MemoryFile struct {
 	// dirty is the dirty tracking state; see dirty.go.
 	dirty dirtyState
 
-	// cowSave is the copy-on-write save that FreezeForCoWSave started and
-	// SaveTo has not taken yet; see cow.go. cowSave is protected by mu.
-	cowSave *cowSave
+	// cowFrozen is the copy-on-write save of the MemoryFile that
+	// FreezeForCoWSave started and SaveTo has not taken yet; see cow.go.
+	// cowFrozen is protected by mu.
+	cowFrozen *cowFile
 
-	// cow is the copy-on-write save whose pages marks must capture before
-	// writes, while it has pages to capture.
-	cow atomic.Pointer[cowSave]
+	// cow is the copy-on-write save of the MemoryFile whose pages marks must
+	// capture before writes, while it has pages to capture.
+	cow atomic.Pointer[cowFile]
 	// ws records and holds the working set of the MemoryFile.
 	ws workingSet
 
@@ -1178,6 +1179,13 @@ func (f *MemoryFile) manuallyZero(fr memmap.FileRange) {
 	})
 }
 
+// releaseDecommit is decommitOrManuallyZero for the releaser, which waits for
+// a copy-on-write save to capture the pages first (cowBeforeRelease).
+func (f *MemoryFile) releaseDecommit(fr memmap.FileRange) {
+	f.cowBeforeRelease(fr)
+	f.decommitOrManuallyZero(fr)
+}
+
 func (f *MemoryFile) decommitOrManuallyZero(fr memmap.FileRange) {
 	// Decommitting zeroes the pages' contents without writing through any
 	// mapping.
@@ -1425,7 +1433,7 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 		// Decommit the range being released, then mark the released range as
 		// freed.
 		f.mu.Unlock()
-		f.decommitOrManuallyZero(fr)
+		f.releaseDecommit(fr)
 		f.mu.Lock()
 		f.unfreeSmall.RemoveFullRange(fr)
 		return
@@ -1462,13 +1470,13 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 			}
 			hugeFR := memmap.FileRange{firstHugeStart, firstHugeEnd}
 			f.mu.Unlock()
-			f.decommitOrManuallyZero(hugeFR)
+			f.releaseDecommit(hugeFR)
 			f.mu.Lock()
 			f.unfreeHuge.RemoveFullRange(hugeFR)
 		} else {
 			f.subreleased[firstHugeStart] = newSubrel
 			f.mu.Unlock()
-			f.decommitOrManuallyZero(fr)
+			f.releaseDecommit(fr)
 			f.mu.Lock()
 		}
 		return
@@ -1518,7 +1526,7 @@ func (f *MemoryFile) releaseLocked(fr memmap.FileRange, huge bool) {
 		}
 	}
 	f.mu.Unlock()
-	f.decommitOrManuallyZero(decommitFR)
+	f.releaseDecommit(decommitFR)
 	f.mu.Lock()
 	if freeFR.Length() != 0 {
 		f.unfreeHuge.RemoveFullRange(freeFR)
