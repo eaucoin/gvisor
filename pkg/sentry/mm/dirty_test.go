@@ -16,6 +16,7 @@ package mm
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -695,17 +696,25 @@ func BenchmarkFirstWrite(b *testing.B) {
 				units := uint64(ar.End-base) / unit
 				// arm starts an epoch, and a copy-on-write save whose save
 				// point is its start.
+				var cs *pgalloc.CoWSave
+				cancel := func() {
+					if cs != nil {
+						cs.Cancel(errors.New("benchmark epoch ended"))
+						cs = nil
+					}
+				}
 				arm := func() {
-					mm.mf.CancelCoWSave()
+					cancel()
 					mm.ArmDirtyTracking(unit)
 					mm.mf.SwapDirty(true /* paused */)
 					if cow {
-						if err := mm.mf.FreezeForCoWSave(&pgalloc.SaveOpts{PageHashes: true}, pgalloc.CoWOpts{StagingMax: math.MaxUint64}); err != nil {
+						cs = pgalloc.NewCoWSave(pgalloc.CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour})
+						if err := mm.mf.FreezeForCoWSave(&pgalloc.SaveOpts{PageHashes: true}, cs); err != nil {
 							b.Fatalf("FreezeForCoWSave: %v", err)
 						}
 					}
 				}
-				b.Cleanup(mm.mf.CancelCoWSave)
+				b.Cleanup(cancel)
 				b.SetBytes(int64(unit))
 				b.ResetTimer()
 				for i := 0; i < b.N; i++ {
