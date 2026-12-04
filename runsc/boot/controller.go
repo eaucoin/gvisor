@@ -374,6 +374,13 @@ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi
 	}
 	aborted, err := cm.l.save(o, sum)
 	if err != nil {
+		if aborted {
+			// The sandbox runs on: say so, rather than fail as a release
+			// that killed it does.
+			reply.Aborted = true
+			reply.AbortedSaveError = err.Error()
+			return nil
+		}
 		return err
 	}
 	reply.Summary = sum
