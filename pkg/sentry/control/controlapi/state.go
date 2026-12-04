@@ -138,6 +138,12 @@ type SaveReply struct {
 	// (SaveOpts.Resume was false), but was a copy-on-write release that was
 	// aborted: the sandbox then runs on, as after a save with Resume.
 	Aborted bool `json:"aborted,omitempty"`
+
+	// AbortedSaveError is the error of a save whose release was aborted,
+	// and which then failed: the sandbox runs on, but its image is not
+	// complete. The RPC itself then succeeds, so that the reply says the
+	// sandbox runs on.
+	AbortedSaveError string `json:"aborted_save_error,omitempty"`
 }
 
 // SaveRestoreExecOpts contains options for executing a binary

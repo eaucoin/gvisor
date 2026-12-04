@@ -438,6 +438,12 @@ type Config struct {
 	// so that the sandbox's writes are copied before they land.
 	TestOnlyCoWCopyDelay time.Duration `flag:"TESTONLY-cow-copy-delay"`
 
+	// TestOnlyCoWCopyFail should only be used in tests. It makes the writing
+	// of every copy-on-write checkpoint's memory fail, once
+	// TestOnlyCoWCopyDelay has passed, so that tests reach the paths of a
+	// checkpoint that fails after its save point.
+	TestOnlyCoWCopyFail bool `flag:"TESTONLY-cow-copy-fail"`
+
 	// NVProxy enables support for Nvidia GPUs.
 	NVProxy bool `flag:"nvproxy"`
 
@@ -791,8 +797,8 @@ func (c *Config) Validate() error {
 			return fmt.Errorf("TESTONLY-cow-break=%v disables no copy: copy-on-write checkpoints copy before the writes of mapinternal, decommit, tmpfs, iouring and fault only", c.TestOnlyCoWBreak)
 		}
 	}
-	if c.CoW == CoWOff && (c.TestOnlyCoWVerify != DirtyTrackingVerifyOff || c.TestOnlyCoWBreak != DirtyTrackingBreakNone || c.TestOnlyCoWCopyDelay != 0) {
-		return fmt.Errorf("TESTONLY-cow-verify, TESTONLY-cow-break and TESTONLY-cow-copy-delay require --cow")
+	if c.CoW == CoWOff && (c.TestOnlyCoWVerify != DirtyTrackingVerifyOff || c.TestOnlyCoWBreak != DirtyTrackingBreakNone || c.TestOnlyCoWCopyDelay != 0 || c.TestOnlyCoWCopyFail) {
+		return fmt.Errorf("TESTONLY-cow-verify, TESTONLY-cow-break, TESTONLY-cow-copy-delay and TESTONLY-cow-copy-fail require --cow")
 	}
 	if len(c.ProfilingMetrics) > 0 && len(c.ProfilingMetricsLog) == 0 {
 		return fmt.Errorf("profiling-metrics flag requires defining a profiling-metrics-log for output")
