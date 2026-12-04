@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -36,6 +37,7 @@ import (
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/sandbox"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // cowVariant is a configuration that the copy-on-write tests run in.
@@ -639,6 +641,60 @@ func TestCheckpointCoWTmpfs(t *testing.T) {
 				}
 				if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
 					t.Fatalf("error checkpointing incrementally: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckpointCoWAbortExitStatus checks that runsc checkpoint, the binary,
+// exits with status 3 for a copy-on-write release that was aborted and whose
+// image is written, and 4 for one whose image then failed, the container
+// running on in both cases.
+func TestCheckpointCoWAbortExitStatus(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if !v.base {
+			continue
+		}
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail=%t", name, fail), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, true /* cow */, config.DirtyTrackingBreakNone)
+				// The copy outlasts the abort.
+				c.TestOnlyCoWCopyDelay = 2 * time.Second
+				c.CoWStagingWait = 5 * time.Second
+				if fail {
+					c.TestOnlyCoWCopy = config.CoWCopyFail
+				}
+				w := startABWriter(t, c, "64", "10")
+				image := filepath.Join(w.dir, "image")
+				cmd := exec.Command(specutils.ExePath, append(c.ToFlags(), "checkpoint", "--image-path", image, "--compression=none", w.cont.ID)...)
+				var out strings.Builder
+				cmd.Stdout, cmd.Stderr = &out, &out
+				if err := cmd.Start(); err != nil {
+					t.Fatalf("starting runsc checkpoint: %v", err)
+				}
+				done := make(chan error, 1)
+				go func() { done <- cmd.Wait() }()
+				for {
+					if err := w.cont.Sandbox.AbortRelease(); err == nil {
+						break
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("runsc checkpoint ended (%v) before its release could be aborted: %s", err, out.String())
+					case <-time.After(time.Millisecond):
+					}
+				}
+				want := 3
+				if fail {
+					want = 4
+				}
+				var exitErr *exec.ExitError
+				if err := <-done; !errors.As(err, &exitErr) || exitErr.ExitCode() != want {
+					t.Errorf("runsc checkpoint of an aborted release: %v, want exit status %d: %s", err, want, out.String())
+				}
+				if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+					t.Errorf("abwriter's check running after the aborted release: %s", got)
 				}
 			})
 		}
