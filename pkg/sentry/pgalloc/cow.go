@@ -565,6 +565,22 @@ func (c *cowFile) firstPendingLocked(fr memmap.FileRange) memmap.FileRange {
 	return run
 }
 
+// anyPendingLocked returns true if a page of fr is pending.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) anyPendingLocked(fr memmap.FileRange) bool {
+	fr.End = min(fr.End, c.size)
+	if fr.Start >= fr.End {
+		return false
+	}
+	for start := fr.Start; start < fr.End; start += cowScanWindow {
+		if c.firstPendingLocked(memmap.FileRange{start, min(fr.End, start+cowScanWindow)}).Length() != 0 {
+			return true
+		}
+	}
+	return false
+}
+
 // unpendLocked makes the pages of fr, which are all pending, captured.
 //
 // +checklocks:c.s.mu
