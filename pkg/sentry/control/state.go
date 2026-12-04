@@ -247,8 +247,10 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	return nil
 }
 
-// Save saves the running system.
-func (s *State) Save(o *controlapi.SaveOpts, _ *struct{}) (err error) {
+// Save saves the running system. A copy-on-write release (a save that does not
+// resume the sandbox) that is aborted leaves the sandbox running, which reply
+// says, as AnswerSave does.
+func (s *State) Save(o *controlapi.SaveOpts, reply *controlapi.SaveReply) (err error) {
 	if len(o.SplitFSCheckpointPaths) > 0 {
 		defer func() {
 			s.Kernel.SignalAllFSSaveWaiters(err)
@@ -273,7 +275,23 @@ func (s *State) Save(o *controlapi.SaveOpts, _ *struct{}) (err error) {
 			return perr
 		}
 	}
-	return err
+	return AnswerSave(reply, saveOpts.ReleaseAborted, err)
+}
+
+// AnswerSave answers a save RPC with reply, for a save that returned err, and
+// that was an aborted copy-on-write release if aborted: the sandbox then runs
+// on, which reply says (SaveReply.Aborted), and the RPC succeeds even if the
+// save failed, with the save's error in the reply (SaveReply.AbortedSaveError),
+// so that its caller does not take the sandbox for dead.
+func AnswerSave(reply *controlapi.SaveReply, aborted bool, err error) error {
+	reply.Aborted = aborted
+	if err != nil {
+		if !aborted {
+			return err
+		}
+		reply.AbortedSaveError = err.Error()
+	}
+	return nil
 }
 
 // SaveWithOpts saves the running system, k, which w watches, with the given
@@ -281,12 +299,13 @@ func (s *State) Save(o *controlapi.SaveOpts, _ *struct{}) (err error) {
 // exported methods serve RPCs. If resume is not nil, the sandbox runs on, and
 // the caller must call it afterwards: it undoes what of the save's preparation
 // ran, as PostResume does, after a save that left the sandbox running
-// (saveOpts.Resume set, or set by an aborted release), whether or not it
-// succeeded, and after a save whose load wait expired once the save/restore
-// binary had run (and, if the binary was the one waiting, before CUDA's
-// checkpoint, which then has nothing to undo). A save that resumed the tasks
-// before it ended (saveOpts.ResumedEarly) started that work as they resumed;
-// resume then waits for it.
+// (saveOpts.Resume set, or set by an aborted release): one that succeeded, or,
+// with copy-on-write saves enabled, failed (see runsOnAfterSave); and after a
+// save whose load wait expired once the save/restore binary had run (and, if
+// the binary was the one waiting, before CUDA's checkpoint, which then has
+// nothing to undo). A save that resumed the tasks before it ended
+// (saveOpts.ResumedEarly) started that work as they resumed; resume then
+// waits for it.
 //
 // If saveOpts.LoadWaitDeadline is not zero, it bounds the save's waits for
 // pages that are still being loaded asynchronously (all of them, and the
@@ -348,11 +367,27 @@ func SaveWithOpts(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOp
 			return resumeErr
 		}, err
 	}
-	if saveOpts.Resume || errors.Is(err, pgalloc.ErrLoadWaitExpired) {
-		// The sandbox runs on, whether or not the save failed.
+	if runsOnAfterSave(k, saveOpts, err) {
 		return func() error { return PostResume(k, nil) }, err
 	}
 	return nil, err
+}
+
+// runsOnAfterSave returns true if the save that saveOpts made, which returned
+// err and did not resume the tasks early, left the sandbox running, to be
+// resumed as after a save: a save that succeeded and was asked to, one whose
+// load wait expired, and, with copy-on-write saves enabled, one asked to that
+// failed, which leaves the sandbox running all the same. Without
+// copy-on-write, a failed save so is not resumed, as upstream.
+func runsOnAfterSave(k *kernel.Kernel, saveOpts *state.SaveOpts, err error) bool {
+	switch {
+	case errors.Is(err, pgalloc.ErrLoadWaitExpired):
+		return true
+	case err == nil:
+		return saveOpts.Resume
+	default:
+		return saveOpts.Resume && k.CoWSavesEnabled()
+	}
 }
 
 // resumeAfterBinaryExpired returns what undoes preSave once its save/restore
