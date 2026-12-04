@@ -506,7 +506,13 @@ func TestCheckpointCoWChurn(t *testing.T) {
 					c.TestOnlyDirtyTrackingBreak = config.DirtyTrackingBreakArm
 				}
 				broken := ctl.cow != config.DirtyTrackingBreakNone || ctl.arm
-				w := startABWriter(t, c, "-c", "64", "50")
+				rateMiB := "50"
+				if broken {
+					// Writes capture the 64 KiB units around them: few of
+					// them leave most pages for the disabled path to miss.
+					rateMiB = "1"
+				}
+				w := startABWriter(t, c, "-c", "64", rateMiB)
 				start := time.Now()
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
 				if broken {
