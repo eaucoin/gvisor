@@ -32,6 +32,7 @@ import (
 	"gvisor.dev/gvisor/pkg/gohacks"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/metric"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
@@ -103,7 +104,15 @@ type CoWOpts struct {
 	// CopyDelay delays the copiers, so that tests make the marks capture
 	// most pages. It must only be used by tests.
 	CopyDelay time.Duration
+
+	// If FailCopy is true, the copiers fail once CopyDelay has passed, with
+	// errCoWCopyFailed, so that tests reach the paths of a save that fails
+	// after its save point. It must only be used by tests.
+	FailCopy bool
 }
+
+// errCoWCopyFailed fails the copiers of a save with CoWOpts.FailCopy.
+var errCoWCopyFailed = errors.New("copy-on-write copy failed, as tests asked (FailCopy)")
 
 // ErrCoWEscapes fails a copy-on-write save of which a page was written
 // between the save point and its capture without a mark capturing it first.
@@ -113,6 +122,13 @@ var ErrCoWEscapes = errors.New("pages written without being captured")
 // CoWOpts.StagingWait for captured pages to be written, and found the
 // reserve full too: the write proceeds, and the save is abandoned.
 var ErrCoWStagingFull = errors.New("copy-on-write staging and its reserve are full")
+
+// cowStagingFullSaves counts the copy-on-write saves that failed with
+// ErrCoWStagingFull: a failed save has no summary.
+var cowStagingFullSaves = metric.MustCreateNewUint64Metric("/checkpoint/cow_staging_full_saves", metric.Uint64Metadata{
+	Cumulative:  true,
+	Description: "Copy-on-write saves that failed because a write waited for their staging, and found it and its reserve full.",
+})
 
 // ErrCoWLoading fails FreezeForCoWSave for a MemoryFile of which pages that
 // the save would read are still being loaded asynchronously: the copier
@@ -643,6 +659,7 @@ func (c *cowFile) captureLocked(fr memmap.FileRange, mode cowCaptureMode) {
 				continue
 			}
 			if !c.s.spaceLocked(c.s.reserveLimit) {
+				cowStagingFullSaves.Increment()
 				c.s.failLocked(fmt.Errorf("a write waited %v for captured pages to be written: %w", waited, ErrCoWStagingFull))
 				break
 			}
@@ -933,9 +950,13 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 	s := c.s
 	defer func() {
 		if retErr != nil {
-			// No copier may write to the pages file once SaveTo fails.
+			// No copier may write to the pages file once SaveTo fails, and
+			// what they enqueued is not written.
 			s.fail(retErr)
 			s.copiers.Wait()
+			if opts.PagesFile != nil {
+				opts.PagesFile.abort(retErr)
+			}
 		}
 	}()
 	if opts.PagesFile == nil || opts.PagesFile.aw.NeedRegisterSourceFD() {
@@ -1085,6 +1106,9 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 		case <-time.After(d):
 		case <-c.s.failed:
 		}
+	}
+	if c.s.opts.FailCopy {
+		return errCoWCopyFailed
 	}
 	start := gohacks.Nanotime()
 	amfs := &asyncMemoryFileSave{f: c.f, pf: pf}
