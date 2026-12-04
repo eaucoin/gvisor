@@ -34,8 +34,10 @@ import (
 	"gvisor.dev/gvisor/test/metricclient"
 )
 
-// abwriter runs test/cmd/precopy/abwriter, experiment 06's A-B writer, in a
-// container that a test checkpoints, restores, and asks to check its memory.
+// abwriter runs test/cmd/precopy/abwriter, experiment 06's A-B writer, or
+// another program of test/cmd/precopy that reports to it as abwriter does, in
+// a container that a test checkpoints, restores, and asks to check its
+// memory.
 type abwriter struct {
 	t    *testing.T
 	conf *config.Config
@@ -62,7 +64,15 @@ type abwriter struct {
 // conf, whose root directory is set, and waits for it to be ready.
 func startABWriter(t *testing.T, conf *config.Config, args ...string) *abwriter {
 	t.Helper()
-	dir, err := os.MkdirTemp(testutil.TmpDir(), "abwriter")
+	return startPrecopyApp(t, conf, "abwriter", args...)
+}
+
+// startPrecopyApp runs the program name of test/cmd/precopy with args, and
+// the directory it reports to, in a container with conf, whose root directory
+// is set, and waits for it to be ready.
+func startPrecopyApp(t *testing.T, conf *config.Config, name string, args ...string) *abwriter {
+	t.Helper()
+	dir, err := os.MkdirTemp(testutil.TmpDir(), name)
 	if err != nil {
 		t.Fatalf("os.MkdirTemp: %v", err)
 	}
@@ -70,9 +80,9 @@ func startABWriter(t *testing.T, conf *config.Config, args ...string) *abwriter 
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatal(err)
 	}
-	app, err := testutil.FindFile("test/cmd/precopy/abwriter")
+	app, err := testutil.FindFile("test/cmd/precopy/" + name)
 	if err != nil {
-		t.Fatalf("finding abwriter: %v", err)
+		t.Fatalf("finding %s: %v", name, err)
 	}
 	spec := testutil.NewSpecWithArgs(append(append([]string{app}, args...), dir)...)
 	if overlay := conf.GetOverlay2(); overlay.Enabled() {
@@ -97,7 +107,7 @@ func startABWriter(t *testing.T, conf *config.Config, args ...string) *abwriter 
 		t.Fatalf("error starting container: %v", err)
 	}
 	if got, err := w.out.next(w.cont); err != nil || got != "READY" {
-		t.Fatalf("abwriter reported %q (%v), want READY", got, err)
+		t.Fatalf("%s reported %q (%v), want READY", name, got, err)
 	}
 	return w
 }
