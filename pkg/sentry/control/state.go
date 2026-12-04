@@ -265,9 +265,9 @@ func (s *State) Save(o *controlapi.SaveOpts, _ *struct{}) (err error) {
 	if resume != nil {
 		if perr := resume(); perr != nil {
 			if err != nil {
-				// The save's load wait ran out, or its sync failed, and the
-				// sandbox runs on, but resuming it failed, as after a save
-				// that succeeded: the save is not one to try again later.
+				// The save failed, and the sandbox runs on, but resuming
+				// it failed, as after a save that succeeded: the save is
+				// not one to try again later.
 				return fmt.Errorf("post resume work after a save that failed (%v): %w", err, perr)
 			}
 			return perr
@@ -280,10 +280,13 @@ func (s *State) Save(o *controlapi.SaveOpts, _ *struct{}) (err error) {
 // options. It is a function rather than a method of State, all of whose
 // exported methods serve RPCs. If resume is not nil, the sandbox runs on, and
 // the caller must call it afterwards: it undoes what of the save's preparation
-// ran, as PostResume does, after a save with saveOpts.Resume set that
+// ran, as PostResume does, after a save that left the sandbox running
+// (saveOpts.Resume set, or set by an aborted release), whether or not it
 // succeeded, and after a save whose load wait expired once the save/restore
 // binary had run (and, if the binary was the one waiting, before CUDA's
-// checkpoint, which then has nothing to undo).
+// checkpoint, which then has nothing to undo). A save that resumed the tasks
+// before it ended (saveOpts.ResumedEarly) started that work as they resumed;
+// resume then waits for it.
 //
 // If saveOpts.LoadWaitDeadline is not zero, it bounds the save's waits for
 // pages that are still being loaded asynchronously (all of them, and the
@@ -326,8 +329,32 @@ func SaveWithOpts(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOp
 	// What the save allocates is garbage once it has ended; see
 	// collectAfterSave.
 	defer collectAfterSave()
+	// A save that resumes the tasks before it ends (a copy-on-write save at
+	// its save point, an aborted copy-on-write release at its abort) does
+	// what follows a resume then, while its pages are written, rather than
+	// once they are: the save/restore socket is told to resume as the tasks
+	// do.
+	var (
+		resumed   chan struct{}
+		resumeErr error
+	)
+	saveOpts.OnResume = func() {
+		resumed = make(chan struct{})
+		go func() {
+			defer close(resumed)
+			resumeErr = PostResume(k, nil)
+		}()
+	}
 	err = saveOpts.Save(ctx, k, w)
-	if (err == nil && saveOpts.Resume) || errors.Is(err, pgalloc.ErrLoadWaitExpired) {
+	if saveOpts.ResumedEarly {
+		// The sandbox runs on, whether or not the save then failed.
+		return func() error {
+			<-resumed
+			return resumeErr
+		}, err
+	}
+	if saveOpts.Resume || errors.Is(err, pgalloc.ErrLoadWaitExpired) {
+		// The sandbox runs on, whether or not the save failed.
 		return func() error { return PostResume(k, nil) }, err
 	}
 	return nil, err
