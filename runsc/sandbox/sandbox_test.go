@@ -27,6 +27,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
+	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -533,10 +534,12 @@ func TestEndCheckpoint(t *testing.T) {
 		Lifecycle: specs.LinuxCPU{Quota: new(int64(100000)), Period: new(uint64(100000))},
 	}
 	for _, tc := range []struct {
-		name             string
-		resume           bool
-		aborted          bool
-		saveErr          string
+		name    string
+		resume  bool
+		aborted bool
+		saveErr string
+		// summary asks for the save's summary, which the reply lacks.
+		summary          bool
 		wantCheckpointed bool
 		wantApp          bool
 	}{
@@ -544,12 +547,17 @@ func TestEndCheckpoint(t *testing.T) {
 		{name: "leave-running", resume: true, wantCheckpointed: true, wantApp: true},
 		{name: "release-aborted", aborted: true, wantApp: true},
 		{name: "release-aborted-failed", aborted: true, saveErr: "copy failed", wantApp: true},
+		{name: "release-aborted-without-summary", aborted: true, summary: true, wantApp: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := &fakeCgroup{}
 			s := &Sandbox{CgroupJSON: cgroup.CgroupJSON{Cgroup: cg}, CPULimits: limits}
 			aborted := !tc.aborted
-			err := s.endCheckpoint("c", CheckpointOpts{Resume: tc.resume, Aborted: &aborted}, &controlapi.SaveReply{Aborted: tc.aborted, AbortedSaveError: tc.saveErr})
+			opts := CheckpointOpts{Resume: tc.resume, Aborted: &aborted}
+			if tc.summary {
+				opts.Summary = &summary.Checkpoint{}
+			}
+			err := s.endCheckpoint("c", opts, &controlapi.SaveReply{Aborted: tc.aborted, AbortedSaveError: tc.saveErr})
 			if tc.saveErr == "" && err != nil {
 				t.Fatalf("endCheckpoint() failed: %v", err)
 			}
