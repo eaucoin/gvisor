@@ -899,6 +899,11 @@ func checkCoWNegativeControl(runscLogDir string, runErr error) error {
 		}
 		if strings.Contains(string(data), "pages written without being captured") {
 			log.Infof("Negative control: a save found pages written without being captured, as it must with -cow-break=%s (the test: %v).", *cowBreak, runErr)
+			// The test, killed by the save, left the file that says it
+			// exited before it ended.
+			if f, ok := os.LookupEnv("TEST_PREMATURE_EXIT_FILE"); ok {
+				os.Remove(f)
+			}
 			return nil
 		}
 	}
