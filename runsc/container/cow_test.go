@@ -103,10 +103,10 @@ func percentile(ds []time.Duration, p float64) time.Duration {
 
 // describeCoWAB sums up samples in one line: the gap, the pause and what is left of
 // the gap beyond the pause, at p50 and the most; and of copy-on-write saves,
-// the freeze, the longest pre-arm step and the copy at p50, and the longest
-// staging wait.
+// the freeze, the longest pre-arm step, the pre-arm's wait for locks, the copy,
+// and the longest staging wait.
 func describeCoWAB(samples []cowABSample) string {
-	var gaps, pauses, beyond, freezes, steps, copies, waits []time.Duration
+	var gaps, pauses, beyond, freezes, steps, lockWaits, copies, waits []time.Duration
 	for _, s := range samples {
 		gaps = append(gaps, s.gap)
 		pauses = append(pauses, s.pause)
@@ -114,6 +114,7 @@ func describeCoWAB(samples []cowABSample) string {
 		if c := s.cow; c != nil {
 			freezes = append(freezes, time.Duration(c.Freeze))
 			steps = append(steps, time.Duration(c.PreArmLongestStep))
+			lockWaits = append(lockWaits, time.Duration(c.PreArmLockWait))
 			copies = append(copies, time.Duration(c.Copy))
 			waits = append(waits, time.Duration(c.StagingLongestWait))
 		}
@@ -121,7 +122,7 @@ func describeCoWAB(samples []cowABSample) string {
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d)/float64(time.Millisecond)) }
 	line := fmt.Sprintf("n=%d gap %s/%s pause %s/%s beyond %s/%s", len(samples), ms(percentile(gaps, 50)), ms(percentile(gaps, 100)), ms(percentile(pauses, 50)), ms(percentile(pauses, 100)), ms(percentile(beyond, 50)), ms(percentile(beyond, 100)))
 	if len(freezes) != 0 {
-		line += fmt.Sprintf(" freeze %s pre-arm-step %s/%s copy %s staging-wait %s", ms(percentile(freezes, 50)), ms(percentile(steps, 50)), ms(percentile(steps, 100)), ms(percentile(copies, 50)), ms(percentile(waits, 100)))
+		line += fmt.Sprintf(" freeze %s pre-arm-step %s/%s pre-arm-lock-wait %s/%s copy %s staging-wait %s", ms(percentile(freezes, 50)), ms(percentile(steps, 50)), ms(percentile(steps, 100)), ms(percentile(lockWaits, 50)), ms(percentile(lockWaits, 100)), ms(percentile(copies, 50)), ms(percentile(waits, 100)))
 	}
 	return line + " (ms, p50/max)"
 }
