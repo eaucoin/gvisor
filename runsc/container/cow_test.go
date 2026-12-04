@@ -510,6 +510,45 @@ func TestCheckpointCoWChurn(t *testing.T) {
 	}
 }
 
+// TestCheckpointCoWIOUring takes copy-on-write checkpoints of a program that
+// submits io_uring no-ops without end, with io_uring enabled, copying late:
+// the Sentry writes their completions into the ring after the save point,
+// through the mapping it keeps, without marks, so a checkpoint is exact only
+// if it copied the ring at its save point; a whole image, and a delta of it.
+// As a negative control, with that copy disabled (--TESTONLY-cow-break=
+// iouring), the first checkpoint must find pages written without being
+// captured.
+func TestCheckpointCoWIOUring(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if !v.base {
+			continue
+		}
+		for _, brk := range []config.DirtyTrackingBreak{config.DirtyTrackingBreakNone, config.DirtyTrackingBreakIOUring} {
+			t.Run(fmt.Sprintf("%s/%v", name, brk), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, true /* cow */, brk)
+				c.IOUring = true
+				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
+				// Writes wait for the copier longer than it is delayed.
+				c.CoWStagingWait = 5 * time.Second
+				w := startPrecopyApp(t, c, "uringloop")
+				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
+				if brk != config.DirtyTrackingBreakNone {
+					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
+						t.Errorf("checkpoint with the io_uring ring's copy disabled: got %v, want pages written without being captured", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error checkpointing: %v", err)
+				}
+				if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
+					t.Fatalf("error checkpointing incrementally: %v", err)
+				}
+			})
+		}
+	}
+}
+
 // TestCheckpointCoWDuringLoad checkpoints the A-B writer copy-on-write while
 // it is restored in the background from an image whose pages load at 8 MiB/s,
 // its 64 MiB taking 8 s to load: a copy-on-write save point never waits for
