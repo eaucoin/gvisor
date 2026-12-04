@@ -519,8 +519,11 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 	if *cow {
 		// The copier starts late, so that the test's writes after a save
-		// point reach most pages before it does.
-		args = append(args, "-cow=on", "-TESTONLY-cow-verify=hash", "-TESTONLY-cow-copy-delay=20ms")
+		// point reach most pages before it does; writes wait for it longer
+		// than it is delayed, rather than fail the save once the staging
+		// reserve is full: the tests check what saves write, not how
+		// long writes wait.
+		args = append(args, "-cow=on", "-TESTONLY-cow-verify=hash", "-TESTONLY-cow-copy-delay=20ms", "-cow-staging-wait=5s")
 	}
 
 	testLogDir := ""
