@@ -549,6 +549,36 @@ func TestCoWSaveDoesNotRecycleFreedPages(t *testing.T) {
 	}
 }
 
+// TestCoWSaveSeeksOncePerRange checks that a write to a large range of data
+// that the save point's memory accounting does not know committed captures it
+// with one seek of the backing file, not one per piece: the file's next hole
+// is as far each time.
+func TestCoWSaveSeeksOncePerRange(t *testing.T) {
+	f := newTestMemoryFile(t, testMemoryFileOpts{})
+	const size = 16 << 20
+	fr := allocate(t, f, size, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+	for off := fr.Start; off < fr.End; off += page {
+		fillPage(f, off, 3)
+	}
+	trackForCoW(f)
+	s := NewCoWSave(CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour})
+	defer s.Cancel(errors.New("test"))
+	if err := f.FreezeForCoWSave(&SaveOpts{PageHashes: true}, s); err != nil {
+		t.Fatalf("FreezeForCoWSave: %v", err)
+	}
+	c := f.cow.Load()
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, fr)
+	c.s.mu.Lock()
+	seeks, markBytes := c.seeks, c.s.markBytes
+	c.s.mu.Unlock()
+	if markBytes != size {
+		t.Errorf("the write captured %d bytes, want %d", markBytes, size)
+	}
+	if seeks > 2 {
+		t.Errorf("the write seeked the backing file %d times for %d bytes of data, want once or twice", seeks, size)
+	}
+}
+
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
 // larger than CoWOpts.StagingMax while the save copies, such as a 1 GiB
 // MADV_DONTNEED, holds no more buffers than StagingMax, and reads no page that
