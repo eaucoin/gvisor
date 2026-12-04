@@ -424,6 +424,10 @@ syscall_test(
 )
 
 syscall_test(
+    # A negative control of the copy-on-write saves: their copies before
+    # first writes disabled, a save must find pages written without being
+    # captured.
+    cow_negative_control = "fault",
     test = "//test/syscalls/linux:madvise_test",
 )
 
