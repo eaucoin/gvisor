@@ -482,8 +482,12 @@ func TestCoWSaveStagingFull(t *testing.T) {
 	go func() {
 		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
 	}()
+	failed := cowStagingFullSaves.Value()
 	start := time.Now()
 	tf.f.MarkDirtyBy(DirtyMarkWriteProtectFault, tf.fr)
+	if got := cowStagingFullSaves.Value() - failed; got != 1 {
+		t.Errorf("%d saves counted as failed for their staging, want 1", got)
+	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Errorf("a write waited %v, want about %v", took, wait)
 	}
@@ -520,6 +524,29 @@ func TestCoWSaveStagingFullRelease(t *testing.T) {
 		t.Errorf("the save allocated %d buffers, want at most %d", bufs, s.reserveLimit)
 	}
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
+}
+
+// TestCoWSaveDoesNotRecycleFreedPages checks that pages freed after the save
+// point, still to be copied, are not recycled for a new allocation while the
+// save copies, which would capture them, but fresh pages are allocated.
+func TestCoWSaveDoesNotRecycleFreedPages(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	_, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, CopyDelay: time.Hour})
+	defer s.Cancel(errors.New("test"))
+	// The releaser takes the first pages freed, and waits for the copier,
+	// which never runs: the pages freed next stay waste, recyclable.
+	tf.f.DecRef(pageRange(tf.fr, 0, 8))
+	time.Sleep(50 * time.Millisecond)
+	freed := pageRange(tf.fr, 16, 8)
+	tf.f.DecRef(freed)
+	got := allocate(t, tf.f, freed.Length(), AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	defer tf.f.DecRef(got)
+	if got.Overlaps(freed) {
+		t.Errorf("allocated %v, recycling pages %v freed after the save point", got, freed)
+	}
+	if _, markBytes, _, _, _ := stagingOf(s); markBytes != 0 {
+		t.Errorf("writes captured %d bytes, want 0", markBytes)
+	}
 }
 
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
@@ -636,11 +663,17 @@ func TestCoWSaveSharesStaging(t *testing.T) {
 // gatedWriter is an io.Writer whose writes wait for gate to be closed.
 type gatedWriter struct {
 	gate chan struct{}
-	buf  bytes.Buffer
+	// If started is not nil, it is closed once a write is under way.
+	started     chan struct{}
+	startedOnce sync.Once
+	buf         bytes.Buffer
 }
 
 // Write implements io.Writer.Write.
 func (g *gatedWriter) Write(p []byte) (int, error) {
+	if g.started != nil {
+		g.startedOnce.Do(func() { close(g.started) })
+	}
 	<-g.gate
 	return g.buf.Write(p)
 }
@@ -746,6 +779,40 @@ func TestCoWSaveCancelStopsCopy(t *testing.T) {
 	}
 	_, s = freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize})
 	s.Cancel(cancelled)
+}
+
+// TestCoWSaveCancelDropsUnwrittenPages checks that a save that fails while
+// pages are still to be written to the pages file does not write them, but
+// only those whose writes were under way.
+func TestCoWSaveCancelDropsUnwrittenPages(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	// The copier holds one buffer's worth of pages at most, and waits for
+	// it to be written.
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: cowBufSize, StagingWait: time.Hour})
+	gw := &gatedWriter{gate: make(chan struct{}), started: make(chan struct{})}
+	pw := &testPagesWriter{done: make(chan error, 1)}
+	// One write of a page at a time.
+	apfs, err := StartAsyncPagesFileSave(stateio.NewIOWriter(gw, page, 1, 1), func(err error) { pw.done <- err })
+	if err != nil {
+		t.Fatalf("StartAsyncPagesFileSave: %v", err)
+	}
+	pw.apfs = apfs
+	saved := make(chan error, 1)
+	go func() {
+		saved <- saveCoW(pw, []*MemoryFile{tf.f}, []SaveOpts{opts})
+	}()
+	<-gw.started
+	cancelled := errors.New("the state file failed")
+	s.Cancel(cancelled)
+	// Let the write under way end once the save has failed.
+	time.Sleep(100 * time.Millisecond)
+	close(gw.gate)
+	if err := <-saved; !errors.Is(err, cancelled) {
+		t.Errorf("SaveTo: %v, want %v", err, cancelled)
+	}
+	if got := gw.buf.Len(); got > page {
+		t.Errorf("wrote %d bytes of pages after the save failed, want the write under way only (%d bytes)", got, page)
+	}
 }
 
 // TestCoWSavePushesPartialWrites checks that the copier has the pages it
