@@ -608,6 +608,56 @@ func TestCheckpointCoWIOUring(t *testing.T) {
 	}
 }
 
+// pwriterWritten returns the 64 KiB chunks that pwriter, which w runs, wrote
+// (or read) since it was ready.
+func pwriterWritten(t *testing.T, w *abwriter) uint64 {
+	t.Helper()
+	if err := w.cont.SignalContainer(unix.SIGUSR1, false /* all */); err != nil {
+		t.Fatalf("error signaling pwriter: %v", err)
+	}
+	got, err := w.out.next(w.cont)
+	if err != nil {
+		t.Fatalf("pwriter did not report: %v", err)
+	}
+	n, ok := strings.CutPrefix(got, "WRITTEN ")
+	if !ok {
+		t.Fatalf("pwriter reported %q, want what it wrote", got)
+	}
+	v, err := strconv.ParseUint(n, 10, 64)
+	if err != nil {
+		t.Fatalf("pwriter reported %q: %v", got, err)
+	}
+	return v
+}
+
+// checkpointPWriter takes copy-on-write checkpoints of pwriter, which w runs
+// with the captures of brk disabled, copying late, and checks that pwriter
+// wrote during the first: a whole image, and a delta of it; or, if brk is not
+// DirtyTrackingBreakNone, that the first finds pages written without being
+// captured.
+func checkpointPWriter(t *testing.T, w *abwriter, brk config.DirtyTrackingBreak) {
+	t.Helper()
+	before := pwriterWritten(t, w)
+	start := time.Now()
+	whole, err := w.checkpoint(sandbox.CheckpointOpts{})
+	// pwriter wrote while the checkpoint copied.
+	if after := pwriterWritten(t, w); after < before+100 {
+		t.Errorf("pwriter wrote %d chunks during the checkpoint, want many", after-before)
+	}
+	if brk != config.DirtyTrackingBreakNone {
+		if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
+			t.Errorf("checkpoint with the copies of %v disabled: got %v, want pages written without being captured; the sandbox's lines: %v", brk, err, cowSaveLines(t, start))
+		}
+		return
+	}
+	if err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+	if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
+		t.Fatalf("error checkpointing incrementally: %v", err)
+	}
+}
+
 // TestCheckpointCoWTmpfs takes copy-on-write checkpoints of a program that
 // rewrites a file of the root filesystem's overlay with write system calls,
 // 64 KiB at a time, the overlay's file store a private memory file on disk,
@@ -628,20 +678,33 @@ func TestCheckpointCoWTmpfs(t *testing.T) {
 				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
 				// Writes wait for the copier longer than it is delayed.
 				c.CoWStagingWait = 5 * time.Second
-				w := startPrecopyApp(t, c, "pwriter", "/pwriter.file", "16")
-				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
-				if brk != config.DirtyTrackingBreakNone {
-					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
-						t.Errorf("checkpoint with tmpfs's copies disabled: got %v, want pages written without being captured", err)
-					}
-					return
-				}
-				if err != nil {
-					t.Fatalf("error checkpointing: %v", err)
-				}
-				if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
-					t.Fatalf("error checkpointing incrementally: %v", err)
-				}
+				checkpointPWriter(t, startPrecopyApp(t, c, "pwriter", "/pwriter.file", "16"), brk)
+			})
+		}
+	}
+}
+
+// TestCheckpointCoWMapInternal takes copy-on-write checkpoints of a program
+// that reads a file into a buffer of anonymous memory with read system calls,
+// 64 KiB at a time, and never writes the buffer itself, copying late: the
+// Sentry writes the buffer through its internal mappings, which checkpoints
+// copy the pages before (its mapinternal mark); a whole image, and a delta of
+// it. As a negative control, with those copies disabled
+// (--TESTONLY-cow-break=mapinternal), the first checkpoint must find pages
+// written without being captured.
+func TestCheckpointCoWMapInternal(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if !v.base {
+			continue
+		}
+		for _, brk := range []config.DirtyTrackingBreak{config.DirtyTrackingBreakNone, config.DirtyTrackingBreakMapInternal} {
+			t.Run(fmt.Sprintf("%s/%v", name, brk), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, true /* cow */, brk)
+				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
+				// Writes wait for the copier longer than it is delayed.
+				c.CoWStagingWait = 5 * time.Second
+				// The file is in the spec's tmpfs at /etc.
+				checkpointPWriter(t, startPrecopyApp(t, c, "pwriter", "-r", "/etc/pwriter.file", "16"), brk)
 			})
 		}
 	}
