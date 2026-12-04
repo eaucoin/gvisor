@@ -202,6 +202,11 @@ type CoWSave struct {
 	// failed is closed when the save fails.
 	failed chan struct{}
 
+	// If copyGate is not nil, the copiers wait for it to be closed before
+	// they start, as for CopyDelay. Only tests set it, before the save
+	// starts its copiers.
+	copyGate chan struct{}
+
 	// copiers counts the copiers running.
 	copiers sync.WaitGroup
 
@@ -376,9 +381,12 @@ type cowFile struct {
 
 	// dataCache and holeCache are the last data range and hole of the
 	// backing file that trimHoleLocked found, so that it seeks once for
-	// each rather than for each piece it is asked about: a pending page is
-	// data, or a hole, as it was at the save point, since a write or a
-	// punch captures it first. seeks counts its seeks, for tests.
+	// each rather than for each piece it is asked about. The cache may be
+	// stale, but never so as to lose a page: a pending page that it
+	// answers as a hole is still zero, since only a write or a punch,
+	// which capture it first, can make it otherwise (a read fault or a
+	// huge page may make it zero data), and one that it answers as data is
+	// read, whatever it has become. seeks counts its seeks, for tests.
 	//
 	// +checklocks:s.mu
 	dataCache memmap.FileRange
@@ -1176,9 +1184,14 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 // copy captures every page of c still pending, and writes the captured pages
 // to pf, until none is pending or the save fails.
 func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
-	if d := c.s.opts.CopyDelay; d != 0 {
+	if d := c.s.opts.CopyDelay; d != 0 || c.s.copyGate != nil {
+		var delay <-chan time.Time
+		if d != 0 {
+			delay = time.After(d)
+		}
 		select {
-		case <-time.After(d):
+		case <-delay:
+		case <-c.s.copyGate:
 		case <-c.s.failed:
 		}
 	}
