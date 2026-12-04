@@ -766,15 +766,11 @@ func (f *MemoryFile) findAllocatableAndMarkUsed(alloc *allocState) (fr memmap.Fi
 	f.mu.Lock()
 	defer f.mu.Unlock()
 
-	// While a copy-on-write save copies f, waste pages may still be pending
-	// (freed after its save point): recycling them would capture them, into
-	// the save's staging, for memory that was thrown away. Fresh pages are
-	// allocated instead, which costs their commitment while the copy lasts.
-	if alloc.willCommit && f.cow.Load() == nil {
+	if alloc.willCommit {
 		// Try to recycle waste pages, since this avoids the overhead of
 		// decommitting and then committing them again.
 		var uwgap unwasteGapIterator
-		uwgap, fr = findRecyclable(unwaste, alloc)
+		uwgap, fr = f.findRecyclableLocked(unwaste, alloc)
 		if uwgap.Ok() {
 			alloc.recycled = true
 			unwaste.Insert(uwgap, fr, unwasteInfo{})
@@ -858,6 +854,100 @@ retryFree:
 		commitSeq:      f.commitSeq,
 	})
 	return
+}
+
+// cowRecycleGaps is the most waste ranges that an allocation considers for
+// recycling, while a copy-on-write save has pages to capture, before it looks
+// beyond the save point's file size and, failing that, recycles pages that
+// the save still has to capture.
+const cowRecycleGaps = 64
+
+// findRecyclableLocked is findRecyclable while a copy-on-write save of f may
+// still have pages to capture. Waste pages freed after its save point that it
+// still has to capture are held by the releaser until the copier has captured
+// them, and recycling them would capture them into the save's staging, for
+// memory that was thrown away. So it recycles, in order of preference:
+//
+//   - a waste range that holds none of them, among the first cowRecycleGaps
+//     large enough; or, if those are all the waste ranges large enough, none:
+//     the allocation takes fresh pages;
+//   - otherwise, a waste range at or beyond the save point's file size, which
+//     holds none;
+//   - otherwise, the first waste range large enough, whose pages its zeroing
+//     captures first, as any write to a page still to be captured does.
+//
+// An allocation so takes fresh pages only if every waste range large enough
+// holds pages to capture, and fewer than cowRecycleGaps do; the file holds at
+// most its memory at the save point, until it is captured, plus what is
+// allocated meanwhile, however much is freed and allocated again, and however
+// slow the save's store. The save's lock is taken under f.mu, so an
+// allocation may wait for a capture under way.
+//
+// Preconditions: f.mu must be locked.
+func (f *MemoryFile) findRecyclableLocked(unwaste *unwasteSet, alloc *allocState) (unwasteGapIterator, memmap.FileRange) {
+	c := f.cow.Load()
+	if c == nil {
+		return findRecyclable(unwaste, alloc)
+	}
+	minSize := alloc.length
+	if alloc.huge {
+		// A gap this large always contains a hugepage-aligned range of
+		// alloc.length bytes.
+		minSize = alloc.length + uint64(hostarch.HugePageSize) - uint64(hostarch.PageSize)
+		if minSize < alloc.length { // overflow
+			return unwasteGapIterator{}, memmap.FileRange{}
+		}
+	}
+	c.s.mu.Lock()
+	defer c.s.mu.Unlock()
+	first := largeEnoughGap(unwaste, alloc, minSize)
+	uwgap := first
+	for i := 0; i < cowRecycleGaps; i++ {
+		if !uwgap.Ok() {
+			// Every waste range large enough holds pages still to be
+			// captured: allocate fresh pages, which are recycled once
+			// freed.
+			return uwgap, memmap.FileRange{}
+		}
+		if fr, ok := recycleRange(uwgap, alloc); ok && !c.anyPendingLocked(fr) {
+			return uwgap, fr
+		}
+		if alloc.opts.Dir == BottomUp {
+			uwgap = uwgap.NextLargeEnoughGap(minSize)
+		} else {
+			uwgap = uwgap.PrevLargeEnoughGap(minSize)
+		}
+	}
+	// No page at or beyond the save point's file size is pending: the gap
+	// that spans it, if any, is judged from it on, then the next one large
+	// enough, which lies wholly beyond it.
+	uwgap = unwaste.LowerBoundGap(c.size)
+	if uwgap.Ok() && uwgap.Range().Length() < minSize {
+		uwgap = uwgap.NextLargeEnoughGap(minSize)
+	}
+	for k := 0; k < 2 && uwgap.Ok(); k++ {
+		start := max(uwgap.Start(), c.size)
+		if alloc.huge {
+			var ok bool
+			if start, ok = hostarch.HugePageRoundUp(start); !ok {
+				break
+			}
+		}
+		if fr := (memmap.FileRange{start, start + alloc.length}); fr.Start < fr.End && uwgap.Range().IsSupersetOf(fr) {
+			return uwgap, fr
+		}
+		uwgap = uwgap.NextLargeEnoughGap(minSize)
+	}
+	// More waste ranges than were looked at may hold pages still to be
+	// captured, and a waste range that holds none, freed after it was
+	// allocated fresh, may lie beyond them: recycle the first one all the
+	// same, rather than allocate fresh pages again, so that the file does not
+	// grow with every allocation freed. Its pages are zeroed through
+	// MapInternal, which captures those still to be captured.
+	if fr, ok := recycleRange(first, alloc); ok {
+		return first, fr
+	}
+	return unwasteGapIterator{}, memmap.FileRange{}
 }
 
 // findRecyclable returns a gap in unwaste that is large enough for alloc, and
