@@ -65,7 +65,9 @@ func (mm *MemoryManager) ArmDirtyTracking(unit uint64) {
 // tasks run: in steps, each of which holds mm's locks while it arms at most
 // step bytes of pmas (or one huge page, if step is smaller), splitting larger
 // pmas, so that a task of mm that faults waits for one step rather than for
-// the whole arm. It returns the number of steps and the longest.
+// the whole arm. It returns the number of steps, the longest that one held the
+// locks, which a faulting task may have waited for, and how long the steps
+// waited for the locks in all, as faulting tasks held them.
 //
 // Units that tasks write between steps are disarmed by their faults, as after
 // any arm, and pmas that tasks create behind a step are armed as they are
@@ -74,20 +76,22 @@ func (mm *MemoryManager) ArmDirtyTracking(unit uint64) {
 //
 // Preconditions: unit is a power of 2 and at least hostarch.PageSize; step >
 // 0.
-func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, longest time.Duration) {
+func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, longest, waited time.Duration) {
 	checkDirtyTrackingUnit(unit)
 	var addr hostarch.Addr
 	for {
 		start := time.Now()
 		mm.mappingMu.RLock()
 		mm.activeMu.Lock()
+		locked := time.Now()
 		next, more := mm.armDirtyTrackingLocked(unit, addr, step)
 		mm.activeMu.Unlock()
 		mm.mappingMu.RUnlock()
 		steps++
-		longest = max(longest, time.Since(start))
+		waited += locked.Sub(start)
+		longest = max(longest, time.Since(locked))
 		if !more {
-			return steps, longest
+			return steps, longest, waited
 		}
 		addr = next
 	}
