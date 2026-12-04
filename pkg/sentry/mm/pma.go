@@ -843,6 +843,14 @@ func (pr PinnedRange) FileRange() memmap.FileRange {
 	return memmap.FileRange{pr.Offset, pr.Offset + uint64(pr.Source.Length())}
 }
 
+// HasPinned returns true if pages of mm were ever pinned by Pin, as devices
+// that write to them directly do.
+func (mm *MemoryManager) HasPinned() bool {
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	return mm.hasPinned
+}
+
 // Unpin releases the reference held by prs.
 func Unpin(prs []PinnedRange) {
 	for i := range prs {

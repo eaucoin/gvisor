@@ -410,13 +410,16 @@ type Config struct {
 	// paused, unless they are aborted.
 	CoW CoWMode `flag:"cow"`
 
-	// CoWStagingMax is the most bytes of memory that a copy-on-write
-	// checkpoint holds copied before writes and not yet written.
+	// CoWStagingMax is the most bytes of buffers that a copy-on-write
+	// checkpoint holds memory copied in, for all of the sandbox's memory
+	// files, until it has written it: the copies made before the sandbox's
+	// writes, and those that it reads ahead.
 	CoWStagingMax uint64 `flag:"cow-staging-max"`
 
 	// CoWStagingWait is the longest that a write waits for the memory held
-	// copied to be written, before it copies into a reserve beyond
-	// CoWStagingMax; 0 waits as long as it takes.
+	// copied to be written: then it copies into a reserve of 8 MiB beyond
+	// CoWStagingMax, and if that is full too, the checkpoint fails and the
+	// write proceeds.
 	CoWStagingWait time.Duration `flag:"cow-staging-wait"`
 
 	// TestOnlyCoWVerify should only be used in tests. With hash, every
@@ -769,8 +772,24 @@ func (c *Config) Validate() error {
 	} else if u := c.DirtyTrackingUnit; u < 4096 || u&(u-1) != 0 {
 		return fmt.Errorf("dirty-tracking-unit must be a power of 2 of at least 4096, got: %d", u)
 	}
-	if c.CoW == CoWOn && c.DirtyTracking != DirtyTrackingWriteProtect {
-		return fmt.Errorf("cow requires --dirty-tracking=wp")
+	if c.CoW == CoWOn {
+		if c.DirtyTracking != DirtyTrackingWriteProtect {
+			return fmt.Errorf("cow requires --dirty-tracking=wp")
+		}
+		// Devices write to application memory directly, by DMA, without the
+		// marks that copy-on-write checkpoints copy the memory before.
+		if c.NVProxy || c.TPUProxy || c.RDMAProxy {
+			return fmt.Errorf("cow cannot be used with --nvproxy, --tpuproxy or --rdmaproxy: their devices write to the sandbox's memory without the writes being copied first")
+		}
+		if c.CoWStagingMax < 1<<20 {
+			return fmt.Errorf("cow-staging-max must be at least 1 MiB, got: %d", c.CoWStagingMax)
+		}
+		if c.CoWStagingWait <= 0 {
+			return fmt.Errorf("cow-staging-wait must be positive, got: %v", c.CoWStagingWait)
+		}
+		if !c.TestOnlyCoWBreak.CoWCaptures() {
+			return fmt.Errorf("TESTONLY-cow-break=%v disables no copy: copy-on-write checkpoints copy before the writes of mapinternal, decommit, tmpfs, iouring and fault only", c.TestOnlyCoWBreak)
+		}
 	}
 	if c.CoW == CoWOff && (c.TestOnlyCoWVerify != DirtyTrackingVerifyOff || c.TestOnlyCoWBreak != DirtyTrackingBreakNone || c.TestOnlyCoWCopyDelay != 0) {
 		return fmt.Errorf("TESTONLY-cow-verify, TESTONLY-cow-break and TESTONLY-cow-copy-delay require --cow")
@@ -1266,6 +1285,18 @@ const (
 	// stub's mapping before it is unmapped or replaced, on systrap.
 	DirtyTrackingBreakUffdUnmap
 )
+
+// CoWCaptures returns true if copy-on-write checkpoints copy memory before
+// the writes of the path that d names, so that --TESTONLY-cow-break=d
+// disables those copies; none disables none.
+func (d DirtyTrackingBreak) CoWCaptures() bool {
+	switch d {
+	case DirtyTrackingBreakNone, DirtyTrackingBreakMapInternal, DirtyTrackingBreakDecommit, DirtyTrackingBreakTmpfs, DirtyTrackingBreakIOUring, DirtyTrackingBreakFault:
+		return true
+	default:
+		return false
+	}
+}
 
 var dirtyTrackingBreakNames = [...]string{
 	DirtyTrackingBreakNone:         "none",
