@@ -15,6 +15,7 @@
 package container
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -24,8 +25,10 @@ import (
 	"testing"
 	"time"
 
+	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/log"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/state/statefile"
@@ -451,7 +454,9 @@ func releaseLines(t *testing.T, start time.Time) []string {
 // the memory of their save points and whose dirty tracking must have missed
 // no write since the first, and whose restore must pass the writer's check.
 // It runs in every variant (cowVariants), the writer's buffer in anonymous
-// memory. As negative controls, in the base variant, with the captures before
+// memory. In the base variant, it also runs as outside tests: the copier
+// starting at once, to the local disk, writes waiting --cow-staging-wait's
+// default. As negative controls, in the base variant, with the captures before
 // first writes or before decommits disabled, or with the arming of
 // write-protection at the save point (and before it) disabled, the first
 // checkpoint must find pages written without being captured.
@@ -462,26 +467,39 @@ func TestCheckpointCoWChurn(t *testing.T) {
 		// write-protection.
 		cow config.DirtyTrackingBreak
 		arm bool
+		// defaults runs the copier at once, writes waiting
+		// --cow-staging-wait's default, as outside tests.
+		defaults bool
 	}
 	for name, v := range cowVariants(t) {
 		controls := []control{{}}
 		if v.base {
-			controls = append(controls, control{cow: config.DirtyTrackingBreakFault}, control{cow: config.DirtyTrackingBreakDecommit}, control{arm: true})
+			controls = append(controls, control{defaults: true}, control{cow: config.DirtyTrackingBreakFault}, control{cow: config.DirtyTrackingBreakDecommit}, control{arm: true})
 		}
 		for _, ctl := range controls {
 			label := ctl.cow.String()
-			if ctl.arm {
+			switch {
+			case ctl.arm:
 				label = "arm"
+			case ctl.defaults:
+				label = "default-wait"
 			}
 			t.Run(fmt.Sprintf("%s/%s", name, label), func(t *testing.T) {
-				c := cowConf(t, v.conf, storeRate, true /* cow */, ctl.cow)
-				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
-				// Writes wait for the copier longer than it is delayed.
-				c.CoWStagingWait = 5 * time.Second
+				rate := uint64(storeRate)
+				if ctl.defaults {
+					rate = 0
+				}
+				c := cowConf(t, v.conf, rate, true /* cow */, ctl.cow)
+				if !ctl.defaults {
+					c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
+					// Writes wait for the copier longer than it is
+					// delayed.
+					c.CoWStagingWait = 5 * time.Second
+				}
 				if ctl.arm {
 					c.TestOnlyDirtyTrackingBreak = config.DirtyTrackingBreakArm
 				}
-				broken := ctl != control{}
+				broken := ctl.cow != config.DirtyTrackingBreakNone || ctl.arm
 				w := startABWriter(t, c, "-c", "64", "50")
 				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
 				if broken {
@@ -543,6 +561,219 @@ func TestCheckpointCoWIOUring(t *testing.T) {
 				}
 				if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
 					t.Fatalf("error checkpointing incrementally: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// TestCheckpointCoWTmpfs takes copy-on-write checkpoints of a program that
+// rewrites a file of the root filesystem's overlay with write system calls,
+// 64 KiB at a time, the overlay's file store a private memory file on disk,
+// copying late: the overlay's tmpfs writes the file through the memory file's
+// host file, which checkpoints copy the pages before (its tmpfs mark); a whole
+// image, and a delta of it. As a negative control, with those copies disabled
+// (--TESTONLY-cow-break=tmpfs), the first checkpoint must find pages written
+// without being captured.
+func TestCheckpointCoWTmpfs(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if v.file == "" {
+			// The variants with an overlay file store.
+			continue
+		}
+		for _, brk := range []config.DirtyTrackingBreak{config.DirtyTrackingBreakNone, config.DirtyTrackingBreakTmpfs} {
+			t.Run(fmt.Sprintf("%s/%v", name, brk), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, true /* cow */, brk)
+				c.TestOnlyCoWCopyDelay = 500 * time.Millisecond
+				// Writes wait for the copier longer than it is delayed.
+				c.CoWStagingWait = 5 * time.Second
+				w := startPrecopyApp(t, c, "pwriter", "/pwriter.file", "16")
+				whole, err := w.checkpoint(sandbox.CheckpointOpts{})
+				if brk != config.DirtyTrackingBreakNone {
+					if err == nil || !strings.Contains(err.Error(), pgalloc.ErrCoWEscapes.Error()) {
+						t.Errorf("checkpoint with tmpfs's copies disabled: got %v, want pages written without being captured", err)
+					}
+					return
+				}
+				if err != nil {
+					t.Fatalf("error checkpointing: %v", err)
+				}
+				if _, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: whole}); err != nil {
+					t.Fatalf("error checkpointing incrementally: %v", err)
+				}
+			})
+		}
+	}
+}
+
+// cowSocketListener runs test_app's save/restore listener in a container with
+// conf, on a socket that copy-on-write checkpoints are given.
+type cowSocketListener struct {
+	t       *testing.T
+	conf    *config.Config
+	cont    *Container
+	dir     string
+	logPath string
+	opts    sandbox.CheckpointOpts
+	images  int
+}
+
+// startCoWSocketListener starts a cowSocketListener with conf.
+func startCoWSocketListener(t *testing.T, conf *config.Config) *cowSocketListener {
+	t.Helper()
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("error finding test_app: %v", err)
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "cow-socket")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(dir) })
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatal(err)
+	}
+	l := &cowSocketListener{t: t, conf: conf, dir: dir, logPath: filepath.Join(dir, "requests")}
+	logFile, err := createWriteableOutputFile(l.logPath)
+	if err != nil {
+		t.Fatalf("error creating the listener's log: %v", err)
+	}
+	t.Cleanup(func() { logFile.Close() })
+	// In a tmpfs of the sandbox's own: a path under the test's directory may
+	// be longer than a Unix socket's may be.
+	socket := "/save-restore/listener.sock"
+	spec := testutil.NewSpecWithArgs(app, "save-restore-listener", "--socket", socket, "--log", l.logPath)
+	spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/save-restore", Type: "tmpfs", Source: "tmpfs"})
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	t.Cleanup(cleanup)
+	l.cont, err = New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	t.Cleanup(func() { l.cont.Destroy() })
+	if err := l.cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	if err := waitForFileNotEmpty(logFile); err != nil {
+		t.Fatalf("the listener did not start: %v", err)
+	}
+	l.opts = sandbox.CheckpointOpts{
+		Compression:                statefile.CompressionLevelNone,
+		SaveRestoreExecSocket:      socket,
+		SaveRestoreExecTimeout:     controlapi.DefaultSaveRestoreExecTimeout,
+		SaveRestoreExecSaveTimeout: 30 * time.Second,
+		SaveRestoreExecContainerID: l.cont.ID,
+	}
+	return l
+}
+
+// log returns what the listener was asked.
+func (l *cowSocketListener) log() string {
+	l.t.Helper()
+	got, err := os.ReadFile(l.logPath)
+	if err != nil {
+		l.t.Fatalf("error reading the listener's log: %v", err)
+	}
+	return string(got)
+}
+
+// startCheckpoint starts a checkpoint of the listener with opts, to a new image
+// directory, and returns a channel that receives its error.
+func (l *cowSocketListener) startCheckpoint(opts sandbox.CheckpointOpts) <-chan error {
+	l.t.Helper()
+	l.images++
+	image := filepath.Join(l.dir, fmt.Sprint("image-", l.images))
+	if err := os.Mkdir(image, 0755); err != nil {
+		l.t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- l.cont.Checkpoint(l.conf, image, opts)
+	}()
+	return done
+}
+
+// awaitLog waits until the listener's log is want, and fails the test if it
+// is not after timeout, or if done receives first.
+func (l *cowSocketListener) awaitLog(want string, done <-chan error) {
+	l.t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if l.log() == want {
+			return
+		}
+		select {
+		case err := <-done:
+			l.t.Fatalf("the checkpoint ended (%v) before the listener was asked %q: its log is %q", err, want, l.log())
+		default:
+		}
+	}
+	l.t.Fatalf("the listener's log is %q, want %q", l.log(), want)
+}
+
+// TestCheckpointCoWSaveRestoreSocket checks that a copy-on-write checkpoint
+// tells the save/restore socket to resume as the container's tasks resume, at
+// the save point of one that leaves it running and at the abort of an aborted
+// release, while their memory is still being written, rather than once it is
+// written; and that it does even if the checkpoint then fails, as the
+// container runs on: an aborted release whose image fails says that it was
+// aborted, the container running, and does not mark it checkpointed.
+func TestCheckpointCoWSaveRestoreSocket(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if !v.base {
+			continue
+		}
+		for _, fail := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/fail=%t", name, fail), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, true /* cow */, config.DirtyTrackingBreakNone)
+				// The copy outlasts the test's waits for the resume.
+				c.TestOnlyCoWCopyDelay = 3 * time.Second
+				c.CoWStagingWait = 5 * time.Second
+				c.TestOnlyCoWCopyFail = fail
+				l := startCoWSocketListener(t, c)
+
+				// Leaving the container running: resumed at the save point.
+				leaveRunning := l.opts
+				leaveRunning.Resume = true
+				done := l.startCheckpoint(leaveRunning)
+				l.awaitLog("listening\nsave leave-running\nresume\n", done)
+				if err := <-done; fail != (err != nil) {
+					t.Errorf("checkpoint leaving the container running: %v, want an error: %t", err, fail)
+				}
+
+				// A release, aborted while its memory is written: resumed at
+				// the abort.
+				var aborted bool
+				release := l.opts
+				release.Aborted = &aborted
+				done = l.startCheckpoint(release)
+				for {
+					if err := l.cont.Sandbox.AbortRelease(); err == nil {
+						break
+					}
+					select {
+					case err := <-done:
+						t.Fatalf("the release ended (%v) before it could be aborted", err)
+					case <-time.After(time.Millisecond):
+					}
+				}
+				l.awaitLog("listening\nsave leave-running\nresume\nsave\nresume\n", done)
+				err := <-done
+				switch {
+				case !aborted:
+					t.Errorf("the aborted release's reply does not say it was aborted (%v)", err)
+				case fail && !errors.Is(err, sandbox.ErrAbortedReleaseFailed):
+					t.Errorf("aborted release whose image failed: %v, want ErrAbortedReleaseFailed", err)
+				case !fail && err != nil:
+					t.Errorf("aborted release: %v", err)
+				}
+				if l.cont.Sandbox.Checkpointed {
+					t.Errorf("the sandbox is marked checkpointed although its release was aborted")
+				}
+				if running, err := l.cont.IsSandboxRunning(); err != nil || !running {
+					t.Errorf("the sandbox is not running after its release was aborted: %t, %v", running, err)
 				}
 			})
 		}
