@@ -876,6 +876,9 @@ func New(args Args) (*Loader, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := checkCoWDevices(args.Spec, args.Conf); err != nil {
+		return nil, err
+	}
 	if err := configureDirtyTracking(l.k, args.Conf, l.uffdDirtyTracking, tracker); err != nil {
 		return nil, err
 	}
@@ -1407,6 +1410,19 @@ func configureDirtyTracking(k *kernel.Kernel, conf *config.Config, uffd bool, tr
 	return nil
 }
 
+// checkCoWDevices fails if conf makes checkpoints copy-on-write and spec
+// enables device proxies: their devices write to the sandbox's memory by DMA,
+// without the marks that copy-on-write checkpoints copy the memory before.
+func checkCoWDevices(spec *specs.Spec, conf *config.Config) error {
+	if conf.CoW != config.CoWOn || spec == nil {
+		return nil
+	}
+	if proxies := specutils.DeviceProxies(spec, conf); len(proxies) != 0 {
+		return fmt.Errorf("copy-on-write checkpoints (--cow=on) cannot be used with device proxies (%s): their devices write to the sandbox's memory without the writes being copied first", strings.Join(proxies, ", "))
+	}
+	return nil
+}
+
 // writeTracker returns the platform's write tracker if it tracks writes
 // itself (Loader.setUpDirtyTracking created it with a procfs FD), or nil.
 func (l *Loader) writeTracker(p platform.Platform) (platform.WriteTracker, error) {
@@ -1750,6 +1766,9 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 	ep := l.processes[execID{cid: cid}]
 	if ep == nil {
 		return fmt.Errorf("trying to start a deleted container %q", cid)
+	}
+	if err := checkCoWDevices(spec, conf); err != nil {
+		return err
 	}
 
 	// Create credentials. We reuse the root user namespace because the
