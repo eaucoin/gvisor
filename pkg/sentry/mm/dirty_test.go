@@ -334,6 +334,65 @@ func TestDirtyTrackingArmInStepsSplitsLargePMAs(t *testing.T) {
 	}
 }
 
+func TestDirtyTrackingArmInStepsBoundsVisits(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, _ := dirtyTestMM(t, ctx)
+	// Many pmas, apart so that they do not merge, all armed: a step arms
+	// nothing, but visits each.
+	const nvmas = 3 * dirtyArmStepPMAs
+	for v := 0; v < nvmas; v++ {
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{
+			Length:   hostarch.PageSize,
+			Addr:     hostarch.Addr(64<<30 + v*16*hostarch.PageSize),
+			Fixed:    true,
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			t.Fatalf("MMap: %v", err)
+		}
+		fault(t, ctx, mm, addr, hostarch.Write)
+	}
+	mm.ArmDirtyTracking(hostarch.PageSize)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	if want := nvmas / dirtyArmStepPMAs; steps < want {
+		t.Errorf("armed %d armed pmas in %d steps, want at least %d: a step visits at most %d", nvmas, steps, want, dirtyArmStepPMAs)
+	}
+}
+
+func TestDirtyTrackingArmInStepsSplitsAtHugePages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, _ := recordingTestMM(t, ctx)
+	// A mapping that does not start at a huge page boundary.
+	const length = 8 << 20
+	hint := hostarch.Addr(64 << 30)
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:         length,
+		Addr:           hint + hostarch.PageSize,
+		Fixed:          true,
+		Private:        true,
+		Perms:          hostarch.ReadWrite,
+		MaxPerms:       hostarch.AnyAccess,
+		PlatformEffect: memmap.PlatformEffectCommit,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + length}
+	copyOut(t, ctx, mm, ar.Start, length)
+	mm.mf.EnableDirtyTracking()
+	mm.mf.SwapDirty(true)
+	mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
+		if end := pseg.End(); end < ar.End && end.HugePageOffset() != 0 {
+			t.Errorf("pma %v split off at %#x, not at a huge page boundary", pseg.Range(), end)
+		}
+	}
+}
+
 func TestDirtyTrackingRearm(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, as := dirtyTestMM(t, ctx)
