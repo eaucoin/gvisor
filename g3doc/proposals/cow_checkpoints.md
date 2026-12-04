@@ -1,7 +1,7 @@
 # Copy-on-Write Checkpoints
 
-Status as of 2026-12-03: Implemented behind `--cow=on`, off by default; requires
-dirty tracking by write-protection.
+Status as of 2026-12-04: Implemented behind `--cow=on`, off by default; requires
+dirty tracking by write-protection, and refused with device proxies.
 
 ## Synopsis
 
@@ -60,41 +60,78 @@ state is written, and the tasks resume.
 
 Arming every MemoryManager in the pause costs 37 to 96 ms per GiB on systrap.
 The save therefore arms first while tasks run (`Kernel.PreArmCoWSave`), in steps
-of at most 64 MiB of pmas per MemoryManager, splitting larger pmas in whole huge
-pages, so that a task that faults meanwhile waits for one step. The arm at the
-save point then covers only what tasks wrote first in between; completeness
-rests on it, not on the pre-arm.
+of at most 64 MiB of pmas and 256 pmas visited per MemoryManager, splitting
+larger pmas at huge page boundaries, so that a task that faults meanwhile waits
+for one step. The arm at the save point then covers only what tasks wrote first
+in between; completeness rests on it, not on the pre-arm.
 
 ### Captures
 
 Every write to a MemoryFile passes one of its dirty marks before it lands: a
 first write to write-protected application memory, `MapInternal`'s mark,
-decommit's and release's, tmpfs's. While a save is copying, each mark first
-copies the pending pages it covers into a staging buffer (*captures* them), and
-only then lets the write proceed. A copier captures the remaining pages in file
-order, 256 KiB at a time, keeping at most 16 MiB in flight. Each page is
-captured exactly once, by whichever comes first, under the save's lock, and the
-pages file is written from the captured pages, never from the MemoryFile's
-mappings. Writers that keep internal mappings across the pause
-(`MarkAlwaysDirty`) are captured at the save point.
+decommit's, tmpfs's. While a save is copying, each mark first copies the
+pending pages it covers into a staging buffer (*captures* them), and only then
+lets the write proceed; pages never committed, which hold zeroes, are recorded
+so without being read. Each saved MemoryFile, the application's and the private
+ones (such as a root filesystem overlay's file store), has a copier that
+captures its remaining pages in file order, 256 KiB at a time; the copiers all
+start with the save's first MemoryFile and run at once, so that writes to one
+never wait for another's copy. Each page is captured exactly once, by whichever
+comes first, under the save's lock, and the pages file is written from the
+captured pages, never from the MemoryFile's mappings. Writers that keep internal
+mappings across the pause (`MarkAlwaysDirty`) are captured at the save point.
 
-Marks hold at most `--cow-staging-max` bytes (64 MiB) captured and not yet
-written. A mark that would hold more waits for the copier, for at most
-`--cow-staging-wait` (10 ms), then captures into a reserve of 8 MiB beyond the
-cap. Captures reuse 64 KiB buffers, so that a save allocates no more memory
-than it holds captured.
+Memory freed after the save point is not captured by a mark: the releaser,
+which decommits freed pages in the background, waits for the copier to capture
+those still pending first, and the copier captures them ahead of the rest. A
+1 GiB `MADV_DONTNEED` while the save copies so costs the save no staging, and
+the memory is returned once the copier has passed it.
+
+All the MemoryFiles of a save share its staging: captured pages are packed into
+64 KiB buffers, reused once written, of which the save holds at most
+`--cow-staging-max` (64 MiB), the copiers' read-ahead included (16 MiB at most,
+or a quarter of the cap). A mark that needs more waits for the copiers, for at
+most `--cow-staging-wait` (10 ms) in all, then captures into a reserve of 8 MiB
+beyond the cap; if that is full too, the save fails
+(`pgalloc.ErrCoWStagingFull`) and the write proceeds. A write never waits for
+the store longer than that; the price is that a single write to more saved
+memory than the cap and the reserve hold, and than the copiers write in the
+wait, fails the save, and the save holds at most 72 MiB of buffers per
+sandbox, plus 12 bytes for each page it saves (its hashes and where each page
+went), 20 with verification, as a save without copy-on-write holds the image's
+hashes.
 
 ### Pages still loading
 
 A save point never waits for pages still being loaded asynchronously after a
 lazy restore: the copier cannot read them, and the pause must not grow with
-the store's latency. A delta reads only its dirty pages, which a write has
-loaded, and refers the others to the layers they come from. If a page that the
-save reads is still loading, the freeze fails (`pgalloc.ErrCoWLoading`) and the
-save is made without copy-on-write, as before; its waits for those pages are
-bounded by `--load-wait` as any save's are. A checkpoint with `--load-wait`
+the store's latency. A delta reads only its dirty pages, and refers the others
+to the layers they come from; its dirty pages have mostly loaded, as a write
+loads a page first, but pages decommitted while loading are dirty and not
+loaded. If a page that the save reads is still loading, the freeze fails
+(`pgalloc.ErrCoWLoading`) and the save is made without copy-on-write, as
+before; its waits for those pages are bounded by `--load-wait` as any save's
+are. A checkpoint with `--load-wait`
 waits for the pages it reads while the sandbox runs, before the save point, so
 that the save point finds none.
+
+### Devices
+
+Devices that write to the sandbox's memory directly, by DMA, bypass the marks:
+the image would hold what they write after the save point. Copy-on-write
+checkpoints are therefore refused with device proxies: `--cow=on` with
+`--nvproxy`, `--tpuproxy` or `--rdmaproxy` is a configuration error, and a
+container whose spec enables a proxy (GPU, TPU, VFIO or RDMA devices) fails
+to start. As a last guard, a save of a sandbox of which memory was ever pinned
+for a device (`mm.MemoryManager.Pin`) is made without copy-on-write
+(`"fallback": "pinned"`).
+
+### Failures
+
+A save that fails after its save point, while its tasks are still paused (its
+state file cannot be written, for example), stops its copiers before it waits
+for its MemoryFiles' save, so that its pause does not last until every page
+would have been written.
 
 ### Releases and their abort
 
@@ -105,22 +142,30 @@ postdates the image; then it kills the sandbox. `runsc checkpoint
 --abort-release` aborts it: asked while its memory is written, the tasks resume
 at once and the rest is written while they run; asked before the save point,
 they resume as soon as it is taken. Either way the sandbox runs on, and the
-image is a live checkpoint's.
+image is a live checkpoint's. The checkpoint's answer says so (`aborted`), and
+`runsc checkpoint` prints it, returns the sandbox to its application CPU limit
+and does not mark it checkpointed. A save/restore socket is told of a release
+as of a save that does not leave the sandbox running, and of its abort by the
+resume that follows, as after a save that does.
 
 ### Verification
 
 `--TESTONLY-cow-verify=hash` hashes every pending page at the save point and
 fails a checkpoint of which a page was written without being captured.
-`--TESTONLY-cow-break` disables the captures of one mark path, as a negative
-control under which verification must fail. The syscall tests have a
-save-resume variant with copy-on-write saves, verified, on systrap and kvm.
+`--TESTONLY-cow-break` disables the captures of one mark path (`mapinternal`,
+`decommit`, `tmpfs`, `iouring` or `fault`; the other paths have no captures,
+and are refused), as a negative control under which verification must fail;
+`--TESTONLY-dirty-tracking-break=arm` disables the arm at the save point, under
+which it must fail too. The syscall tests have a save-resume variant with
+copy-on-write saves, verified, on systrap and kvm.
 
 ## Summary
 
 A checkpoint's summary (`--summary-file`) describes the copy-on-write save under
-`cow`: the pre-arm, the freeze, the copy, the captures, the staging waits and
-peak, and whether a release was aborted; or `"fallback": "loading"` for a save
-made without copy-on-write after all.
+`cow`: the pre-arm, the freeze, the copy, the captures, the staging waits, the
+bytes of buffers and of per-page metadata held, and whether a release was
+aborted; or `"fallback": "loading"` or `"pinned"` for a save made without
+copy-on-write after all.
 
 ## Measurements
 
@@ -150,6 +195,10 @@ resumes its tasks 0.04 to 0.25 ms after the abort is asked.
     the same, at up to 370 MiB of the Sentry's memory per checkpoint.
 -   **Writing through on a full pool**, letting the copier write a waiting
     write's pages first: the capped wait and reserve bound the wait with less
-    machinery.
+    machinery, and a save whose reserve is full fails rather than make the
+    write wait for the store.
+-   **A staging budget per MemoryFile**, each copied after the other: a write
+    to a private MemoryFile waited for the whole application MemoryFile's copy,
+    and the ceiling grew with the number of MemoryFiles.
 -   **userfaultfd write-protection** as the capture source: its marks follow
     the write, too late to copy the page before it.
