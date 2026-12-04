@@ -394,6 +394,17 @@ type cowFile struct {
 	holeCache memmap.FileRange
 	// +checklocks:s.mu
 	seeks uint64
+
+	// skipped holds the pending pages that writes of the path whose
+	// captures TestOnlyDisableCoWCapturePath disabled did not capture, at
+	// most cowSkippedRanges ranges of them, and skippedBytes counts them
+	// all, so that a test can tell that the escapes the save finds are
+	// that path's.
+	//
+	// +checklocks:s.mu
+	skipped []memmap.FileRange
+	// +checklocks:s.mu
+	skippedBytes uint64
 }
 
 // cowCopyStats are the results of a copier.
@@ -556,9 +567,11 @@ func (c *cowFile) freezeLocked(always []memmap.FileRange, savedPages, metadataBy
 	if c.pendingBytes != 0 {
 		c.f.cow.Store(c)
 	}
-	if cowCapturePathEnabled(DirtyMarkIOUring) {
-		for _, fr := range always {
+	for _, fr := range always {
+		if cowCapturePathEnabled(DirtyMarkIOUring) {
 			c.captureLocked(fr, cowCaptureSavePoint)
+		} else {
+			c.skipLocked(fr)
 		}
 	}
 	return nil
@@ -599,6 +612,49 @@ func (c *cowFile) anyPendingLocked(fr memmap.FileRange) bool {
 	return false
 }
 
+// cowSkippedRanges is the most ranges that cowFile.skipped holds.
+const cowSkippedRanges = 1 << 16
+
+// skipLocked records the pending pages of fr, which a write of the path whose
+// captures are disabled does not capture.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) skipLocked(fr memmap.FileRange) {
+	fr.Start = hostarch.PageRoundDown(fr.Start)
+	fr.End = min(hostarch.MustPageRoundUp(fr.End), c.size)
+	for fr.Start < fr.End {
+		r := c.firstPendingLocked(memmap.FileRange{fr.Start, min(fr.End, fr.Start+cowScanWindow)})
+		if r.Length() == 0 {
+			fr.Start = min(fr.End, fr.Start+cowScanWindow)
+			continue
+		}
+		c.skippedBytes += r.Length()
+		if n := len(c.skipped); n != 0 && c.skipped[n-1].End == r.Start {
+			c.skipped[n-1].End = r.End
+		} else if n < cowSkippedRanges {
+			c.skipped = append(c.skipped, r)
+		}
+		fr.Start = r.End
+	}
+}
+
+// skippedLocked returns how many of offs are of pages that skipLocked
+// recorded.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) skippedLocked(offs []uint64) int {
+	n := 0
+	for _, off := range offs {
+		for _, r := range c.skipped {
+			if r.Contains(off) {
+				n++
+				break
+			}
+		}
+	}
+	return n
+}
+
 // unpendLocked makes the pages of fr, which are all pending, captured.
 //
 // +checklocks:c.s.mu
@@ -636,11 +692,15 @@ const (
 // made by path p.
 func (f *MemoryFile) cowBeforeWrite(p DirtyMarkPath, fr memmap.FileRange) {
 	c := f.cow.Load()
-	if c == nil || !cowCapturePathEnabled(p) {
+	if c == nil {
 		return
 	}
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
+	if !cowCapturePathEnabled(p) {
+		c.skipLocked(fr)
+		return
+	}
 	c.captureLocked(fr, cowCaptureMark)
 }
 
@@ -651,11 +711,15 @@ func (f *MemoryFile) cowBeforeWrite(p DirtyMarkPath, fr memmap.FileRange) {
 // no lock that writers need.
 func (f *MemoryFile) cowBeforeRelease(fr memmap.FileRange) {
 	c := f.cow.Load()
-	if c == nil || !cowCapturePathEnabled(DirtyMarkDecommit) {
+	if c == nil {
 		return
 	}
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
+	if !cowCapturePathEnabled(DirtyMarkDecommit) {
+		c.skipLocked(fr)
+		return
+	}
 	fr.End = min(fr.End, c.size)
 	if fr.Start >= fr.End || c.firstPendingLocked(fr).Length() == 0 {
 		return
@@ -1054,11 +1118,16 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 	c.s.mu.Lock()
 	escapes := st.escapes + uint64(len(c.holeEscapes))
 	firstEscapes := append(slices.Clone(c.holeEscapes), st.firstEscapes...)
+	firstEscapes = firstEscapes[:min(len(firstEscapes), maxDirtyEscapesReported)]
 	zeroBytes := st.zeroBytes + c.holeBytes
+	skippedBytes, skippedEscapes := c.skippedBytes, c.skippedLocked(firstEscapes)
 	c.s.mu.Unlock()
 	if escapes != 0 {
-		firstEscapes = firstEscapes[:min(len(firstEscapes), maxDirtyEscapesReported)]
-		log.Warningf("MemoryFile(%p): copy-on-write save: %d pages written without being captured, starting at %#x", f, escapes, firstEscapes)
+		var skipped string
+		if DirtyMarkPath(disabledCoWCapturePath.Load()) != DirtyMarkNone {
+			skipped = fmt.Sprintf("; the path whose captures are disabled skipped %d pending pages, which hold %d of the first %d", skippedBytes/hostarch.PageSize, skippedEscapes, len(firstEscapes))
+		}
+		log.Warningf("MemoryFile(%p): copy-on-write save: %d pages written without being captured, starting at %#x%s", f, escapes, firstEscapes, skipped)
 		return fmt.Errorf("copy-on-write save of MemoryFile %p: %d %w", f, escapes, ErrCoWEscapes)
 	}
 
