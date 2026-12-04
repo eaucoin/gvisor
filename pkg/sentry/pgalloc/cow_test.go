@@ -526,6 +526,62 @@ func TestCoWSaveStagingFullRelease(t *testing.T) {
 	checkContents(t, loadTestImage(t, ti), tf.fr, want)
 }
 
+// TestCoWSaveRecyclesOnlyCapturedPages checks that pages freed after the save
+// point that are still to be copied are not recycled for a new allocation
+// while the save copies, which would capture them, but that pages that are
+// not, as pages allocated after the save point, are.
+func TestCoWSaveRecyclesOnlyCapturedPages(t *testing.T) {
+	tf := newCoWTestFile(t, 64)
+	_, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, CopyDelay: time.Hour})
+	defer s.Cancel(errors.New("test"))
+	// The releaser takes the first pages freed, and waits for the copier,
+	// which never runs: the pages freed next stay waste, recyclable.
+	tf.f.DecRef(pageRange(tf.fr, 0, 8))
+	time.Sleep(50 * time.Millisecond)
+	// Pages allocated after the save point, never pending.
+	fresh := allocate(t, tf.f, 8*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	pending := pageRange(tf.fr, 16, 8)
+	tf.f.DecRef(pending)
+	tf.f.DecRef(fresh)
+	got := allocate(t, tf.f, 8*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	defer tf.f.DecRef(got)
+	if got != fresh {
+		t.Errorf("allocated %v, want the waste pages allocated after the save point %v recycled (not the pending %v)", got, fresh, pending)
+	}
+	if _, markBytes, _, _, _ := stagingOf(s); markBytes != 0 {
+		t.Errorf("writes captured %d bytes, want 0", markBytes)
+	}
+}
+
+// TestCoWSaveRecyclesPastManyPendingRanges checks that, with more waste ranges
+// still to be captured than an allocation looks at, pages allocated and freed
+// after the save point are recycled rather than allocated fresh again, so that
+// the file does not grow with every allocation freed.
+func TestCoWSaveRecyclesPastManyPendingRanges(t *testing.T) {
+	const pending = cowRecycleGaps + 1
+	tf := newCoWTestFile(t, 2*pending+16)
+	_, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour, CopyDelay: time.Hour})
+	defer s.Cancel(errors.New("test"))
+	// The releaser takes the first pages freed, and waits for the copier,
+	// which never runs: the pages freed next stay waste, recyclable.
+	tf.f.DecRef(pageRange(tf.fr, 0, 8))
+	time.Sleep(50 * time.Millisecond)
+	// Pending waste ranges of one page each, apart.
+	for i := uint64(0); i < pending; i++ {
+		tf.f.DecRef(pageRange(tf.fr, 16+2*i, 1))
+	}
+	first := allocate(t, tf.f, page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	tf.f.DecRef(first)
+	again := allocate(t, tf.f, page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+	defer tf.f.DecRef(again)
+	if again != first {
+		t.Errorf("allocated %v after freeing %v: want it recycled, not fresh pages", again, first)
+	}
+	if !tf.fr.IsSupersetOf(first) {
+		t.Errorf("allocated fresh pages %v with %d waste ranges to recycle in %v", first, pending, tf.fr)
+	}
+}
+
 // TestCoWSaveDoesNotRecycleFreedPages checks that pages freed after the save
 // point, still to be copied, are not recycled for a new allocation while the
 // save copies, which would capture them, but fresh pages are allocated.
