@@ -96,10 +96,13 @@ type CoW struct {
 
 	// PreArm is how long the write-protection of memory took while the
 	// sandbox ran, before the pause, in PreArmSteps steps, the longest of
-	// which took PreArmLongestStep.
+	// which held a memory manager's locks for PreArmLongestStep, a fault's
+	// longest wait for it; PreArmLockWait is how long the steps waited for
+	// those locks in all, as faults held them.
 	PreArm            Duration `json:"pre_arm_ms"`
 	PreArmSteps       int      `json:"pre_arm_steps"`
 	PreArmLongestStep Duration `json:"pre_arm_longest_step_ms"`
+	PreArmLockWait    Duration `json:"pre_arm_lock_wait_ms"`
 
 	// Freeze is how long the save point took, in the pause, to freeze the
 	// memory files and write-protect the memory written since the pre-arm.

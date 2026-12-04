@@ -285,8 +285,9 @@ func (k *Kernel) CoWSaveApplies(resume bool, pagesMetadata io.WriteCloser, pages
 // save saves tracked, and arms write protection in every MemoryManager it
 // reaches, in steps, so that the arm at the save point covers only the memory
 // first written since. Completeness rests on that arm, not on this one. It
-// returns the number of steps of the arm, and the longest.
-func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest time.Duration) {
+// returns the number of steps of the arm, the longest that a step held a
+// MemoryManager's locks, and how long the steps waited for them in all.
+func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited time.Duration) {
 	start := time.Now()
 	k.mf.EnableDirtyTracking()
 	for _, mf := range k.privateMemoryFiles(ctx) {
@@ -294,13 +295,14 @@ func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest time.Dur
 	}
 	for _, s := range k.dirty.Sources {
 		if wp, ok := s.(*WriteProtectDirtySource); ok {
-			n, wpSteps, wpLongest := wp.preArm(ctx)
+			n, wpSteps, wpLongest, wpWaited := wp.preArm(ctx)
 			steps += wpSteps
 			longest = max(longest, wpLongest)
-			log.Infof("Copy-on-write save: pre-armed %d MemoryManagers in %v, in %d steps, the longest %v", n, time.Since(start), wpSteps, wpLongest)
+			waited += wpWaited
+			log.Infof("Copy-on-write save: pre-armed %d MemoryManagers in %v, in %d steps, the longest holding their locks %v, waiting %v for them in all", n, time.Since(start), wpSteps, wpLongest, wpWaited)
 		}
 	}
-	return steps, longest
+	return steps, longest, waited
 }
 
 // beginCoWSave starts a copy-on-write save at its save point, after beginSave
