@@ -1160,6 +1160,12 @@ TEST(PidfdTest, PidfdThreadTracedLeaderNotification) {
     }
   }
 
+  // The leader exits as soon as it has created its subthread, and attaching
+  // to an exited leader fails: the test attaches first. A save between them,
+  // which waits for the one before to have written its memory, could let it
+  // exit first.
+  DisableSave ds;
+
   int pipe_fds[2];
   ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
   FileDescriptor read_pipe(pipe_fds[0]);
