@@ -26,6 +26,7 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -516,6 +517,48 @@ func TestMarkCreated(t *testing.T) {
 				if *got.Quota != *limits.App.Quota || *got.Period != *limits.App.Period {
 					t.Errorf("MarkCreated() applied CPU limit %d/%d, want %d/%d", *got.Quota, *got.Period, *limits.App.Quota, *limits.App.Period)
 				}
+			}
+		})
+	}
+}
+
+// TestEndCheckpoint checks that a checkpoint that leaves the sandbox running,
+// as one with Resume does and one whose copy-on-write release was aborted
+// does, returns the sandbox to its application CPU limit, and that one whose
+// release was aborted leaves the sandbox not checkpointed and says so.
+func TestEndCheckpoint(t *testing.T) {
+	limits := &CPULimits{
+		App:       specs.LinuxCPU{Quota: new(int64(25000)), Period: new(uint64(100000))},
+		Creation:  specs.LinuxCPU{Quota: new(int64(-1)), Period: new(uint64(100000))},
+		Lifecycle: specs.LinuxCPU{Quota: new(int64(100000)), Period: new(uint64(100000))},
+	}
+	for _, tc := range []struct {
+		name             string
+		resume           bool
+		aborted          bool
+		wantCheckpointed bool
+		wantApp          bool
+	}{
+		{name: "release", wantCheckpointed: true},
+		{name: "leave-running", resume: true, wantCheckpointed: true, wantApp: true},
+		{name: "release-aborted", aborted: true, wantApp: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cg := &fakeCgroup{}
+			s := &Sandbox{CgroupJSON: cgroup.CgroupJSON{Cgroup: cg}, CPULimits: limits}
+			aborted := !tc.aborted
+			if err := s.endCheckpoint("c", CheckpointOpts{Resume: tc.resume, Aborted: &aborted}, &controlapi.SaveReply{Aborted: tc.aborted}); err != nil {
+				t.Fatalf("endCheckpoint() failed: %v", err)
+			}
+			if aborted != tc.aborted {
+				t.Errorf("Aborted = %t, want %t", aborted, tc.aborted)
+			}
+			if s.Checkpointed != tc.wantCheckpointed {
+				t.Errorf("Checkpointed = %t, want %t", s.Checkpointed, tc.wantCheckpointed)
+			}
+			applied := len(cg.updates) == 1 && *cg.updates[0].Quota == *limits.App.Quota
+			if applied != tc.wantApp || len(cg.updates) > 1 {
+				t.Errorf("applied CPU limits %v, want the application's applied: %t", cg.updates, tc.wantApp)
 			}
 		})
 	}
