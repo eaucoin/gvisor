@@ -376,9 +376,12 @@ type cowFile struct {
 
 	// dataCache and holeCache are the last data range and hole of the
 	// backing file that trimHoleLocked found, so that it seeks once for
-	// each rather than for each piece it is asked about: a pending page is
-	// data, or a hole, as it was at the save point, since a write or a
-	// punch captures it first. seeks counts its seeks, for tests.
+	// each rather than for each piece it is asked about. The cache may be
+	// stale, but never so as to lose a page: a pending page that it
+	// answers as a hole is still zero, since only a write or a punch,
+	// which capture it first, can make it otherwise (a read fault or a
+	// huge page may make it zero data), and one that it answers as data is
+	// read, whatever it has become. seeks counts its seeks, for tests.
 	//
 	// +checklocks:s.mu
 	dataCache memmap.FileRange
