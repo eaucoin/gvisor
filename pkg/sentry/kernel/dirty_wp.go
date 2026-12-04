@@ -78,8 +78,9 @@ const preArmStep = 64 << 20
 // under its own locks, preArmStep bytes at a time, and without pausing the
 // kernel. MemoryManagers that it does not reach, such as those of tasks in the
 // middle of execve, are armed by the next Arm. It returns how many it armed,
-// in how many steps, and the longest step.
-func (s *WriteProtectDirtySource) preArm(ctx context.Context) (n, steps int, longest time.Duration) {
+// in how many steps, the longest that a step held a MemoryManager's locks,
+// and how long the steps waited for them in all.
+func (s *WriteProtectDirtySource) preArm(ctx context.Context) (n, steps int, longest, waited time.Duration) {
 	seen := make(map[*mm.MemoryManager]struct{})
 	var mms []*mm.MemoryManager
 	s.k.tasks.mu.RLock()
@@ -98,12 +99,13 @@ func (s *WriteProtectDirtySource) preArm(ctx context.Context) (n, steps int, lon
 	}
 	s.k.tasks.mu.RUnlock()
 	for _, m := range mms {
-		mSteps, mLongest := m.ArmDirtyTrackingInSteps(s.unit, preArmStep)
+		mSteps, mLongest, mWaited := m.ArmDirtyTrackingInSteps(s.unit, preArmStep)
 		steps += mSteps
 		longest = max(longest, mLongest)
+		waited += mWaited
 		m.DecUsers(ctx)
 	}
-	return len(mms), steps, longest
+	return len(mms), steps, longest, waited
 }
 
 // Harvest implements DirtySource.Harvest. First writes are recorded when they

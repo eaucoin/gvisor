@@ -243,7 +243,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// Arm write protection while tasks run, so that the arm at the save
 		// point covers only what they write first from now on.
 		preArmStart := time.Now()
-		preArmSteps, preArmLongest := k.PreArmCoWSave(ctx)
+		preArmSteps, preArmLongest, preArmWaited := k.PreArmCoWSave(ctx)
 		preArm := time.Since(preArmStart)
 		// Kernel.SaveTo describes the copy-on-write save, if it is one.
 		defer func() {
@@ -251,6 +251,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 				c.PreArm = summary.Duration(preArm)
 				c.PreArmSteps = preArmSteps
 				c.PreArmLongestStep = summary.Duration(preArmLongest)
+				c.PreArmLockWait = summary.Duration(preArmWaited)
 			}
 		}()
 	}
