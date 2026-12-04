@@ -61,13 +61,19 @@ func (mm *MemoryManager) ArmDirtyTracking(unit uint64) {
 	mm.armDirtyTrackingLocked(unit, 0, ^uint64(0))
 }
 
+// dirtyArmStepPMAs is the most pmas that a step of ArmDirtyTrackingInSteps
+// visits, whether it arms them or finds them armed, so that the time it holds
+// mm's locks is bounded however fragmented mm is.
+const dirtyArmStepPMAs = 256
+
 // ArmDirtyTrackingInSteps arms mm as ArmDirtyTracking does, but while its
 // tasks run: in steps, each of which holds mm's locks while it arms at most
-// step bytes of pmas (or one huge page, if step is smaller), splitting larger
-// pmas, so that a task of mm that faults waits for one step rather than for
-// the whole arm. It returns the number of steps, the longest that one held the
-// locks, which a faulting task may have waited for, and how long the steps
-// waited for the locks in all, as faulting tasks held them.
+// step bytes of pmas (or up to the next huge page boundary, if step is
+// smaller), splitting larger pmas at huge page boundaries, and visits at most
+// dirtyArmStepPMAs pmas, so that a task of mm that faults waits for one step
+// rather than for the whole arm. It returns the number of steps, the longest
+// that one held the locks, which a faulting task may have waited for, and how
+// long the steps waited for the locks in all, as faulting tasks held them.
 //
 // Units that tasks write between steps are disarmed by their faults, as after
 // any arm, and pmas that tasks create behind a step are armed as they are
@@ -105,9 +111,10 @@ func checkDirtyTrackingUnit(unit uint64) {
 }
 
 // armDirtyTrackingLocked arms the pmas of mm from addr on, until it has armed
-// limit bytes of them, splitting a pma that would take it beyond in whole huge
-// pages, unless limit is the largest uint64. If pmas are left beyond, it
-// returns the address of the first and true.
+// limit bytes of them, splitting a pma that would take it beyond at a huge
+// page boundary, or has visited dirtyArmStepPMAs pmas, unless limit is the
+// largest uint64. If pmas are left beyond, it returns the address of the
+// first and true.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked for reading.
@@ -131,16 +138,24 @@ func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr,
 		vseg    = mm.vmas.LowerBoundSegment(addr)
 		pseg    = mm.pmas.LowerBoundSegment(addr)
 		armed   uint64
+		visited int
+		stepped = limit != ^uint64(0)
 	)
-	for ; pseg.Ok() && armed < limit; pseg = pseg.NextSegment() {
+	for ; pseg.Ok() && armed < limit && (!stepped || visited < dirtyArmStepPMAs); pseg = pseg.NextSegment() {
+		visited++
 		if pma := pseg.ValuePtr(); pma.dirtyArmed || !pma.dirtyTracked() {
 			continue
 		}
-		if left := limit - armed; limit != ^uint64(0) && uint64(pseg.Range().Length()) > left {
-			// Arm what is left of the step of a larger pma, in whole huge
-			// pages, and the rest of it in the steps that follow.
-			if n := max(hostarch.Addr(left)&^(hostarch.HugePageSize-1), hostarch.HugePageSize); n < pseg.Range().Length() {
-				pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{Start: pseg.Start(), End: pseg.Start() + n})
+		if left := limit - armed; stepped && uint64(pseg.Range().Length()) > left {
+			// Arm what is left of the step of a larger pma, up to a huge
+			// page boundary (the first after its start at least), and the
+			// rest of it in the steps that follow.
+			end := (pseg.Start() + hostarch.Addr(left)).HugeRoundDown()
+			if end <= pseg.Start() {
+				end, _ = (pseg.Start() + 1).HugeRoundUp()
+			}
+			if end > pseg.Start() && end < pseg.End() {
+				pseg = mm.pmas.Isolate(pseg, hostarch.AddrRange{Start: pseg.Start(), End: end})
 			}
 		}
 		pma := pseg.ValuePtr()
