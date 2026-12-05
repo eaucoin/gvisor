@@ -2277,6 +2277,12 @@ func (s *Sandbox) Checkpoint(conf *config.Config, cid string, imagePath string, 
 // then failed: the sandbox runs on, without an image.
 var ErrAbortedReleaseFailed = errors.New("the release was aborted and the container runs on, but its image failed")
 
+// ErrAbortedSandboxStopped fails a checkpoint that was a copy-on-write release
+// that was aborted, but whose sandbox could not be returned to its application
+// CPU limit, and was stopped (DestroyOverCPULimit): the container does not run
+// on. Its image is written unless the error is also ErrAbortedReleaseFailed.
+var ErrAbortedSandboxStopped = errors.New("the release was aborted, but the container was stopped: its CPU limit could not be restored")
+
 // endCheckpoint completes a checkpoint of container cid that the sandbox
 // answered with reply. A checkpoint that leaves the sandbox running, as one
 // with opts.Resume does and one whose copy-on-write release was aborted does,
@@ -2293,7 +2299,7 @@ func (s *Sandbox) endCheckpoint(cid string, opts CheckpointOpts, reply *controla
 		// The sandbox runs on, without an image.
 		err := fmt.Errorf("checkpointing container %q: %w: %s", cid, ErrAbortedReleaseFailed, reply.AbortedSaveError)
 		if cpuErr := s.applyAppCPULimit(cpuPhaseLifecycle); cpuErr != nil {
-			return errors.Join(err, cpuErr)
+			return errors.Join(err, fmt.Errorf("%w: %w", ErrAbortedSandboxStopped, cpuErr))
 		}
 		return err
 	}
@@ -2303,14 +2309,23 @@ func (s *Sandbox) endCheckpoint(cid string, opts CheckpointOpts, reply *controla
 			*opts.Summary = *reply.Summary
 		case reply.Aborted:
 			// The image is written and the container runs on, which is
-			// what the caller must hear; the summary is only missing.
+			// what the caller must hear; the summary says only that.
 			log.Warningf("Checkpointing container %q: the sandbox did not answer with the save's summary", cid)
+			*opts.Summary = summary.Checkpoint{
+				Schema: summary.Schema,
+				CoW:    &summary.CoW{Release: &summary.CoWRelease{Aborted: true}},
+			}
 		default:
 			return fmt.Errorf("checkpointing container %q: the sandbox did not answer with the save's summary", cid)
 		}
 	}
 	if opts.Resume || reply.Aborted {
-		return s.applyAppCPULimit(cpuPhaseLifecycle)
+		if err := s.applyAppCPULimit(cpuPhaseLifecycle); err != nil {
+			if reply.Aborted {
+				return fmt.Errorf("checkpointing container %q: %w: %w", cid, ErrAbortedSandboxStopped, err)
+			}
+			return err
+		}
 	}
 	return nil
 }
