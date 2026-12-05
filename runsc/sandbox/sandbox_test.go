@@ -183,11 +183,12 @@ type fakeCgroup struct {
 	quotaReads   int
 	periodReads  int
 	updates      []specs.LinuxCPU
+	updateErr    error
 }
 
 func (f *fakeCgroup) Update(res *specs.LinuxResources) error {
 	f.updates = append(f.updates, *res.CPU)
-	return nil
+	return f.updateErr
 }
 
 func (f *fakeCgroup) NumCPU() (int, error) {
@@ -539,18 +540,26 @@ func TestEndCheckpoint(t *testing.T) {
 		aborted bool
 		saveErr string
 		// summary asks for the save's summary, which the reply lacks.
-		summary          bool
+		summary bool
+		// cpuErr fails the application CPU limit, which stops the sandbox.
+		cpuErr           bool
+		wantErrs         []error
 		wantCheckpointed bool
 		wantApp          bool
 	}{
 		{name: "release", wantCheckpointed: true},
 		{name: "leave-running", resume: true, wantCheckpointed: true, wantApp: true},
 		{name: "release-aborted", aborted: true, wantApp: true},
-		{name: "release-aborted-failed", aborted: true, saveErr: "copy failed", wantApp: true},
+		{name: "release-aborted-failed", aborted: true, saveErr: "copy failed", wantErrs: []error{ErrAbortedReleaseFailed}, wantApp: true},
 		{name: "release-aborted-without-summary", aborted: true, summary: true, wantApp: true},
+		{name: "release-aborted-cpu-limit-failed", aborted: true, cpuErr: true, wantErrs: []error{ErrAbortedSandboxStopped}, wantApp: true},
+		{name: "release-aborted-failed-cpu-limit-failed", aborted: true, saveErr: "copy failed", cpuErr: true, wantErrs: []error{ErrAbortedReleaseFailed, ErrAbortedSandboxStopped}, wantApp: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cg := &fakeCgroup{}
+			if tc.cpuErr {
+				cg.updateErr = errors.New("cgroup gone")
+			}
 			s := &Sandbox{CgroupJSON: cgroup.CgroupJSON{Cgroup: cg}, CPULimits: limits}
 			aborted := !tc.aborted
 			opts := CheckpointOpts{Resume: tc.resume, Aborted: &aborted}
@@ -558,11 +567,19 @@ func TestEndCheckpoint(t *testing.T) {
 				opts.Summary = &summary.Checkpoint{}
 			}
 			err := s.endCheckpoint("c", opts, &controlapi.SaveReply{Aborted: tc.aborted, AbortedSaveError: tc.saveErr})
-			if tc.saveErr == "" && err != nil {
+			if len(tc.wantErrs) == 0 && err != nil {
 				t.Fatalf("endCheckpoint() failed: %v", err)
 			}
-			if tc.saveErr != "" && !errors.Is(err, ErrAbortedReleaseFailed) {
-				t.Errorf("endCheckpoint() = %v, want ErrAbortedReleaseFailed", err)
+			for _, want := range tc.wantErrs {
+				if !errors.Is(err, want) {
+					t.Errorf("endCheckpoint() = %v, want %v", err, want)
+				}
+			}
+			if !tc.cpuErr && errors.Is(err, ErrAbortedSandboxStopped) {
+				t.Errorf("endCheckpoint() = %v, want no ErrAbortedSandboxStopped", err)
+			}
+			if tc.summary && (opts.Summary.Schema != summary.Schema || opts.Summary.CoW == nil || opts.Summary.CoW.Release == nil || !opts.Summary.CoW.Release.Aborted) {
+				t.Errorf("summary %+v, want schema %d and an aborted release", opts.Summary, summary.Schema)
 			}
 			if aborted != tc.aborted {
 				t.Errorf("Aborted = %t, want %t", aborted, tc.aborted)
