@@ -17,6 +17,7 @@ package cmd
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -90,7 +91,7 @@ func (*Checkpoint) Usage() string {
 func (c *Checkpoint) SetFlags(f *flag.FlagSet) {
 	f.StringVar(&c.imagePath, "image-path", "", "directory path to saved container image")
 	f.BoolVar(&c.leaveRunning, "leave-running", false, "restart the container after checkpointing")
-	f.BoolVar(&c.abortRelease, "abort-release", false, "checkpoint nothing, but abort the container's checkpoint under way without --leave-running, if it is copy-on-write (--cow=on) and its memory is not written yet: its processes resume once its save point is taken, and the container runs on, as after a checkpoint with --leave-running, whose image the checkpoint writes. The aborted checkpoint exits with status 3, or 4 if its image then failed")
+	f.BoolVar(&c.abortRelease, "abort-release", false, "checkpoint nothing, but abort the container's checkpoint under way without --leave-running, if it is copy-on-write (--cow=on) and its memory is not written yet: its processes resume once its save point is taken, and the container runs on, as after a checkpoint with --leave-running, whose image the checkpoint writes. The aborted checkpoint exits with status 3, or 4 if its image then failed, or 5 if its image is written but the container could not be returned to its CPU limit and was stopped")
 	f.Var(newCheckpointCompressionValue(statefile.CompressionLevelDefault, &c.compression), "compression", "compress checkpoint image on disk. Values: none|flate-best-speed.")
 	f.BoolVar(&c.excludeCommittedZeroPages, "exclude-committed-zero-pages", true, "exclude committed zero-filled pages from checkpoint")
 	f.BoolVar(&c.direct, "direct", false, "use O_DIRECT for writing checkpoint pages file")
@@ -203,13 +204,22 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 
 	var aborted bool
 	opts.Aborted = &aborted
+	status := subcommands.ExitSuccess
 	if err := cont.Checkpoint(conf, c.imagePath, opts); err != nil {
-		if aborted {
+		if !aborted {
+			util.Fatalf("checkpoint failed: %v", err)
+		}
+		switch status = abortedCheckpointStatus(err); status {
+		case ExitReleaseAbortedSandboxStopped:
+			// The image is written, but the container does not run on.
+			util.Errorf("checkpoint written; its release was aborted, but the container was then stopped: %v", err)
+		case ExitReleaseAbortedImageFailed:
 			// The container runs on, without an image.
 			util.Errorf("checkpoint failed, but its release was aborted: the container runs on: %v", err)
-			return exitWith(args, ExitReleaseAbortedImageFailed)
+			return exitWith(args, status)
+		default:
+			util.Fatalf("checkpoint failed, and the container was stopped: %v", err)
 		}
-		util.Fatalf("checkpoint failed: %v", err)
 	}
 
 	if c.summaryFile != "" {
@@ -221,6 +231,9 @@ func (c *Checkpoint) Execute(_ context.Context, f *flag.FlagSet, args ...any) su
 			// what the exit status says.
 			util.Errorf("checkpoint succeeded, but writing its summary failed: %v", err)
 		}
+	}
+	if status != subcommands.ExitSuccess {
+		return exitWith(args, status)
 	}
 	if aborted {
 		// The image is written, but the container was not released.
@@ -240,14 +253,37 @@ func exitWith(args []any, status subcommands.ExitStatus) subcommands.ExitStatus 
 }
 
 // The exit statuses of a checkpoint without --leave-running that was a
-// copy-on-write release, aborted (--abort-release): the container runs on.
+// copy-on-write release, aborted (--abort-release): the container runs on,
+// but for ExitReleaseAbortedSandboxStopped.
 const (
 	// ExitReleaseAborted: the checkpoint's image is written.
 	ExitReleaseAborted subcommands.ExitStatus = 3
 
 	// ExitReleaseAbortedImageFailed: the checkpoint's image failed.
 	ExitReleaseAbortedImageFailed subcommands.ExitStatus = 4
+
+	// ExitReleaseAbortedSandboxStopped: the checkpoint's image is written,
+	// but the container could not be returned to its CPU limit, and was
+	// stopped: it does not run on, unlike with the other two.
+	ExitReleaseAbortedSandboxStopped subcommands.ExitStatus = 5
 )
+
+// abortedCheckpointStatus returns the exit status of a checkpoint whose release
+// was aborted, and which then failed with err: ExitReleaseAbortedImageFailed
+// if the container runs on without an image, ExitReleaseAbortedSandboxStopped
+// if its image is written but the container was stopped, and ExitFailure if
+// the image failed and the container was stopped, as a failed release.
+func abortedCheckpointStatus(err error) subcommands.ExitStatus {
+	stopped := errors.Is(err, sandbox.ErrAbortedSandboxStopped)
+	switch {
+	case stopped && errors.Is(err, sandbox.ErrAbortedReleaseFailed):
+		return subcommands.ExitFailure
+	case stopped:
+		return ExitReleaseAbortedSandboxStopped
+	default:
+		return ExitReleaseAbortedImageFailed
+	}
+}
 
 // writeCheckpointSummary completes sum, the summary of a checkpoint to
 // imagePath, with the description of the image, and writes it to path
