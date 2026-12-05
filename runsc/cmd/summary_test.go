@@ -17,18 +17,21 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 
+	"github.com/google/subcommands"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/sandbox"
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
@@ -244,4 +247,26 @@ func containsFile(files []summary.File, name string, size int64) bool {
 		}
 	}
 	return false
+}
+
+// TestAbortedCheckpointStatus checks the exit status of a checkpoint whose
+// release was aborted and which then failed: the container stopped with its
+// image written is told apart from the container running on without one, and
+// a container stopped without an image is a failed checkpoint.
+func TestAbortedCheckpointStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want subcommands.ExitStatus
+	}{
+		{name: "image failed", err: fmt.Errorf("c: %w: copy", sandbox.ErrAbortedReleaseFailed), want: ExitReleaseAbortedImageFailed},
+		{name: "stopped", err: fmt.Errorf("c: %w: cgroup", sandbox.ErrAbortedSandboxStopped), want: ExitReleaseAbortedSandboxStopped},
+		{name: "image failed and stopped", err: errors.Join(fmt.Errorf("c: %w", sandbox.ErrAbortedReleaseFailed), sandbox.ErrAbortedSandboxStopped), want: subcommands.ExitFailure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := abortedCheckpointStatus(tc.err); got != tc.want {
+				t.Errorf("abortedCheckpointStatus(%v) = %d, want %d", tc.err, got, tc.want)
+			}
+		})
+	}
 }
