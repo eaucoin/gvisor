@@ -174,7 +174,11 @@ a live one, which a write that finds its staging full fails rather than
 waits for. The checkpoint's answer says so (`aborted`, with the image's error
 if its writing then fails), and `runsc checkpoint` prints it and exits with
 status 3, or 4 if the image failed; it returns the sandbox to its application
-CPU limit and does not mark it checkpointed. The sandbox never looks dead while it runs.
+CPU limit and does not mark it checkpointed. If that limit cannot be restored,
+runsc stops the sandbox, as it does whenever it cannot keep one within its
+limit, and exits with status 5 if the image is written; the summary of an
+aborted release says `aborted` even if the sandbox could not send its own. The
+sandbox never looks dead while it runs, nor alive once stopped.
 
 A save/restore socket is told of a release as of a save that does not leave
 the sandbox running. It is told to resume as the tasks resume: at the save
