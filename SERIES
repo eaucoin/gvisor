@@ -67,3 +67,7 @@ series/39-pages-cache on series/38-working-set-after-save
 series/40-restore-reads-by-url on series/39-pages-cache
 # A save/restore socket in the sandbox can be asked instead of a binary run, and a resume can say why (--save-restore-exec-socket, --save-restore-exec-save-timeout, runsc resume --save-restore-reason; control, kernel, runsc).
 series/41-save-restore-socket on series/40-restore-reads-by-url
+# A save over the save/restore socket can have the sandbox's filesystems synced once the socket has answered, and a save/restore binary that fails says why (runsc checkpoint --save-restore-exec-sync; control, runsc).
+series/42-save-restore-sync on series/41-save-restore-socket
+# Checkpoints can be copy-on-write: the sandbox is paused only while their save point is taken, and its memory is written as it runs; a checkpoint that ends the sandbox can be aborted (--cow, runsc checkpoint --abort-release; pgalloc, mm, kernel, state, control, runsc).
+series/43-cow-saves on series/42-save-restore-sync
