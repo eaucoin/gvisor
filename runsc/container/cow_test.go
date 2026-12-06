@@ -132,6 +132,40 @@ func (w *abwriter) gap() time.Duration {
 	return time.Duration(n) * time.Microsecond
 }
 
+// hugeCaptures returns true if the sandboxes of conf back application memory
+// with huge pages, as the loader decides from the host's transparent huge
+// page settings (boot.createMemoryFile): a copy-on-write save then captures
+// 2 MiB at each first write, and a writer that outpaces the store can fill
+// the staging and its reserve.
+func hugeCaptures(t *testing.T, conf *config.Config) bool {
+	t.Helper()
+	if !conf.AppHugePages {
+		return false
+	}
+	selected := func(name string) string {
+		data, err := os.ReadFile(filepath.Join("/sys/kernel/mm/transparent_hugepage", name))
+		if err != nil {
+			return ""
+		}
+		_, after, ok := strings.Cut(string(data), "[")
+		if !ok {
+			return ""
+		}
+		value, _, _ := strings.Cut(after, "]")
+		return value
+	}
+	switch selected("shmem_enabled") {
+	case "always", "within_size", "force":
+		return true
+	case "advise":
+		switch selected("defrag") {
+		case "always", "defer", "never":
+			return true
+		}
+	}
+	return false
+}
+
 // cowABDeltas is the number of deltas that TestCheckpointCoWAB takes of each
 // writer after its whole image, each of the one before.
 const cowABDeltas = 5
@@ -146,9 +180,11 @@ type cowABSample struct {
 }
 
 // cowABArm collects the samples of one arm of TestCheckpointCoWAB: the whole
-// checkpoints, and the deltas.
+// checkpoints, and the deltas; and whether a checkpoint failed on its staging
+// (stagingFull), which ends the arm.
 type cowABArm struct {
 	whole, deltas []cowABSample
+	stagingFull   bool
 }
 
 // percentile returns the p-th percentile of ds, by nearest rank.
@@ -200,7 +236,13 @@ func describeCoWAB(samples []cowABSample) string {
 // and the pause that the sandbox reports, are summed up per arm beside those
 // of checkpoints that are not copy-on-write, which write their pages in the
 // pause, in a few lines at the end: the sandboxes' own logs are kept quiet,
-// so that the test's output stays small enough to be shown.
+// so that the test's output stays small enough to be shown. Where application
+// memory is backed by huge pages (hugeCaptures), a copy-on-write checkpoint
+// whose writer outpaces its store may fail on its staging, as a live save
+// may, and the next one saves what it would have: that ends its arm, which
+// says so, and an arm whose first checkpoint failed so checks the writer
+// running on instead, its memory intact; the arms ended so are counted.
+// Elsewhere every checkpoint must succeed.
 func TestCheckpointCoWAB(t *testing.T) {
 	log.SetLevel(log.Info)
 	defer log.SetLevel(log.Debug)
@@ -211,10 +253,18 @@ func TestCheckpointCoWAB(t *testing.T) {
 	)
 	t.Cleanup(func() {
 		slices.Sort(keys)
+		endedAtWhole := 0
 		for _, k := range keys {
+			if arms[k].stagingFull && len(arms[k].whole) == 0 {
+				endedAtWhole++
+			}
 			t.Logf("%s whole: %s", k, describeCoWAB(arms[k].whole))
 			t.Logf("%s deltas: %s", k, describeCoWAB(arms[k].deltas))
+			if arms[k].stagingFull {
+				t.Logf("%s: a checkpoint failed on its staging, which ended the arm", k)
+			}
 		}
+		t.Logf("%d of %d arms ended at their first checkpoint, which failed on its staging", endedAtWhole, len(keys))
 	})
 	for name, v := range cowVariants(t) {
 		rates := []int{1, 10, 50, 200}
@@ -237,30 +287,58 @@ func TestCheckpointCoWAB(t *testing.T) {
 						w := startABWriter(t, c, v.writerArgs(nil, "64", fmt.Sprint(rateMiB))...)
 						w.gap()
 						var arm cowABArm
-						take := func(parent string) (string, cowABSample) {
+						// A live copy-on-write save that captures
+						// huge pages, whose writer outpaces its store,
+						// may fill its staging and its reserve, and
+						// fail (pgalloc.ErrCoWStagingFull): the next
+						// one saves what it would have. That ends the
+						// arm, whose checkpoints so far are still
+						// checked.
+						outpaced := cow && store.rate != 0 && uint64(rateMiB)<<20 > store.rate && hugeCaptures(t, c)
+						take := func(parent string) (string, cowABSample, bool) {
 							t.Helper()
 							var sum summary.Checkpoint
 							image, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: parent, Summary: &sum})
 							if err != nil {
+								if outpaced && strings.Contains(err.Error(), pgalloc.ErrCoWStagingFull.Error()) {
+									t.Logf("checkpoint (parent %q) failed on its staging, its writer outpacing its store: %v", parent, err)
+									arm.stagingFull = true
+									return "", cowABSample{}, false
+								}
 								t.Fatalf("error checkpointing (parent %q): %v", parent, err)
 							}
 							s := cowABSample{gap: w.gap(), pause: time.Duration(sum.Save.Pause), cow: sum.CoW}
 							checkCoWSummary(t, image, &sum, cow)
-							return image, s
+							return image, s, true
 						}
-						whole, s := take("")
-						arm.whole = append(arm.whole, s)
+						whole, s, ok := take("")
 						chain := []string{whole}
-						for i := 0; i < cowABDeltas; i++ {
-							delta, s := take(chain[len(chain)-1])
-							arm.deltas = append(arm.deltas, s)
-							chain = append(chain, delta)
+						if ok {
+							arm.whole = append(arm.whole, s)
+							for i := 0; i < cowABDeltas; i++ {
+								delta, s, ok := take(chain[len(chain)-1])
+								if !ok {
+									break
+								}
+								arm.deltas = append(arm.deltas, s)
+								chain = append(chain, delta)
+							}
 						}
 						mu.Lock()
 						arms[key] = &arm
 						keys = append(keys, key)
 						mu.Unlock()
-
+						if !ok {
+							// The first checkpoint failed: it wrote no
+							// image to restore, but the writer must run
+							// on, its memory intact.
+							if len(arm.whole) == 0 {
+								if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+									t.Errorf("abwriter's check running after its first checkpoint failed on its staging: %s", got)
+								}
+							}
+							return
+						}
 						w.restore(whole, nil)
 						if got := w.check(); !strings.HasPrefix(got, "PASS ") {
 							t.Errorf("abwriter's check after restoring the whole image: %s", got)
@@ -386,9 +464,12 @@ func (w *abwriter) release(abortAfter time.Duration) (string, bool, *summary.Che
 // writer's check of every page once restored. A release asked to abort, at
 // once (before its save point) or 300 ms in (while its pages are written),
 // must resume the writer, which must pass its check running, and write an
-// image that passes it restored. The writer's longest gap and the sandbox's
-// lines on the release are logged beside those of a release that is not
-// copy-on-write.
+// image that passes it restored; or, as the live save it then is, where
+// application memory is backed by huge pages (hugeCaptures), fail on its
+// staging if the writer outpaces the store by more than the staging holds,
+// the container running on without an image. The writer's longest gap and
+// the sandbox's lines on the release are logged beside those of a release
+// that is not copy-on-write.
 func TestCheckpointCoWRelease(t *testing.T) {
 	for name, conf := range configs(t, true /* noOverlay */) {
 		for _, store := range []struct {
@@ -410,11 +491,26 @@ func TestCheckpointCoWRelease(t *testing.T) {
 			} {
 				t.Run(fmt.Sprintf("%s/%s/%s", name, store.name, test.name), func(t *testing.T) {
 					start := time.Now()
-					w := startABWriter(t, cowConf(t, conf, store.rate, test.cow, config.DirtyTrackingBreakNone), "256", "50")
+					c := cowConf(t, conf, store.rate, test.cow, config.DirtyTrackingBreakNone)
+					w := startABWriter(t, c, "256", "50")
 					w.gap()
 					image, aborted, sum, err := w.release(test.abortAfter)
-					if err != nil {
+					// An aborted release goes on as a live save,
+					// which fails rather than hold its resumed
+					// writer on the store without bound, if the
+					// writer outpaces the store by more than the
+					// staging holds, as it does with huge pages:
+					// the container runs on, without an image.
+					imageFailed := aborted && store.rate != 0 && hugeCaptures(t, c) && errors.Is(err, sandbox.ErrAbortedReleaseFailed) && strings.Contains(err.Error(), pgalloc.ErrCoWStagingFull.Error())
+					if err != nil && !imageFailed {
 						t.Fatalf("error releasing: %v", err)
+					}
+					if imageFailed {
+						t.Logf("aborted; its image then failed on its staging, as a live save's may: %v", err)
+						if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+							t.Errorf("abwriter's check running after the aborted release: %s", got)
+						}
+						return
 					}
 					checkCoWSummary(t, "release", sum, test.cow)
 					if c := sum.CoW; test.cow && c != nil && (c.Release == nil || c.Release.Aborted != aborted || aborted != (c.Release.ResumedAfterAbort != nil)) {
