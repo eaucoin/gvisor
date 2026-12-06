@@ -4,7 +4,9 @@
 # says how they fail.
 # Variants that series add fail where their siblings do, for the same reason:
 # save_background (from 11), and the dirty-tracking save variants (14, 15, 16,
-# 19: _save_verify*, *_incremental; tier 2 run 37994294224). Remove a line
+# 19: _save_verify*, *_incremental; tier 2 run 37994294224), and the
+# copy-on-write save variants of series/43-cow-saves (_save_resume_verify_cow,
+# on systrap; fork-repeat runs 47553456671 and 47571939931). Remove a line
 # when the base, or a series, makes the test pass.
 #
 # Found by fork-nightly on series/fork-infra (base + the fork's own series),
@@ -32,6 +34,7 @@
 //test/syscalls:pipe_test_runsc_systrap_directfs_save_verify_uffd
 //test/syscalls:pipe_test_runsc_systrap_directfs_save_verify_incremental
 //test/syscalls:pipe_test_runsc_systrap_directfs_save_verify_uffd_incremental
+//test/syscalls:pipe_test_runsc_systrap_save_resume_verify_cow
 
 # The CPU affinity tests find one CPU in their mask after a save
 # (affinity.cc:53, "__sched_cpucount(...) > 1, actual: 1 vs 1").
@@ -45,6 +48,7 @@
 //test/syscalls:affinity_test_runsc_systrap_directfs_save_verify_uffd
 //test/syscalls:affinity_test_runsc_systrap_directfs_save_verify_incremental
 //test/syscalls:affinity_test_runsc_systrap_directfs_save_verify_uffd_incremental
+//test/syscalls:affinity_test_runsc_systrap_save_resume_verify_cow
 
 # Time out (915 s) in some runs. In save_background's (run 37936949573),
 # Openat2Test.InRootRaceWithMount was still looping at the timeout: it calls
@@ -84,3 +88,4 @@
 //test/syscalls:ping_socket_test_runsc_systrap_directfs_save_verify_uffd
 //test/syscalls:ping_socket_test_runsc_systrap_directfs_save_verify_incremental
 //test/syscalls:ping_socket_test_runsc_systrap_directfs_save_verify_uffd_incremental
+//test/syscalls:ping_socket_test_runsc_systrap_save_resume_verify_cow
