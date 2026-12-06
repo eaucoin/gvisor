@@ -258,6 +258,12 @@ jobs:
             cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
             echo "${label}"
           done
+          # Artifacts refuse file names with characters that some file systems
+          # do not allow, such as the colons of runsc's logs of subtests.
+          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
+            while IFS= read -r -d '' f; do
+              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
+            done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -333,6 +339,12 @@ jobs:
             cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
             echo "${label}"
           done
+          # Artifacts refuse file names with characters that some file systems
+          # do not allow, such as the colons of runsc's logs of subtests.
+          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
+            while IFS= read -r -d '' f; do
+              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
+            done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -419,6 +431,12 @@ jobs:
             cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
             echo "${label}"
           done
+          # Artifacts refuse file names with characters that some file systems
+          # do not allow, such as the colons of runsc's logs of subtests.
+          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
+            while IFS= read -r -d '' f; do
+              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
+            done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -569,6 +587,12 @@ jobs:
             cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
             echo "${label}"
           done
+          # Artifacts refuse file names with characters that some file systems
+          # do not allow, such as the colons of runsc's logs of subtests.
+          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
+            while IFS= read -r -d '' f; do
+              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
+            done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
