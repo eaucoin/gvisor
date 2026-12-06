@@ -187,6 +187,11 @@ jobs:
           mkdir -p "${RUNNER_TEMP}/testlogs"
           make testlogs | while read -r label log; do
             dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
+            # Each shard and run of a target logs apart.
+            run="$(basename "$(dirname "${log}")")"
+            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
+              dir+="/${run}"
+            fi
             mkdir -p "${dir}"
             cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
             echo "${label}"
