@@ -41,6 +41,7 @@
 // new memory at abwriter's first write, as a private mapping's after fork.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -220,6 +221,47 @@ static double now_ms(void) {
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
+static uint64_t realtime_us(void) {
+  struct timespec t;
+  clock_gettime(CLOCK_REALTIME, &t);
+  return (uint64_t)t.tv_sec * 1000000 + t.tv_nsec / 1000;
+}
+
+static pid_t ticker_pid;
+
+// record_gap records a gap of gap microseconds from start to end (wall
+// microseconds) in slot (gap, start, end) if it is the longest so far.
+static void record_gap(uint64_t* slot, uint64_t gap, uint64_t start,
+                       uint64_t end) {
+  uint64_t cur = __atomic_load_n(&slot[0], __ATOMIC_RELAXED);
+  if (gap > cur) {
+    __atomic_store_n(&slot[1], start, __ATOMIC_RELAXED);
+    __atomic_store_n(&slot[2], end, __ATOMIC_RELAXED);
+  }
+  while (gap > cur && !__atomic_compare_exchange_n(&slot[0], &cur, gap, 1,
+                                                   __ATOMIC_RELAXED,
+                                                   __ATOMIC_RELAXED)) {
+  }
+}
+
+// tick_loop wakes every millisecond, and records the longest time between two
+// of its wakeups in slot.
+static void* tick_loop(void* arg) {
+  uint64_t* slot = arg;
+  const struct timespec ms = {0, 1000000};
+  double last = now_ms();
+  uint64_t last_real = realtime_us();
+  for (;;) {
+    nanosleep(&ms, NULL);
+    double t = now_ms();
+    uint64_t real = realtime_us();
+    record_gap(slot, (uint64_t)((t - last) * 1e3), last_real, real);
+    last = t;
+    last_real = real;
+  }
+  return NULL;
+}
+
 // start_ticker forks the ticker, which wakes every millisecond and records
 // the longest time between two of its wakeups.
 static void start_ticker(void) {
@@ -229,7 +271,10 @@ static void start_ticker(void) {
   pid_t parent = getpid();
   pid_t pid = fork();
   if (pid < 0) die("fork ticker");
-  if (pid != 0) return;
+  if (pid != 0) {
+    ticker_pid = pid;
+    return;
+  }
   if (prctl(PR_SET_PDEATHSIG, SIGKILL) || getppid() != parent) _exit(0);
   // The signals that abwriter answers are not the ticker's.
   sigset_t set;
@@ -237,19 +282,7 @@ static void start_ticker(void) {
   sigaddset(&set, SIGUSR1);
   sigaddset(&set, SIGUSR2);
   if (sigprocmask(SIG_BLOCK, &set, NULL)) _exit(1);
-  const struct timespec ms = {0, 1000000};
-  double last = now_ms();
-  for (;;) {
-    nanosleep(&ms, NULL);
-    double t = now_ms();
-    uint64_t gap = (uint64_t)((t - last) * 1e3);
-    uint64_t cur = __atomic_load_n(longest_gap_us, __ATOMIC_RELAXED);
-    while (gap > cur &&
-           !__atomic_compare_exchange_n(longest_gap_us, &cur, gap, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
-    last = t;
-  }
+  tick_loop(longest_gap_us);
 }
 
 int main(int argc, char** argv) {
@@ -296,6 +329,12 @@ int main(int argc, char** argv) {
   sigaddset(&set, SIGUSR1);
   sigaddset(&set, SIGUSR2);
   if (sigprocmask(SIG_BLOCK, &set, NULL)) die("sigprocmask");
+  // The trace build's: a ticker thread in abwriter's own process, which
+  // shares its memory manager (slots 3-5), beside the ticker process.
+  pthread_t thread;
+  if (pthread_create(&thread, NULL, tick_loop, &longest_gap_us[3])) {
+    die("pthread_create");
+  }
   report("READY\n");
 
   // Pages to write per tick, with the fraction carried over.
@@ -303,17 +342,34 @@ int main(int argc, char** argv) {
   double due = 0;
   double next = now_ms();
   const struct timespec no_wait = {0};
+  double iter_last = now_ms();
+  uint64_t iter_last_real = realtime_us();
   for (;;) {
+    // The longest time between two of abwriter's own iterations (slots 6-8).
+    double it = now_ms();
+    uint64_t it_real = realtime_us();
+    record_gap(&longest_gap_us[6], (uint64_t)((it - iter_last) * 1e3),
+               iter_last_real, it_real);
+    iter_last = it;
+    iter_last_real = it_real;
     for (due += per_tick; due >= 1; due--) rewrite(next_random() % npages);
     if (churning) churn();
     switch (sigtimedwait(&set, NULL, &no_wait)) {
       case SIGUSR1:
         check();
         break;
-      case SIGUSR2:
-        report("GAP %llu\n", (unsigned long long)__atomic_exchange_n(
-                                 longest_gap_us, 0, __ATOMIC_RELAXED));
+      case SIGUSR2: {
+        unsigned long long v[9];
+        for (int k = 0; k < 9; k += 3) {
+          v[k] = __atomic_exchange_n(&longest_gap_us[k], 0, __ATOMIC_RELAXED);
+          v[k + 1] = __atomic_load_n(&longest_gap_us[k + 1], __ATOMIC_RELAXED);
+          v[k + 2] = __atomic_load_n(&longest_gap_us[k + 2], __ATOMIC_RELAXED);
+        }
+        report("GAP %llu %llu %llu %d %llu %llu %llu %llu %llu %llu\n", v[0],
+               v[1], v[2], (int)ticker_pid, v[3], v[4], v[5], v[6], v[7],
+               v[8]);
         break;
+      }
     }
     next += TICK_MS;
     double wait = next - now_ms();

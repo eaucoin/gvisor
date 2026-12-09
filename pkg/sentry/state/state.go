@@ -211,6 +211,8 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	// A copy-on-write save still writing its pages in the background ends
 	// first.
 	k.WaitCoWSave()
+	pgalloc.CoWTraceStart()
+	defer pgalloc.CoWTraceDump()
 	t, err := CPUTime()
 	if err != nil {
 		log.Warningf("Error getting cpu time: %v", err)
@@ -270,8 +272,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// Arm write protection while tasks run, so that the arm at the save
 		// point covers only what they write first from now on.
 		preArmStart := time.Now()
+		pgalloc.CoWTrace("pre-arm-start", 0, 0, 0)
 		preArmSteps, preArmLongest, preArmWaited := k.PreArmCoWSave(ctx)
 		preArm := time.Since(preArmStart)
+		pgalloc.CoWTrace("pre-arm-end", int64(preArmSteps), int64(preArmLongest), int64(preArmWaited))
 		// Kernel.SaveTo describes the copy-on-write save, if it is one.
 		defer func() {
 			if c := opts.cowSummary(); c != nil {
@@ -285,9 +289,12 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 
 	log.Infof("Sandbox save started, pausing all tasks.")
 	pauseStart := time.Now()
+	pgalloc.CoWTrace("pause-start", 0, 0, 0)
 	k.Pause()
+	pgalloc.CoWTrace("paused", 0, 0, 0)
 	k.ReceiveTaskStates()
 	w.Stop()
+	pgalloc.CoWTrace("task-states-received", 0, 0, 0)
 	// A copy-on-write save resumes tasks at its save point, before it ends.
 	paused := true
 	unpause := func() {
@@ -295,8 +302,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			return
 		}
 		paused = false
+		pgalloc.CoWTrace("unpause-start", 0, 0, 0)
 		w.Start()
 		k.Unpause()
+		pgalloc.CoWTraceResumed()
 		pause := time.Since(pauseStart)
 		log.Infof("Tasks resumed after save, paused for %v.", pause)
 		if opts.Summary != nil {
@@ -360,6 +369,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		opts.PagesMetadata = nil
 		opts.PagesFile = nil
 		opts.FSSaveOpts = nil
+		pgalloc.CoWTrace("saveto-returned", 0, 0, 0)
 		if copying, endRelease := k.TakeCoWSave(); copying != nil && rel != nil {
 			// A copy-on-write release keeps its tasks paused until its
 			// pages are written, unless it is aborted first: its tasks
@@ -388,6 +398,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		} else if copying != nil {
 			// A copy-on-write save writes its pages while tasks run.
 			k.BeforeResume(ctx)
+			pgalloc.CoWTrace("before-resume-done", 0, 0, 0)
 			opts.recordWorkingSetAfterResume(k)
 			resumed = true
 			unpause()
@@ -408,6 +419,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			} else {
 				copyStart := time.Now()
 				err = copying()
+				pgalloc.CoWTrace("copy-done", 0, 0, 0)
 				log.Infof("Copy-on-write save: pages written %v after tasks resumed.", time.Since(copyStart))
 				if c := opts.cowSummary(); c != nil {
 					c.Copy = summary.Duration(time.Since(copyStart))
@@ -444,6 +456,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		// again later.
 		if !resumed {
 			k.BeforeResume(ctx)
+			pgalloc.CoWTrace("before-resume-done", 0, 0, 0)
 			if err == nil && opts.Resume {
 				opts.recordWorkingSetAfterResume(k)
 			}

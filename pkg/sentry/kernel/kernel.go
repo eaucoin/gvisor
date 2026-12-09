@@ -970,11 +970,13 @@ func (k *Kernel) SaveTo(ctx context.Context, stateFile, pagesMetadata io.WriteCl
 // Preconditions: The kernel must be paused and quiesced.
 func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.WriteCloser, pagesFile stateio.AsyncWriter, appMFExcludeCommittedZeroPages, resume, release bool, fsOpts *FSSaveOpts, vfsOpts vfs.PrepareSaveOptions, parent *checkpointimage.Digest, precopy *Precopy, loadWaitDeadline time.Time, sum *summary.Checkpoint, stateFileCleanup, pagesCleanup, fsCleanup *cleanup.Cleanup) (retErr error) {
 	saveStart := time.Now()
+	pgalloc.CoWTrace("save-to-start", 0, 0, 0)
 
 	// Discard unsavable mappings, such as those for host file descriptors.
 	if err := k.invalidateUnsavableMappings(ctx); err != nil {
 		return fmt.Errorf("failed to invalidate unsavable mappings: %v", err)
 	}
+	pgalloc.CoWTrace("invalidated", 0, 0, 0)
 	if sum != nil {
 		vfsOpts.Took = map[string]time.Duration{unsavableMappingsSummaryKey: time.Since(saveStart)}
 		defer func() {
@@ -994,6 +996,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if err := k.vfs.PrepareSave(vfsCtx, vfsOpts); err != nil {
 		return err
 	}
+	pgalloc.CoWTrace("fs-prepared", 0, 0, 0)
 	// Mark all to-be-saved MemoryFiles as savable to inform kernel save below.
 	k.mf.MarkSavable()
 	for _, mf := range mfsToSave {
@@ -1038,6 +1041,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			err       error
 		)
 		saveEpoch, lastRound, delta, err = k.beginSave(ctx, parent, precopy)
+		pgalloc.CoWTrace("begin-save-done", 0, 0, 0)
 		saved := []*pgalloc.MemoryFile{k.mf}
 		owners := map[*pgalloc.MemoryFile]*checkpoint.ResourceID{k.mf: nil}
 		for fsID, mf := range mfsToSaveActual {
@@ -1049,6 +1053,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 			freezeStart := time.Now()
 			cs, err = k.beginCoWSave(ctx, saveEpoch, saved, owners, delta, appMFExcludeCommittedZeroPages, release)
 			freeze := time.Since(freezeStart)
+			pgalloc.CoWTrace("begin-cow-save-done", int64(freeze), 0, 0)
 			switch {
 			case errors.Is(err, pgalloc.ErrCoWLoading), errors.Is(err, ErrCoWPinned):
 				// The copier cannot read pages still loading, and the save
@@ -1139,6 +1144,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	if sum != nil {
 		sum.Save.CPUID = summary.Duration(time.Since(cpuidStart))
 	}
+	pgalloc.CoWTrace("cpuid-saved", 0, 0, 0)
 
 	// Save the timekeeper's state.
 
@@ -1157,12 +1163,14 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 	}
 
 	// Save the kernel state.
+	pgalloc.CoWTrace("encode-start", 0, 0, 0)
 	kernelStart := time.Now()
 	stats, err := state.Save(ctx, stateFile, k)
 	if err != nil {
 		return err
 	}
 	log.Infof("Kernel save stats: %s", stats.String())
+	pgalloc.CoWTrace("encode-end", 0, 0, 0)
 	log.Infof("Kernel save took [%s].", time.Since(kernelStart))
 	if sum != nil {
 		sum.Save.Kernel = summary.Duration(time.Since(kernelStart))
@@ -1191,6 +1199,7 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		// their latencies.
 		err := stateFile.Close()
 		stateFileCleanup.Release()
+		pgalloc.CoWTrace("state-file-closed", 0, 0, 0)
 		if err != nil {
 			return fmt.Errorf("closing state file failed: %w", err)
 		}

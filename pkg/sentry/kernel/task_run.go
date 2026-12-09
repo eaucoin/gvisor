@@ -18,6 +18,7 @@ import (
 	"fmt"
 	"runtime"
 	"runtime/trace"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -275,10 +276,26 @@ func (app *runApp) execute(t *Task) taskRunState {
 		t.tg.pidns.owner.mu.RUnlock()
 	}
 
+	if pgalloc.CoWTraceOn() {
+		now := pgalloc.CoWTraceNow()
+		since := pgalloc.CoWTraceSinceResume()
+		if gen := pgalloc.CoWTraceGen(); since >= 0 && t.cowTraceGen != gen {
+			t.cowTraceGen = gen
+			// task-run: thread ID, time since the resume.
+			pgalloc.CoWTraceAt(now, "task-run", int64(t.ThreadID()), int64(since), 0)
+		}
+		if t.cowTraceLeft != 0 && now-t.cowTraceLeft > 2_000_000 && since >= 0 && since < 300*time.Millisecond {
+			// task-in-sentry: thread ID, time since it left the application.
+			pgalloc.CoWTraceAt(now, "task-in-sentry", int64(t.ThreadID()), now-t.cowTraceLeft, 0)
+		}
+	}
 	region := trace.StartRegion(t.traceContext, runRegion)
 	t.accountTaskGoroutineEnter(TaskGoroutineRunningApp)
 	info, at, err := t.p.Switch(t, t.MemoryManager(), t.Arch(), t.rseqCPU)
 	t.accountTaskGoroutineLeave(TaskGoroutineRunningApp)
+	if pgalloc.CoWTraceOn() {
+		t.cowTraceLeft = pgalloc.CoWTraceNow()
+	}
 	region.End()
 
 	if clearSinglestep {

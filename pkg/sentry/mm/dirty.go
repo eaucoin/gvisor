@@ -87,6 +87,7 @@ func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, 
 	var addr hostarch.Addr
 	for {
 		start := time.Now()
+		startNs := pgalloc.CoWTraceNow()
 		mm.mappingMu.RLock()
 		mm.activeMu.Lock()
 		locked := time.Now()
@@ -96,6 +97,8 @@ func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, 
 		steps++
 		waited += locked.Sub(start)
 		longest = max(longest, time.Since(locked))
+		// pre-arm step: lock wait ns, hold ns, next address.
+		pgalloc.CoWTraceAt(startNs, "pre-arm-step", int64(locked.Sub(start)), int64(time.Since(locked)), int64(next))
 		if !more {
 			return steps, longest, waited
 		}

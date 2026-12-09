@@ -177,6 +177,7 @@ go_library(
         "context.go",
         "cow.go",
         "cow_mutex.go",
+        "cowtrace.go",
         "debug.go",
         "dirty.go",
         "dirty_mutex.go",
