@@ -77,6 +77,12 @@ type Task struct {
 	// goid is always accessed using atomic memory operations.
 	goid atomicbitops.Int64 `state:"nosave"`
 
+	// cowTraceGen and cowTraceLeft are the trace's (pgalloc.CoWTrace): the
+	// last resume that the task ran after, and when it last left the
+	// application. They are owned by the task goroutine.
+	cowTraceGen  uint64 `state:"nosave"`
+	cowTraceLeft int64  `state:"nosave"`
+
 	// runState is what the task goroutine is executing if it is not stopped.
 	// If runState is nil, the task goroutine should exit or has exited.
 	// runState is exclusive to the task goroutine.

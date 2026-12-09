@@ -16,6 +16,7 @@ package mm
 
 import (
 	"fmt"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -63,6 +64,24 @@ type killableBlocker interface {
 // +checklocksexclude:mm.mappingMu
 // +checklocksexclude:mm.activeMu
 func (mm *MemoryManager) HandleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
+	if pgalloc.CoWTraceOn() {
+		t0 := pgalloc.CoWTraceNow()
+		defer func() {
+			d := pgalloc.CoWTraceNow() - t0
+			if since := pgalloc.CoWTraceSinceResume(); since >= 0 && since < 300*time.Millisecond || d > 1_000_000 {
+				w := int64(0)
+				if at.Write {
+					w = 1
+				}
+				// fault: ns, address, write.
+				pgalloc.CoWTraceAt(t0, "fault", d, int64(addr), w)
+			}
+		}()
+	}
+	return mm.handleUserFault(ctx, addr, at, sp)
+}
+
+func (mm *MemoryManager) handleUserFault(ctx context.Context, addr hostarch.Addr, at hostarch.AccessType, sp hostarch.Addr) error {
 	addr = hostarch.UntaggedUserAddr(addr)
 	ar, ok := addr.RoundDown().ToRange(uint64(hostarch.PageSize))
 	if !ok {

@@ -248,14 +248,19 @@ func (k *Kernel) trackDirty(ctx context.Context, mfs []*pgalloc.MemoryFile) erro
 			continue
 		}
 		mf.EnableDirtyTracking()
+		pgalloc.CoWTrace("track-new-mf", 0, 0, 0)
 		if k.dirty.Verify {
 			if err := mf.RecordPageHashes(); err != nil {
 				return fmt.Errorf("recording page hashes of MemoryFile %p: %w", mf, err)
 			}
+			pgalloc.CoWTrace("track-new-mf-hashed", 0, 0, 0)
 		}
 	}
 	k.dirty.mfs = mfs
-	return k.armDirtySources(ctx, true /* paused */)
+	pgalloc.CoWTrace("arm-start", 0, 0, 0)
+	err := k.armDirtySources(ctx, true /* paused */)
+	pgalloc.CoWTrace("arm-end", 0, 0, 0)
+	return err
 }
 
 // beginDirtySave ends the dirty tracking epoch at the start of a save, if
@@ -371,10 +376,12 @@ func (k *Kernel) beginCoWSave(ctx context.Context, e *DirtyEpochResult, saved []
 			return nil, err
 		}
 	}
+	pgalloc.CoWTrace("frozen-all", int64(len(saved)), 0, 0)
 	if e != nil && k.dirty.Verify {
 		if err := verifyDirty(e, saved); err != nil {
 			return cs, err
 		}
+		pgalloc.CoWTrace("verified-dirty", 0, 0, 0)
 	}
 	return cs, k.trackDirty(ctx, saved)
 }

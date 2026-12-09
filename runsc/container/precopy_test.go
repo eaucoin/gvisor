@@ -62,6 +62,28 @@ type abwriter struct {
 // startABWriter runs abwriter with args (its flags, the size of its buffer in
 // MiB, and the rate at which it rewrites it in MiB/s) in a container with
 // conf, whose root directory is set, and waits for it to be ready.
+// precopyAppCPUs, if positive, is the CPUs that the trace build's
+// TestCheckpointCoWGapTrace holds its sandboxes to, by their cgroups' quota;
+// precopyAppCgroup is the last such cgroup's path.
+var (
+	precopyAppCPUs   int
+	precopyAppCgroup string
+)
+
+// precopyAppCPUStat returns the last held sandbox's cgroup's CPU statistics,
+// whose throttled counts say whether its quota stopped it, on one line.
+func precopyAppCPUStat() string {
+	if precopyAppCgroup == "" {
+		return ""
+	}
+	for _, dir := range []string{"/sys/fs/cgroup" + precopyAppCgroup, "/sys/fs/cgroup/cpu" + precopyAppCgroup} {
+		if data, err := os.ReadFile(filepath.Join(dir, "cpu.stat")); err == nil {
+			return strings.Join(strings.Fields(string(data)), " ")
+		}
+	}
+	return "no cpu.stat"
+}
+
 func startABWriter(t *testing.T, conf *config.Config, args ...string) *abwriter {
 	t.Helper()
 	return startPrecopyApp(t, conf, "abwriter", args...)
@@ -85,6 +107,17 @@ func startPrecopyApp(t *testing.T, conf *config.Config, name string, args ...str
 		t.Fatalf("finding %s: %v", name, err)
 	}
 	spec := testutil.NewSpecWithArgs(append(append([]string{app}, args...), dir)...)
+	if precopyAppCPUs > 0 {
+		// The trace build's: the sandbox held to precopyAppCPUs CPUs by its
+		// cgroup's quota, as a Kubernetes pod's limit holds it.
+		quota, period := int64(precopyAppCPUs)*100000, uint64(100000)
+		precopyAppCgroup = fmt.Sprintf("/gvisor-cow-trace-%d", time.Now().UnixNano())
+		if spec.Linux == nil {
+			spec.Linux = &specs.Linux{}
+		}
+		spec.Linux.CgroupsPath = precopyAppCgroup
+		spec.Linux.Resources = &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: &quota, Period: &period}}
+	}
 	if overlay := conf.GetOverlay2(); overlay.Enabled() {
 		// The overlay keeps the root filesystem's writes.
 		spec.Root.Readonly = false

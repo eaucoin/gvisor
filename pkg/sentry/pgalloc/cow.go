@@ -454,13 +454,18 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 	always := slices.Clone(f.dirty.always)
 	f.dirty.swapMu.Unlock()
 
+	CoWTrace("freeze-start", int64(len(always)), 0, 0)
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	CoWTrace("freeze-locked", 0, 0, 0)
+	var wasteSpins int64
 	for f.haveWaste {
 		f.mu.Unlock()
 		runtime.Gosched()
+		wasteSpins++
 		f.mu.Lock()
 	}
+	CoWTrace("freeze-no-waste", wasteSpins, 0, 0)
 	if len(f.evictable) != 0 {
 		panic(fmt.Sprintf("evictions still pending for %d users; call StartEvictions and WaitForEvictions before FreezeForCoWSave", len(f.evictable)))
 	}
@@ -500,6 +505,7 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 			}
 		}
 	}
+	CoWTrace("freeze-bitmap", int64(size), 0, 0)
 	var savedPages uint64
 	for i, w := range c.saved {
 		c.ranks[i] = savedPages
@@ -537,11 +543,13 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 		})
 	}
 
+	CoWTrace("freeze-hashed", int64(savedPages), 0, 0)
 	c.s.mu.Lock()
 	defer c.s.mu.Unlock()
 	if err := c.freezeLocked(always, savedPages, metadataBytes); err != nil {
 		return err
 	}
+	CoWTrace("freeze-end", int64(savedPages), 0, 0)
 	f.cowFrozen = c
 	log.Infof("MemoryFile(%p): copy-on-write save point: %d bytes pending of %d bytes, %d bytes of per-page metadata, frozen in %s", f, savedPages*hostarch.PageSize, size, metadataBytes, time.Duration(gohacks.Nanotime()-start))
 	return nil
@@ -693,13 +701,31 @@ func (f *MemoryFile) cowBeforeWrite(p DirtyMarkPath, fr memmap.FileRange) {
 	if c == nil {
 		return
 	}
+	tracing := CoWTraceOn()
+	var t0, t1 int64
+	if tracing {
+		t0 = gohacks.Nanotime()
+	}
 	c.s.mu.Lock()
-	defer c.s.mu.Unlock()
+	if tracing {
+		t1 = gohacks.Nanotime()
+	}
 	if !cowCapturePathEnabled(p) {
 		c.skipLocked(fr)
+		c.s.mu.Unlock()
 		return
 	}
+	before := c.s.markBytes
 	c.captureLocked(fr, cowCaptureMark)
+	captured := int64(c.s.markBytes - before)
+	c.s.mu.Unlock()
+	if tracing {
+		t2 := gohacks.Nanotime()
+		if since := CoWTraceSinceResume(); captured != 0 && since >= 0 && since < 300*time.Millisecond || t2-t0 > 200_000 {
+			// mark: lock wait ns, total ns, bytes captured.
+			CoWTraceAt(t0, "mark", t1-t0, t2-t0, captured)
+		}
+	}
 }
 
 // cowBeforeRelease waits for a copy-on-write save of f to capture the pages of
@@ -1419,8 +1445,12 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 	}
 
 	var sweepNext uint64
+	CoWTrace("copier-start", 0, 0, 0)
+	defer CoWTrace("copier-end", 0, 0, 0)
 	for {
+		tl0 := gohacks.Nanotime()
 		c.s.mu.Lock()
+		tl1 := gohacks.Nanotime()
 		runs := c.captured
 		c.captured = nil
 		err := c.s.err
@@ -1432,6 +1462,14 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 		}
 		pendingBytes := c.pendingBytes
 		c.s.mu.Unlock()
+		if tl2 := gohacks.Nanotime(); tl2-tl1 > 200_000 || tl1-tl0 > 200_000 {
+			// copier lock: wait ns, hold ns, swept.
+			sw := int64(0)
+			if swept {
+				sw = 1
+			}
+			CoWTraceAt(tl0, "copier-lock", tl1-tl0, tl2-tl1, sw)
+		}
 		if err != nil {
 			return err
 		}

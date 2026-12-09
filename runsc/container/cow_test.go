@@ -15,6 +15,7 @@
 package container
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -132,11 +133,13 @@ func (w *abwriter) gaps() (process, thread time.Duration) {
 	}
 	us, ok := strings.CutPrefix(got, "GAP ")
 	fields := strings.Fields(us)
-	if !ok || len(fields) != 2 {
+	// The trace build's abwriter reports each ticker's gap with its wall
+	// times: process gap, start, end, ticker pid, thread gap, start, end.
+	if !ok || len(fields) < 5 {
 		w.t.Fatalf("abwriter reported %q, want its longest gaps", got)
 	}
 	var gaps [2]time.Duration
-	for i, f := range fields {
+	for i, f := range []string{fields[0], fields[4]} {
 		n, err := strconv.ParseUint(f, 10, 64)
 		if err != nil {
 			w.t.Fatalf("abwriter reported %q: %v", got, err)
@@ -144,6 +147,77 @@ func (w *abwriter) gaps() (process, thread time.Duration) {
 		gaps[i] = time.Duration(n) * time.Microsecond
 	}
 	return gaps[0], gaps[1]
+}
+
+// gapTrace returns abwriter's whole report of its longest gaps, with their
+// wall times, since it was last asked.
+func (w *abwriter) gapTrace() string {
+	w.t.Helper()
+	if err := w.cont.SignalContainer(unix.SIGUSR2, false /* all */); err != nil {
+		w.t.Fatalf("error signaling abwriter: %v", err)
+	}
+	got, err := w.out.next(w.cont)
+	if err != nil {
+		w.t.Fatalf("abwriter did not report its longest gap: %v", err)
+	}
+	return got
+}
+
+// TestCheckpointCoWGapTrace is the trace build's: it takes live checkpoints,
+// copy-on-write and not, of the A-B writer, without verification, as alasio
+// takes them, with the sandbox held to 2 CPUs by its cgroup or not, and logs
+// for each the writers' longest gaps with their wall times and the
+// checkpoint's summary, which the Sentry's trace lines (cowtrace) are read
+// against. It fails at the end, so that its logs are kept.
+func TestCheckpointCoWGapTrace(t *testing.T) {
+	log.SetLevel(log.Info)
+	defer log.SetLevel(log.Debug)
+	for name, conf := range configs(t, true /* noOverlay */) {
+		for _, arm := range []struct {
+			mib, rate, cpus int
+		}{
+			{64, 10, 0},
+			{1024, 200, 0},
+			{1024, 200, 2},
+			{1024, 500, 2},
+		} {
+			for _, cow := range []bool{false, true} {
+				key := fmt.Sprintf("%s/%dMiB/%dMiBps/cpus%d/cow=%v", name, arm.mib, arm.rate, arm.cpus, cow)
+				t.Run(key, func(t *testing.T) {
+					base := *conf
+					base.AppHugePages = false
+					c := cowConf(t, &base, 0, cow, config.DirtyTrackingBreakNone)
+					c.DirtyTrackingVerify = config.DirtyTrackingVerifyOff
+					c.TestOnlyCoWVerify = config.DirtyTrackingVerifyOff
+					c.Debug, c.Strace, c.LogPackets = false, false, false
+					precopyAppCPUs = arm.cpus
+					defer func() { precopyAppCPUs = 0 }()
+					w := startABWriter(t, c, fmt.Sprint(arm.mib), fmt.Sprint(arm.rate))
+					w.gapTrace()
+					parent := ""
+					for i := 0; i < 8; i++ {
+						var sum summary.Checkpoint
+						start := time.Now()
+						image, err := w.checkpoint(sandbox.CheckpointOpts{ParentImagePath: parent, Summary: &sum})
+						end := time.Now()
+						if err != nil {
+							t.Logf("COWTRACE-FAILED %s %d: %v", key, i, err)
+							break
+						}
+						rest := w.gapTrace()
+						saveJSON, _ := json.Marshal(sum.Save)
+						cowJSON, _ := json.Marshal(sum.CoW)
+						t.Logf("COWTRACE-SAMPLE %s %d gap=[%s] call=[%d %d] cpu=[%s] save=%s cow=%s", key, i, rest, start.UnixMicro(), end.UnixMicro(), precopyAppCPUStat(), saveJSON, cowJSON)
+						parent = image
+						// Leave the writer a second between checkpoints.
+						time.Sleep(time.Second)
+						w.gapTrace()
+					}
+				})
+			}
+		}
+	}
+	t.Errorf("trace build: failing so that the logs are kept")
 }
 
 // hugeCaptures returns true if the sandboxes of conf back application memory
