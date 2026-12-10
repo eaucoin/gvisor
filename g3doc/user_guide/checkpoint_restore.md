@@ -936,9 +936,10 @@ Gateway and others), the file is `s3_opts.json`:
     newline): of `pages.img`, the image's and its layers', the bytes of the
     ranges the store delivered, each counted once however often it was read,
     as they arrive; and each GET as it is made, answered or not. It is written
-    as the gofer starts and replaced whole, a new file renamed over it, within
-    a quarter of a second of each change and as the gofer ends, so a reader
-    always reads whole counts: how far a restore's reads have gone, as a host
+    once the gofer has made a GET of a pages file, and replaced whole, a new file
+    renamed over it, within a quarter of a second of each change and as the
+    gofer ends, so a reader always reads whole counts; a gofer that reads no
+    pages file, as `runsc image inspect`'s, never writes it: how far a restore's reads have gone, as a host
     bounding a checkpoint's wait on them can tell, and whether they go on
     while the store delivers nothing, as one that is away does.
 -   `addressing`: `path` (`https://host/bucket/key`, the default with an
