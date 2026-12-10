@@ -1994,12 +1994,22 @@ func (s *Sandbox) WaitCheckpoint() error {
 	return s.call(sentryapi.ContMgrWaitCheckpoint, nil, nil)
 }
 
+// ErrCoWOff fails an abort of a release (Sandbox.AbortRelease) in a sandbox
+// that does not take copy-on-write checkpoints, whose releases cannot be
+// aborted.
+var ErrCoWOff = errors.New(sentryapi.AbortReleaseCoWOff)
+
 // AbortRelease aborts the copy-on-write release of the sandbox under way, a
 // checkpoint that kills it: its tasks resume once its save point is taken,
-// and it runs on.
+// and it runs on. It fails with ErrCoWOff in a sandbox that does not take
+// copy-on-write checkpoints.
 func (s *Sandbox) AbortRelease() error {
 	log.Debugf("Aborting the release of sandbox %q", s.ID)
-	return s.call(sentryapi.ContMgrAbortRelease, nil, nil)
+	err := s.call(sentryapi.ContMgrAbortRelease, nil, nil)
+	if err != nil && strings.Contains(err.Error(), sentryapi.AbortReleaseCoWOff) {
+		return fmt.Errorf("aborting the release of sandbox %q: %w", s.ID, ErrCoWOff)
+	}
+	return err
 }
 
 // WaitRestore waits for the Kernel to have been successfully restored.
