@@ -58,7 +58,7 @@ func (mm *MemoryManager) ArmDirtyTracking(unit uint64) {
 	defer mm.mappingMu.RUnlock()
 	mm.activeMu.Lock()
 	defer mm.activeMu.Unlock()
-	mm.armDirtyTrackingLocked(unit, 0, ^uint64(0))
+	mm.armDirtyTrackingLocked(unit, 0, ^uint64(0), time.Time{})
 }
 
 // dirtyArmStepPMAs is the most pmas that a step of ArmDirtyTrackingInSteps
@@ -66,14 +66,28 @@ func (mm *MemoryManager) ArmDirtyTracking(unit uint64) {
 // mm's locks is bounded however fragmented mm is.
 const dirtyArmStepPMAs = 256
 
+// dirtyArmStepHold is the time after which a step of ArmDirtyTrackingInSteps
+// arms no further pma: it checks before each, so that it holds mm's locks for
+// about this long and the unmap of what it armed, however slow arming is on
+// the host at the time. A task that faults meanwhile needs mm.activeMu as a
+// writer; it waits for one step, and the next waits for it.
+const dirtyArmStepHold = time.Millisecond
+
+// dirtyArmClock returns the time as steps of ArmDirtyTrackingInSteps measure
+// how long they have held mm's locks. Tests replace it.
+var dirtyArmClock = time.Now
+
 // ArmDirtyTrackingInSteps arms mm as ArmDirtyTracking does, but while its
 // tasks run: in steps, each of which holds mm's locks while it arms at most
 // step bytes of pmas (or up to the next huge page boundary, if step is
-// smaller), splitting larger pmas at huge page boundaries, and visits at most
-// dirtyArmStepPMAs pmas, so that a task of mm that faults waits for one step
-// rather than for the whole arm. It returns the number of steps, the longest
-// that one held the locks, which a faulting task may have waited for, and how
-// long the steps waited for the locks in all, as faulting tasks held them.
+// smaller), splitting larger pmas at huge page boundaries, visits at most
+// dirtyArmStepPMAs pmas, and arms no further pma once it has held the locks
+// for dirtyArmStepHold, so that a task of mm that faults waits for one short
+// step rather than for the whole arm. Between steps it yields, so that a task
+// that waited for the locks takes them before the next step does. It returns
+// the number of steps, the longest that one held the locks, which a faulting
+// task may have waited for, and how long the steps waited for the locks in
+// all, as faulting tasks held them.
 //
 // Units that tasks write between steps are disarmed by their faults, as after
 // any arm, and pmas that tasks create behind a step are armed as they are
@@ -90,7 +104,7 @@ func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, 
 		mm.mappingMu.RLock()
 		mm.activeMu.Lock()
 		locked := time.Now()
-		next, more := mm.armDirtyTrackingLocked(unit, addr, step)
+		next, more := mm.armDirtyTrackingLocked(unit, addr, step, dirtyArmClock().Add(dirtyArmStepHold))
 		mm.activeMu.Unlock()
 		mm.mappingMu.RUnlock()
 		steps++
@@ -100,6 +114,10 @@ func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, 
 			return steps, longest, waited
 		}
 		addr = next
+		// A task that faulted during the step was woken by the unlock, but
+		// would lose the locks to this goroutine, running, until it had
+		// waited long enough for the mutex to hand them over.
+		sync.Goyield()
 	}
 }
 
@@ -112,9 +130,10 @@ func checkDirtyTrackingUnit(unit uint64) {
 
 // armDirtyTrackingLocked arms the pmas of mm from addr on, until it has armed
 // limit bytes of them, splitting a pma that would take it beyond at a huge
-// page boundary, or has visited dirtyArmStepPMAs pmas, unless limit is the
-// largest uint64. If pmas are left beyond, it returns the address of the
-// first and true.
+// page boundary, has visited dirtyArmStepPMAs pmas, or finds dirtyArmClock
+// past deadline before a pma after the first, unless limit is the largest
+// uint64. If pmas are left beyond, it returns the address of the first and
+// true.
 //
 // Preconditions:
 //   - mm.mappingMu must be locked for reading.
@@ -123,7 +142,7 @@ func checkDirtyTrackingUnit(unit uint64) {
 //
 // +checklocksread:mm.mappingMu
 // +checklocks:mm.activeMu
-func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr, limit uint64) (hostarch.Addr, bool) {
+func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr, limit uint64, deadline time.Time) (hostarch.Addr, bool) {
 	mm.dirtyUnit = hostarch.Addr(unit)
 	if !pgalloc.DirtyMarkPathEnabled(pgalloc.DirtyMarkWriteProtectArm) {
 		return 0, false
@@ -141,7 +160,7 @@ func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr,
 		visited int
 		stepped = limit != ^uint64(0)
 	)
-	for ; pseg.Ok() && armed < limit && (!stepped || visited < dirtyArmStepPMAs); pseg = pseg.NextSegment() {
+	for ; pseg.Ok() && armed < limit && (!stepped || visited < dirtyArmStepPMAs && (visited == 0 || dirtyArmClock().Before(deadline))); pseg = pseg.NextSegment() {
 		visited++
 		if pma := pseg.ValuePtr(); pma.dirtyArmed || !pma.dirtyTracked() {
 			continue
