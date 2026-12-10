@@ -106,9 +106,10 @@ func TestCountedBody(t *testing.T) {
 // bytes of pages files it read, the image's and its layers', each byte counted
 // once, and those of no other file, and the GETs of them it made, those the
 // store does not answer too, whether or not its reads of pages files are
-// retried while the sandbox runs; that it writes the file at once, then
-// replaces it whole as the counts grow, so that it always holds whole counts;
-// and that it writes it as it is destroyed.
+// retried while the sandbox runs; that it writes the file once it made a GET
+// of a pages file, not before, then replaces it whole as the counts grow, so
+// that it always holds whole counts; and that it writes it as it is
+// destroyed.
 func TestServedFile(t *testing.T) {
 	for _, whileRunning := range []bool{false, true} {
 		t.Run(fmt.Sprintf("PagesRetryWhileRunning=%t", whileRunning), func(t *testing.T) {
@@ -142,6 +143,10 @@ func testServedFile(t *testing.T, whileRunning bool) {
 	held := func() string {
 		t.Helper()
 		b, err := os.ReadFile(path)
+		if os.IsNotExist(err) {
+			// Not written yet.
+			return ""
+		}
 		if err != nil {
 			t.Fatalf("reading the served file: %v", err)
 		}
@@ -160,7 +165,12 @@ func testServedFile(t *testing.T, whileRunning bool) {
 			time.Sleep(time.Millisecond)
 		}
 	}
-	waitFor("0 0\n")
+	// A read of a file other than a pages file writes nothing.
+	read(t, openRead(t, srv, checkpointfiles.StateFileName), 0, make([]byte, 16<<10))
+	time.Sleep(10 * servedFileEvery)
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("the served file before any GET of a pages file: %v, want none", err)
+	}
 
 	// Read meanwhile, as the file is replaced, it is always whole.
 	stop := make(chan struct{})
@@ -172,7 +182,12 @@ func testServedFile(t *testing.T, whileRunning bool) {
 			case <-stop:
 				return
 			default:
-				if b, err := os.ReadFile(path); err != nil || !whole.Match(b) {
+				b, err := os.ReadFile(path)
+				if os.IsNotExist(err) {
+					// Not written yet.
+					continue
+				}
+				if err != nil || !whole.Match(b) {
 					t.Errorf("the served file, read as it is replaced: %q, %v; want a whole count", b, err)
 					return
 				}
@@ -258,5 +273,28 @@ func testServedFile(t *testing.T, whileRunning bool) {
 	}
 	if left, err := filepath.Glob(path + ".*"); err != nil || len(left) != 0 {
 		t.Errorf("files left beside the served file: %v, %v", left, err)
+	}
+}
+
+// TestServedFileWithoutPagesReads checks that a FileServer that makes no GET
+// of a pages file, as runsc image inspect's reads only an image's metadata,
+// never writes its served file, which a restore's FileServer on the same
+// options keeps its counts in: not as it starts, nor as it is destroyed.
+func TestServedFileWithoutPagesReads(t *testing.T) {
+	s := s3test.NewStore(t)
+	s.SetObject(checkpointfiles.StateFileName, testObject(16<<10))
+	s.SetObject(checkpointfiles.PagesMetadataFileName, testObject(16<<10))
+	path := filepath.Join(t.TempDir(), "served")
+	const restores = "1234 5\n"
+	if err := os.WriteFile(path, []byte(restores), 0644); err != nil {
+		t.Fatal(err)
+	}
+	srv := newTestFileServer(t, s, FileServerOptions{AllowCheckpointReads: true, ServedFile: path})
+	read(t, openRead(t, srv, checkpointfiles.StateFileName), 0, make([]byte, 16<<10))
+	read(t, openRead(t, srv, checkpointfiles.PagesMetadataFileName), 0, make([]byte, 16<<10))
+	time.Sleep(10 * servedFileEvery)
+	srv.Destroy()
+	if b, err := os.ReadFile(path); err != nil || string(b) != restores {
+		t.Errorf("the served file once the FileServer is destroyed holds %q, %v; want the restore's %q, untouched", b, err, restores)
 	}
 }
