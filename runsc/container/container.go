@@ -907,9 +907,9 @@ func (c *Container) WaitCheckpoint() error {
 }
 
 // RestoreContainers returns the names of the containers that the checkpoint
-// that c's sandbox is being restored from holds, as Sandbox.RestoreContainers
-// does: those that a restore of a container into it can restore. It takes no
-// lock of c's, as FailLoad does not.
+// that c's sandbox was restored from holds, as Sandbox.RestoreContainers does:
+// those that a restore of a container into it can restore; any other is not
+// the checkpoint's. It takes no lock of c's, as FailLoad does not.
 func (c *Container) RestoreContainers() ([]string, error) {
 	log.Debugf("Containers of the checkpoint that the sandbox of container is restored from, cid: %s", c.ID)
 	if err := c.CheckSandboxRunning(); err != nil {
