@@ -309,7 +309,7 @@ func TestUnmapAddressSpace(t *testing.T) {
 	ctx := contexttest.Context(t)
 	p := platform.FromContext(ctx)
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	mm, err := NewMemoryManager(recordingPlatform{p}, mf)
+	mm, err := NewMemoryManager(recordingPlatform{Platform: p}, mf)
 	if err != nil {
 		t.Fatalf("NewMemoryManager: %v", err)
 	}
