@@ -47,11 +47,12 @@ func (*RestoreContainers) Synopsis() string {
 // Usage implements subcommands.Command.Usage.
 func (*RestoreContainers) Usage() string {
 	return `restore-containers [flags] <container id> - print the names of the
-containers that the checkpoint that the container's sandbox is being restored
-from holds, those that runsc restore can restore into it, as
-{"containers": [NAME...]}, sorted. The sandbox answers from the checkpoint it
-read as its root container was restored, so nothing reads the checkpoint again.
-It fails once the restore has ended, or where the sandbox is not being restored.
+containers that the checkpoint that the container's sandbox was restored from
+holds, those that runsc restore can restore into it, as
+{"containers": [NAME...]}, sorted: a container of another name is not the
+checkpoint's. The sandbox answers from the checkpoint it read as its root
+container was restored, as long as it runs, so nothing reads the checkpoint
+again. It fails where the sandbox was not restored from a checkpoint.
 `
 }
 
