@@ -276,25 +276,28 @@ func testServedFile(t *testing.T, whileRunning bool) {
 	}
 }
 
-// TestServedFileWithoutPagesReads checks that a FileServer that makes no GET
-// of a pages file, as runsc image inspect's reads only an image's metadata,
-// never writes its served file, which a restore's FileServer on the same
-// options keeps its counts in: not as it starts, nor as it is destroyed.
+// TestServedFileWithoutPagesReads checks that a FileServer removes a served
+// file that an earlier one left, whose counts are not its own, as it starts;
+// and that one that makes no GET of a pages file, as runsc image inspect's
+// reads only an image's metadata, never writes its served file: not as it
+// starts, nor as it is destroyed.
 func TestServedFileWithoutPagesReads(t *testing.T) {
 	s := s3test.NewStore(t)
 	s.SetObject(checkpointfiles.StateFileName, testObject(16<<10))
 	s.SetObject(checkpointfiles.PagesMetadataFileName, testObject(16<<10))
 	path := filepath.Join(t.TempDir(), "served")
-	const restores = "1234 5\n"
-	if err := os.WriteFile(path, []byte(restores), 0644); err != nil {
+	if err := os.WriteFile(path, []byte("1234 5\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	srv := newTestFileServer(t, s, FileServerOptions{AllowCheckpointReads: true, ServedFile: path})
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Errorf("the served file an earlier FileServer left, once a new one started: %v, want it removed", err)
+	}
 	read(t, openRead(t, srv, checkpointfiles.StateFileName), 0, make([]byte, 16<<10))
 	read(t, openRead(t, srv, checkpointfiles.PagesMetadataFileName), 0, make([]byte, 16<<10))
 	time.Sleep(10 * servedFileEvery)
 	srv.Destroy()
-	if b, err := os.ReadFile(path); err != nil || string(b) != restores {
-		t.Errorf("the served file once the FileServer is destroyed holds %q, %v; want the restore's %q, untouched", b, err, restores)
+	if b, err := os.ReadFile(path); !os.IsNotExist(err) {
+		t.Errorf("the served file once a FileServer that read no pages file is destroyed holds %q, %v; want none", b, err)
 	}
 }
