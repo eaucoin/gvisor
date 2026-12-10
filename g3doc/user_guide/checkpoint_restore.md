@@ -936,13 +936,14 @@ Gateway and others), the file is `s3_opts.json`:
     of them it made (two decimal numbers, a space between them, and a
     newline): of `pages.img`, the image's and its layers', the bytes of the
     ranges the store delivered, each counted once however often it was read,
-    as they arrive; and each GET as it is made, answered or not. It is written
-    once the gofer has made a GET of a pages file, and replaced whole, a new file
-    renamed over it, within a quarter of a second of each change and as the
-    gofer ends, so a reader always reads whole counts; a gofer that reads no
-    pages file, as `runsc image inspect`'s, never writes it: how far a restore's reads have gone, as a host
-    bounding a checkpoint's wait on them can tell, and whether they go on
-    while the store delivers nothing, as one that is away does.
+    as they arrive; and each GET as it is made, answered or not: how far a
+    restore's reads have gone, as a host bounding a checkpoint's wait on them
+    can tell, and whether they go on while the store delivers nothing, as one
+    that is away does. The gofer removes a file left at that path as it starts,
+    writes it once it has made a GET of a pages file, and replaces it whole, a
+    new file renamed over it, within a quarter of a second of each change and
+    as it ends, so a reader always reads whole counts. A gofer that reads no
+    pages file, as `runsc image inspect`'s, never writes it.
 -   `addressing`: `path` (`https://host/bucket/key`, the default with an
     `endpoint`, as most stores other than Amazon S3 require) or `virtual`
     (`https://bucket.host/key`).

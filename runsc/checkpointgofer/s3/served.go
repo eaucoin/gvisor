@@ -61,11 +61,16 @@ type byteRange struct {
 }
 
 // newServedBytes returns a servedBytes that keeps its counts in the file at
-// path, written within servedFileEvery of each change, until close. It writes
-// nothing until it has counted a GET: a FileServer that reads no pages file,
-// as runsc image inspect's reads only the image's metadata, leaves the file to
-// the one that does, a restore's, whose options it shares.
+// path, written within servedFileEvery of each change, until close. It removes
+// a file at path that an earlier FileServer left, whose counts are not its
+// own, and writes nothing until it has counted a GET: a FileServer that reads
+// no pages file, as runsc image inspect's reads only the image's metadata,
+// leaves the file to the one that does, a restore's, whose options it shares;
+// a reader finds no file until then, rather than counts of zero.
 func newServedBytes(path string) *servedBytes {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		log.Warningf("s3: cannot remove the served file %s that an earlier reader left: %v", path, err)
+	}
 	s := &servedBytes{
 		path:   path,
 		ranges: make(map[string][]byteRange),
