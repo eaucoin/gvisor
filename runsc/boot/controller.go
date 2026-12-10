@@ -845,7 +845,6 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
-	cm.l.checkpointedContainers = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -858,7 +857,6 @@ func (cm *containerManager) onRestoreDone(s sentryapi.Savings, sum *summary.Wait
 	cm.l.state = restored
 	cm.l.savings = s
 	cm.l.restoreSummary = sum
-	cm.l.checkpointedContainers = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -1069,16 +1067,18 @@ func (cm *containerManager) FailLoad(reason *string, ended *int) error {
 }
 
 // RestoreContainers returns the names of the containers that the checkpoint
-// that the sandbox is being restored from holds, sorted: those that its
-// restore brings back, which RestoreSubcontainer restores. It fails unless the
-// root container's restore read the checkpoint and the restore has not ended,
-// as RestoreSubcontainer would.
+// that the sandbox was restored from holds, sorted: those that its restore
+// brings back, which RestoreSubcontainer restores. It answers from the restore
+// of the root container on, for the sandbox's life: a container whose name the
+// checkpoint does not hold, created as the restore goes on or after it ended,
+// is not the checkpoint's. It fails for a sandbox that was not restored from a
+// checkpoint, or whose root container's restore has not read it yet.
 func (cm *containerManager) RestoreContainers(_ *struct{}, names *[]string) error {
 	log.Debugf("containerManager.RestoreContainers")
 	cm.l.mu.Lock()
 	defer cm.l.mu.Unlock()
-	if cm.l.state != restoringUnstarted || cm.l.checkpointedContainers == nil {
-		return fmt.Errorf("sandbox is not being restored, or has not read its checkpoint yet: state=%s", cm.l.state)
+	if cm.l.checkpointedContainers == nil {
+		return fmt.Errorf("sandbox was not restored from a checkpoint, or has not read it yet: state=%s", cm.l.state)
 	}
 	*names = slices.Clone(cm.l.checkpointedContainers)
 	return nil
