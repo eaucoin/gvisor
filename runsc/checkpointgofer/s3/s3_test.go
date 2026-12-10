@@ -34,6 +34,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
@@ -486,16 +487,19 @@ func TestPagesReadRetriesWhileRunning(t *testing.T) {
 // longer than that, though it then delivers, its GET going on rather than cut.
 func TestPagesReadRetrying(t *testing.T) {
 	watchdog := pagesRetryWatchdogTimeout
-	pagesRetryWatchdogTimeout = 200 * time.Millisecond
 	t.Cleanup(func() { pagesRetryWatchdogTimeout = watchdog })
 	const stall = 5 * 200 * time.Millisecond
 	for _, tc := range []struct {
 		name string
+		// watchdog is pagesRetryWatchdogTimeout, 200 ms if zero.
+		watchdog time.Duration
 		// fault is the store's, until back is closed; it answers as it
 		// does by default once fault returns false.
 		fault func(t *testing.T, w http.ResponseWriter, r *http.Request, back <-chan struct{}) bool
 		// gets is the most requests the store may have had once the
-		// reader says it retries, if positive.
+		// reader says it retries, if positive: the store holds those past
+		// it until it is back, so that the reader must say it retries
+		// before it makes more, or by its watchdog.
 		gets int
 	}{
 		{
@@ -504,7 +508,10 @@ func TestPagesReadRetrying(t *testing.T) {
 				s3test.ResetConnection(t, w, "")
 				return true
 			},
-			gets: 2,
+			// The first failed request, not the watchdog, which would
+			// end the held one.
+			gets:     1,
+			watchdog: time.Minute,
 		},
 		{
 			name: "silent",
@@ -529,15 +536,28 @@ func TestPagesReadRetrying(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			pagesRetryWatchdogTimeout = 200 * time.Millisecond
+			if tc.watchdog != 0 {
+				pagesRetryWatchdogTimeout = tc.watchdog
+			}
 			s := s3test.NewStore(t)
 			obj := testObject(64 << 10)
 			s.SetObject(checkpointfiles.PagesFileName, obj)
 			back := make(chan struct{})
+			var requests atomicbitops.Int32
 			s.Fault = func(w http.ResponseWriter, r *http.Request, op string, n int) bool {
 				select {
 				case <-back:
 					return false
 				default:
+				}
+				if tc.gets > 0 && int(requests.Add(1)) > tc.gets {
+					select {
+					case <-back:
+						return false
+					case <-r.Context().Done():
+						return true
+					}
 				}
 				return tc.fault(t, w, r, back)
 			}
@@ -564,9 +584,6 @@ func TestPagesReadRetrying(t *testing.T) {
 			}
 			if took := time.Since(start); took > stall {
 				t.Errorf("Retrying turned true %v after the read began, want within %v", took, stall)
-			}
-			if got := len(s.Ops()); tc.gets > 0 && got > tc.gets {
-				t.Errorf("Retrying turned true after %d requests, want at most %d", got, tc.gets)
 			}
 			close(back)
 			if c := <-done; c.N != uint64(len(obj)) || c.Err != nil || !bytes.Equal(buf, obj) {
