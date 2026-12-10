@@ -9,6 +9,7 @@ cc_binary(
     name = "abwriter",
     testonly = 1,
     srcs = ["abwriter.c"],
+    linkopts = ["-lpthread"],
     linkstatic = 1,
     visibility = ["//runsc/container:__pkg__"],
 )

@@ -110,9 +110,18 @@ func cowConf(t *testing.T, conf *config.Config, writeRate uint64, cow bool, brk 
 	return withRootDir(t, c)
 }
 
-// gap returns the longest time that abwriter was kept from running since it
-// was last asked.
+// gap returns the longest time that abwriter's ticker process was kept from
+// running since abwriter was last asked.
 func (w *abwriter) gap() time.Duration {
+	w.t.Helper()
+	process, _ := w.gaps()
+	return process
+}
+
+// gaps returns the longest times that abwriter's ticker process and its
+// ticker thread, which shares its memory manager, were kept from running since
+// abwriter was last asked.
+func (w *abwriter) gaps() (process, thread time.Duration) {
 	w.t.Helper()
 	if err := w.cont.SignalContainer(unix.SIGUSR2, false /* all */); err != nil {
 		w.t.Fatalf("error signaling abwriter: %v", err)
@@ -122,14 +131,19 @@ func (w *abwriter) gap() time.Duration {
 		w.t.Fatalf("abwriter did not report its longest gap: %v", err)
 	}
 	us, ok := strings.CutPrefix(got, "GAP ")
-	if !ok {
-		w.t.Fatalf("abwriter reported %q, want its longest gap", got)
+	fields := strings.Fields(us)
+	if !ok || len(fields) != 2 {
+		w.t.Fatalf("abwriter reported %q, want its longest gaps", got)
 	}
-	n, err := strconv.ParseUint(us, 10, 64)
-	if err != nil {
-		w.t.Fatalf("abwriter reported %q: %v", got, err)
+	var gaps [2]time.Duration
+	for i, f := range fields {
+		n, err := strconv.ParseUint(f, 10, 64)
+		if err != nil {
+			w.t.Fatalf("abwriter reported %q: %v", got, err)
+		}
+		gaps[i] = time.Duration(n) * time.Microsecond
 	}
-	return time.Duration(n) * time.Microsecond
+	return gaps[0], gaps[1]
 }
 
 // hugeCaptures returns true if the sandboxes of conf back application memory
@@ -172,9 +186,11 @@ const cowABDeltas = 5
 
 // cowABSample is what TestCheckpointCoWAB measured of one checkpoint.
 type cowABSample struct {
-	// gap is the writer's longest gap during the checkpoint, and pause the
-	// pause that the sandbox reported.
-	gap, pause time.Duration
+	// gap is the writer's ticker process's longest gap during the
+	// checkpoint, threadGap its ticker thread's, which waits for what the
+	// writer's own faults wait for, and pause the pause that the sandbox
+	// reported.
+	gap, threadGap, pause time.Duration
 	// cow is the checkpoint's copy-on-write summary, nil if it had none.
 	cow *summary.CoW
 }
@@ -198,16 +214,19 @@ func percentile(ds []time.Duration, p float64) time.Duration {
 	return ds[min(max(i, 0), len(ds)-1)]
 }
 
-// describeCoWAB sums up samples in one line: the gap, the pause and what is left of
-// the gap beyond the pause, at p50 and the most; and of copy-on-write saves,
-// the freeze, the longest pre-arm step, the pre-arm's wait for locks, the copy,
-// and the longest staging wait.
+// describeCoWAB sums up samples in one line: the gap of the ticker process,
+// that of the ticker thread, the pause and what is left of each gap beyond the
+// pause, at p50 and the most; and of copy-on-write saves, the freeze, the
+// longest pre-arm step, the pre-arm's wait for locks, the copy, and the
+// longest staging wait.
 func describeCoWAB(samples []cowABSample) string {
-	var gaps, pauses, beyond, freezes, steps, lockWaits, copies, waits []time.Duration
+	var gaps, threadGaps, pauses, beyond, threadBeyond, freezes, steps, lockWaits, copies, waits []time.Duration
 	for _, s := range samples {
 		gaps = append(gaps, s.gap)
+		threadGaps = append(threadGaps, s.threadGap)
 		pauses = append(pauses, s.pause)
 		beyond = append(beyond, s.gap-s.pause)
+		threadBeyond = append(threadBeyond, s.threadGap-s.pause)
 		if c := s.cow; c != nil {
 			freezes = append(freezes, time.Duration(c.Freeze))
 			steps = append(steps, time.Duration(c.PreArmLongestStep))
@@ -217,7 +236,7 @@ func describeCoWAB(samples []cowABSample) string {
 		}
 	}
 	ms := func(d time.Duration) string { return fmt.Sprintf("%.1f", float64(d)/float64(time.Millisecond)) }
-	line := fmt.Sprintf("n=%d gap %s/%s pause %s/%s beyond %s/%s", len(samples), ms(percentile(gaps, 50)), ms(percentile(gaps, 100)), ms(percentile(pauses, 50)), ms(percentile(pauses, 100)), ms(percentile(beyond, 50)), ms(percentile(beyond, 100)))
+	line := fmt.Sprintf("n=%d gap %s/%s thread-gap %s/%s pause %s/%s beyond %s/%s thread-beyond %s/%s", len(samples), ms(percentile(gaps, 50)), ms(percentile(gaps, 100)), ms(percentile(threadGaps, 50)), ms(percentile(threadGaps, 100)), ms(percentile(pauses, 50)), ms(percentile(pauses, 100)), ms(percentile(beyond, 50)), ms(percentile(beyond, 100)), ms(percentile(threadBeyond, 50)), ms(percentile(threadBeyond, 100)))
 	if len(freezes) != 0 {
 		line += fmt.Sprintf(" freeze %s pre-arm-step %s/%s pre-arm-lock-wait %s/%s copy %s staging-wait %s", ms(percentile(freezes, 50)), ms(percentile(steps, 50)), ms(percentile(steps, 100)), ms(percentile(lockWaits, 50)), ms(percentile(lockWaits, 100)), ms(percentile(copies, 50)), ms(percentile(waits, 100)))
 	}
@@ -231,16 +250,17 @@ func describeCoWAB(samples []cowABSample) string {
 // dirty tracking) and then deltas, each of the one before, with dirty tracking
 // and the captured pages verified: every page that a checkpoint writes must be
 // the page at its save point, and the images, restored, must pass the
-// writer's check of every page. The writer's longest gap during each
-// checkpoint, which is how long the checkpoint kept the sandbox from running,
-// and the pause that the sandbox reports, are summed up per arm beside those
-// of checkpoints that are not copy-on-write, which write their pages in the
-// pause, in a few lines at the end: the sandboxes' own logs are kept quiet,
-// so that the test's output stays small enough to be shown. Where application
-// memory is backed by huge pages (hugeCaptures), a copy-on-write checkpoint
-// whose writer outpaces its store may fail on its staging, as a live save
-// may, and the next one saves what it would have: that ends its arm, which
-// says so, and an arm whose first checkpoint failed so checks the writer
+// writer's check of every page. The longest gaps of the writer's ticker
+// process and of its ticker thread during each checkpoint, which are how long
+// the checkpoint kept the sandbox, and the writer's own memory manager, from
+// running, and the pause that the sandbox reports, are summed up per arm
+// beside those of checkpoints that are not copy-on-write, which write their
+// pages in the pause, in a few lines at the end: the sandboxes' own logs are
+// kept quiet, so that the test's output stays small enough to be shown. Where
+// application memory is backed by huge pages (hugeCaptures), a copy-on-write
+// checkpoint whose writer outpaces its store may fail on its staging, as a
+// live save may, and the next one saves what it would have: that ends its arm,
+// which says so, and an arm whose first checkpoint failed so checks the writer
 // running on instead, its memory intact; the arms ended so are counted.
 // Elsewhere every checkpoint must succeed.
 func TestCheckpointCoWAB(t *testing.T) {
@@ -307,7 +327,8 @@ func TestCheckpointCoWAB(t *testing.T) {
 								}
 								t.Fatalf("error checkpointing (parent %q): %v", parent, err)
 							}
-							s := cowABSample{gap: w.gap(), pause: time.Duration(sum.Save.Pause), cow: sum.CoW}
+							gap, threadGap := w.gaps()
+							s := cowABSample{gap: gap, threadGap: threadGap, pause: time.Duration(sum.Save.Pause), cow: sum.CoW}
 							checkCoWSummary(t, image, &sum, cow)
 							return image, s, true
 						}
