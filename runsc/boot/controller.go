@@ -19,7 +19,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"path"
+	"slices"
 	"strconv"
 	gtime "time"
 
@@ -558,6 +560,9 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		return err
 	}
 	cm.restorer.checkpointedSpecs = specs
+	cm.l.mu.Lock()
+	cm.l.checkpointedContainers = slices.Sorted(maps.Keys(specs))
+	cm.l.mu.Unlock()
 
 	checkpointVersion := cm.restorer.metadata[VersionKey]
 	currentVersion := version.Version()
@@ -840,6 +845,7 @@ func (cm *containerManager) onRestoreFailed(err error) {
 	cm.l.mu.Lock()
 	cm.l.state = restoreFailed
 	cm.l.restoreErr = err
+	cm.l.checkpointedContainers = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -852,6 +858,7 @@ func (cm *containerManager) onRestoreDone(s sentryapi.Savings, sum *summary.Wait
 	cm.l.state = restored
 	cm.l.savings = s
 	cm.l.restoreSummary = sum
+	cm.l.checkpointedContainers = nil
 	cm.l.mu.Unlock()
 	cm.l.restoreDone.Broadcast()
 	cm.restorer = nil
@@ -1058,6 +1065,22 @@ func (cm *containerManager) KillPaused(args *sentryapi.SignalArgs, _ *struct{}) 
 func (cm *containerManager) FailLoad(reason *string, ended *int) error {
 	log.Debugf("containerManager.FailLoad: %s", *reason)
 	*ended = pgalloc.FailAsyncPageLoads(*reason)
+	return nil
+}
+
+// RestoreContainers returns the names of the containers that the checkpoint
+// that the sandbox is being restored from holds, sorted: those that its
+// restore brings back, which RestoreSubcontainer restores. It fails unless the
+// root container's restore read the checkpoint and the restore has not ended,
+// as RestoreSubcontainer would.
+func (cm *containerManager) RestoreContainers(_ *struct{}, names *[]string) error {
+	log.Debugf("containerManager.RestoreContainers")
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	if cm.l.state != restoringUnstarted || cm.l.checkpointedContainers == nil {
+		return fmt.Errorf("sandbox is not being restored, or has not read its checkpoint yet: state=%s", cm.l.state)
+	}
+	*names = slices.Clone(cm.l.checkpointedContainers)
 	return nil
 }
 
