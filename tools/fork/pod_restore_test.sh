@@ -216,7 +216,11 @@ running() {
 # init_completed NAME RUNSC checks that the init container of pod NAME exited
 # with status 0, and that runsc ran it if RUNSC is "ran", or never did if it is
 # "skipped", as in a pod restored from a checkpoint that does not hold it:
-# runsc logs each command it runs, with its arguments, under its sandbox's ID.
+# runsc logs each command it runs, with its arguments, under its sandbox's ID,
+# and a command run on a container names it last. Other commands that the shim
+# runs for the container name it only in their log file's path, as runsc
+# restore-containers does on its sandbox to learn whether the checkpoint holds
+# it.
 init_completed() {
   local -r name="$1" want="$2"
   local status sandbox id got=skipped
@@ -232,7 +236,7 @@ init_completed() {
     echo "pod ${name} has no init container" >&2
     return 1
   fi
-  if on_node grep -rqF "${id}" "/var/log/runsc/${sandbox}"; then
+  if on_node grep -rqE "Args: \[.* ${id}\]$" "/var/log/runsc/${sandbox}"; then
     got=ran
   fi
   if [[ "${got}" != "${want}" ]]; then
