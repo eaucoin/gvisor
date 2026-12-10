@@ -69,3 +69,9 @@ series/40-restore-reads-by-url on series/39-pages-cache
 series/41-save-restore-socket on series/40-restore-reads-by-url
 # A save over the save/restore socket can have the sandbox's filesystems synced once the socket has answered, and a save/restore binary that fails says why (runsc checkpoint --save-restore-exec-sync; control, runsc).
 series/42-save-restore-sync on series/41-save-restore-socket
+# Checkpoints can be copy-on-write: the sandbox is paused only while their save point is taken, and its memory is written as it runs; a checkpoint that ends the sandbox can be aborted (--cow, runsc checkpoint --abort-release; pgalloc, mm, kernel, state, control, runsc).
+series/43-cow-saves on series/42-save-restore-sync
+# A sandbox being restored says which containers its checkpoint holds, and a checkpoint gofer writes its served file only once it reads a pages file (runsc restore-containers; runsc/boot, shim, s3 checkpoint gofer).
+series/44-restore-containers on series/43-cow-saves
+# Tests and a signal fix: a destroyed container can no longer be signalled, and the s3 retry and mm fault tests no longer depend on timing or on the platform (runsc/container, s3 checkpoint gofer, mm).
+series/45-test-fixes on series/44-restore-containers
