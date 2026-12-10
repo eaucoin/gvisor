@@ -61,8 +61,10 @@ type byteRange struct {
 }
 
 // newServedBytes returns a servedBytes that keeps its counts in the file at
-// path, written before it returns, then within servedFileEvery of each
-// change, until close.
+// path, written within servedFileEvery of each change, until close. It writes
+// nothing until it has counted a GET: a FileServer that reads no pages file,
+// as runsc image inspect's reads only the image's metadata, leaves the file to
+// the one that does, a restore's, whose options it shares.
 func newServedBytes(path string) *servedBytes {
 	s := &servedBytes{
 		path:   path,
@@ -70,7 +72,6 @@ func newServedBytes(path string) *servedBytes {
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
 	}
-	s.write(servedCounts{})
 	go s.writeMain()
 	return s
 }
@@ -175,7 +176,9 @@ func (s *servedBytes) writeMain() {
 	for {
 		select {
 		case <-s.stop:
-			s.write(s.counts())
+			if c := s.counts(); c != written {
+				s.write(c)
+			}
 			return
 		case <-ticker.C:
 			if c := s.counts(); c != written {
@@ -217,7 +220,8 @@ func writeFileAtomically(path string, b []byte) error {
 	return nil
 }
 
-// close writes s's file for the last time, and stops writing it. It is
+// close writes s's file for the last time, if its counts changed since it
+// last wrote it, and stops writing it. It is
 // idempotent, as FileServer.Destroy is.
 func (s *servedBytes) close() {
 	s.stopOnce.Do(func() { close(s.stop) })
