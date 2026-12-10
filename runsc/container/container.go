@@ -1015,9 +1015,10 @@ func (c *Container) signalRunning(sig unix.Signal, all bool) error {
 		return fmt.Errorf("checking if sandbox is running: %w", err)
 	}
 	if !running {
-		// Every process of a Stopped container whose sandbox is gone has
-		// ended, so SIGKILL has nothing left to do.
-		if c.Status == Stopped && sig == unix.SIGKILL {
+		// Every process of a Stopped container whose sandbox died has
+		// ended, so SIGKILL has nothing left to do. A container that was
+		// destroyed has no sandbox any more, and nothing to signal.
+		if c.Status == Stopped && sig == unix.SIGKILL && c.Sandbox != nil {
 			return nil
 		}
 		return fmt.Errorf("sandbox is not running")
