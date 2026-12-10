@@ -366,6 +366,48 @@ func TestDirtyTrackingArmInStepsBoundsVisits(t *testing.T) {
 	}
 }
 
+func TestDirtyTrackingArmInStepsBoundsHold(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, _ := dirtyTestMM(t, ctx)
+	// Pmas apart, so that they do not merge, each written since tracking
+	// started: a step arms each, and finds the clock 300 us later every time
+	// it looks, as an arm slowed down by the host would.
+	const nvmas = 32
+	for v := 0; v < nvmas; v++ {
+		addr, err := mm.MMap(ctx, memmap.MMapOpts{
+			Length:   hostarch.PageSize,
+			Addr:     hostarch.Addr(64<<30 + v*16*hostarch.PageSize),
+			Fixed:    true,
+			Private:  true,
+			Perms:    hostarch.ReadWrite,
+			MaxPerms: hostarch.AnyAccess,
+		})
+		if err != nil {
+			t.Fatalf("MMap: %v", err)
+		}
+		fault(t, ctx, mm, addr, hostarch.Write)
+	}
+	now := time.Unix(0, 0)
+	dirtyArmClock = func() time.Time {
+		now = now.Add(300 * time.Microsecond)
+		return now
+	}
+	defer func() { dirtyArmClock = time.Now }()
+	// Neither the step's bytes nor its visits bound it: its time does, at
+	// about four pmas a step.
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 1<<30)
+	if want := nvmas / 4; steps < want {
+		t.Errorf("armed %d pmas in %d steps, want at least %d: a step holds the locks for at most %v", nvmas, steps, want, dirtyArmStepHold)
+	}
+	mm.activeMu.RLock()
+	defer mm.activeMu.RUnlock()
+	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
+		if !pseg.ValuePtr().dirtyArmed {
+			t.Errorf("pma %v not armed", pseg.Range())
+		}
+	}
+}
+
 func TestDirtyTrackingArmInStepsSplitsAtHugePages(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, _ := recordingTestMM(t, ctx)
