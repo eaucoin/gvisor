@@ -39,6 +39,7 @@ go_library(
         "read.go",
         "read_control.go",
         "restore.go",
+        "restore_containers.go",
         "resume.go",
         "run.go",
         "sandboxexec.go",
