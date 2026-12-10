@@ -384,10 +384,16 @@ func (cm *containerManager) Checkpoint(o *controlapi.SaveOpts, reply *controlapi
 
 // AbortRelease aborts the copy-on-write release under way, a checkpoint that
 // kills the sandbox: its tasks resume once its save point is taken, and the
-// sandbox runs on. It fails if there is none to abort, or if its pages are
-// already written.
+// sandbox runs on. It fails with sentryapi.AbortReleaseCoWOff in a sandbox
+// that does not take copy-on-write checkpoints, whose releases never can be;
+// otherwise if there is none to abort, or if its pages are already written.
 func (cm *containerManager) AbortRelease(_ *struct{}, _ *struct{}) error {
 	log.Debugf("containerManager.AbortRelease")
+	// The sandbox's configuration, not its kernel, which a restore replaces
+	// before it configures copy-on-write in the new one.
+	if cm.l.root.conf.CoW != config.CoWOn {
+		return errors.New(sentryapi.AbortReleaseCoWOff)
+	}
 	if !state.AbortRelease() {
 		return fmt.Errorf("no copy-on-write release to abort")
 	}

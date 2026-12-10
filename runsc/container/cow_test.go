@@ -881,6 +881,45 @@ func TestCheckpointCoWAbortExitStatus(t *testing.T) {
 	}
 }
 
+// TestCheckpointAbortReleaseCoWOff checks that an abort of a release is
+// refused apart in a sandbox that does not take copy-on-write checkpoints,
+// whose releases cannot be aborted: Sandbox.AbortRelease fails with ErrCoWOff,
+// and runsc checkpoint --abort-release, the binary, exits with status 6;
+// whereas in one that does, with no release under way, the abort fails
+// otherwise. The container runs on either way.
+func TestCheckpointAbortReleaseCoWOff(t *testing.T) {
+	for name, v := range cowVariants(t) {
+		if !v.base {
+			continue
+		}
+		for _, cow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/cow=%t", name, cow), func(t *testing.T) {
+				c := cowConf(t, v.conf, 0 /* writeRate */, cow, config.DirtyTrackingBreakNone)
+				w := startABWriter(t, c, "64", "10")
+				err := w.cont.Sandbox.AbortRelease()
+				if err == nil {
+					t.Fatalf("AbortRelease with no release under way succeeded")
+				}
+				if got := errors.Is(err, sandbox.ErrCoWOff); got != !cow {
+					t.Errorf("AbortRelease: %v; ErrCoWOff %t, want %t", err, got, !cow)
+				}
+				cmd := exec.Command(specutils.ExePath, append(c.ToFlags(), "checkpoint", "--abort-release", w.cont.ID)...)
+				out, err := cmd.CombinedOutput()
+				var exitErr *exec.ExitError
+				if !errors.As(err, &exitErr) {
+					t.Fatalf("runsc checkpoint --abort-release with no release under way: %v, want it to fail: %s", err, out)
+				}
+				if got := exitErr.ExitCode() == 6; got != !cow {
+					t.Errorf("runsc checkpoint --abort-release: exit status %d, want 6: %t: %s", exitErr.ExitCode(), !cow, out)
+				}
+				if got := w.check(); !strings.HasPrefix(got, "PASS ") {
+					t.Errorf("abwriter's check after the refused abort: %s", got)
+				}
+			})
+		}
+	}
+}
+
 // cowSocketListener runs test_app's save/restore listener in a container with
 // conf, on a socket that copy-on-write checkpoints are given.
 type cowSocketListener struct {
