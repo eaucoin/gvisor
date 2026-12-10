@@ -188,6 +188,12 @@ const ContMgrKillPaused = "containerManager.KillPaused"
 // containerManager.FailLoad).
 const ContMgrFailLoad = "containerManager.FailLoad"
 
+// ContMgrRestoreContainers returns the names of the containers that the
+// checkpoint that the sandbox is being restored from holds, once its root
+// container is restored and until the restore ends (see
+// containerManager.RestoreContainers).
+const ContMgrRestoreContainers = "containerManager.RestoreContainers"
+
 // ContMgrWait waits on the init process of the container and returns its
 // ExitStatus.
 const ContMgrWait = "containerManager.Wait"
