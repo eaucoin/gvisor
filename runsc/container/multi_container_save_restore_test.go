@@ -231,10 +231,13 @@ func testMultiContainerCheckpointRestore(t *testing.T, conf *config.Config, comp
 	}
 }
 
-// TestMultiContainerRestoreContainers checks that a sandbox being restored
-// tells the names of the containers that its checkpoint holds once its root
-// container is restored (runsc restore-containers), from what it read then,
-// until its restore ends.
+// TestMultiContainerRestoreContainers checks that a sandbox restored from a
+// checkpoint tells the names of the containers that its checkpoint holds, from
+// what it read as its root container was restored (runsc restore-containers):
+// once its root container is restored, once every container it holds is, and
+// after its restore ended, so that a container added after the checkpoint is
+// known absent whenever it is created; and that a sandbox that was not
+// restored refuses to tell.
 func TestMultiContainerRestoreContainers(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	rootDir, cleanup, err := testutil.SetupRootDir()
@@ -263,7 +266,8 @@ func TestMultiContainerRestoreContainers(t *testing.T) {
 		t.Fatalf("error starting containers: %v", err)
 	}
 	defer cleanup()
-	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone}); err != nil {
+	// The checkpointed sandbox runs on, not restored from a checkpoint.
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelNone, Resume: true}); err != nil {
 		t.Fatalf("error checkpointing: %v", err)
 	}
 
@@ -298,11 +302,20 @@ func TestMultiContainerRestoreContainers(t *testing.T) {
 			t.Errorf("RestoreContainers = %v, want %v", got, want)
 		}
 	}
+	want := []string{"app", "pod"}
+	// Every container that the checkpoint holds is restored: the kernel
+	// starts, and the restore goes on.
+	if got, err := restored[0].RestoreContainers(); err != nil || !slices.Equal(got, want) {
+		t.Errorf("RestoreContainers once every container is restored = %v, %v; want %v", got, err, want)
+	}
 	if err := restored[0].WaitRestore(); err != nil {
 		t.Fatalf("WaitRestore: %v", err)
 	}
-	if got, err := restored[0].RestoreContainers(); err == nil {
-		t.Errorf("RestoreContainers after the restore ended = %v, want an error", got)
+	if got, err := restored[0].RestoreContainers(); err != nil || !slices.Equal(got, want) {
+		t.Errorf("RestoreContainers after the restore ended = %v, %v; want %v", got, err, want)
+	}
+	if got, err := conts[0].RestoreContainers(); err == nil {
+		t.Errorf("RestoreContainers of a sandbox that was not restored = %v, want an error", got)
 	}
 }
 
