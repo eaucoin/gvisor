@@ -713,7 +713,10 @@ A container created from the checkpoint whose name
 (`io.kubernetes.cri.container-name`) the checkpoint does not hold runs nothing:
 it is created, and exits with status 0 once started, without runsc. So a pod
 restores with its init containers completed, as they were when it was
-checkpointed, rather than running them again.
+checkpointed, rather than running them again. The shim asks the sandbox, being
+restored from the checkpoint since its root container was, which containers the
+checkpoint holds (`runsc restore-containers`): the checkpoint is not read again,
+nor a checkpoint gofer started again for one in an object store.
 
 ### Incremental checkpoints through the shim
 

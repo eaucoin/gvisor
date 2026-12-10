@@ -398,24 +398,21 @@ func (r *Runsc) Checkpoint(context context.Context, id string, opts *CheckpointO
 	return nil
 }
 
-// ImageInfo is the part of a checkpoint image's description by "runsc image
-// inspect" that the shim reads.
-type ImageInfo struct {
-	// Containers are the names of the containers that the checkpoint holds.
-	Containers []string `json:"containers"`
-}
-
-// ImageInspect describes the checkpoint image in imagePath.
-func (r *Runsc) ImageInspect(context context.Context, imagePath string) (*ImageInfo, error) {
-	data, stderr, err := cmdOutput(r.command(context, "image", "inspect", "--json", imagePath), false)
+// RestoreContainers returns the names of the containers that the checkpoint
+// that the sandbox of the container id is being restored from holds, as the
+// sandbox read them ("runsc restore-containers").
+func (r *Runsc) RestoreContainers(context context.Context, id string) ([]string, error) {
+	data, stderr, err := cmdOutput(r.command(context, "restore-containers", id), false)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s", err, stderr)
 	}
-	var info ImageInfo
-	if err := json.Unmarshal(data, &info); err != nil {
-		return nil, fmt.Errorf("image inspect printed %q: %w", data, err)
+	var out struct {
+		Containers []string `json:"containers"`
 	}
-	return &info, nil
+	if err := json.Unmarshal(data, &out); err != nil {
+		return nil, fmt.Errorf("restore-containers printed %q: %w", data, err)
+	}
+	return out.Containers, nil
 }
 
 // FSCheckpoint will fscheckpoint a container.
