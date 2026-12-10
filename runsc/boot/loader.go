@@ -371,8 +371,8 @@ type Loader struct {
 	restoreSummary *summary.WaitRestore
 
 	// checkpointedContainers holds the names of the containers that the
-	// checkpoint that the sandbox is being restored from holds, sorted,
-	// from the restore of its root container until the restore ends.
+	// checkpoint that the sandbox was restored from holds, sorted, from the
+	// restore of its root container on, for the sandbox's life.
 	//
 	// +checklocks:mu
 	checkpointedContainers []string
