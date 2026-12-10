@@ -35,9 +35,9 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// fakeRunsc writes a runsc that "image inspect" finds the containers named in
-// any image, and returns options that run it. It logs the arguments of each
-// run to the returned file.
+// fakeRunsc writes a runsc whose "restore-containers" finds the containers
+// named in the checkpoint of any sandbox, and returns options that run it. It
+// logs the arguments of each run to the returned file.
 func fakeRunsc(t *testing.T, names ...string) (*Options, string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -68,6 +68,7 @@ func TestCheckpointHolds(t *testing.T) {
 	subcontainer := func(name string) map[string]string {
 		annotations := map[string]string{
 			specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+			specutils.ContainerdSandboxIDAnnotation:     "pod",
 		}
 		if name != "" {
 			annotations[specutils.ContainerdContainerNameAnnotation] = name
@@ -78,9 +79,9 @@ func TestCheckpointHolds(t *testing.T) {
 		name        string
 		annotations map[string]string
 		want        bool
-		// inspected is whether the shim asks runsc which containers the
-		// checkpoint holds.
-		inspected bool
+		// asked is whether the shim asks runsc which containers the
+		// sandbox's checkpoint holds.
+		asked bool
 	}{
 		{
 			name: "root container",
@@ -94,13 +95,13 @@ func TestCheckpointHolds(t *testing.T) {
 			name:        "named subcontainer held",
 			annotations: subcontainer("app"),
 			want:        true,
-			inspected:   true,
+			asked:       true,
 		},
 		{
 			name:        "named subcontainer absent",
 			annotations: subcontainer("init"),
 			want:        false,
-			inspected:   true,
+			asked:       true,
 		},
 		{
 			name:        "unnamed subcontainer",
@@ -110,7 +111,7 @@ func TestCheckpointHolds(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, argsLog := fakeRunsc(t, "sandbox", "app")
-			got, err := checkpointHolds(t.Context(), "/ckpt", writeBundle(t, tc.annotations), "k8s.io", opts)
+			got, err := checkpointHolds(t.Context(), writeBundle(t, tc.annotations), "k8s.io", opts)
 			if err != nil {
 				t.Fatalf("checkpointHolds: %v", err)
 			}
@@ -121,16 +122,28 @@ func TestCheckpointHolds(t *testing.T) {
 			if err != nil && !errors.Is(err, os.ErrNotExist) {
 				t.Fatal(err)
 			}
-			if inspected := strings.HasSuffix(string(args), " image inspect --json /ckpt\n"); inspected != tc.inspected || strings.Count(string(args), "\n") > 1 {
-				t.Errorf("runsc ran with %q, want one run of image inspect: %t", args, tc.inspected)
+			if asked := strings.HasSuffix(string(args), " restore-containers pod\n"); asked != tc.asked || strings.Count(string(args), "\n") > 1 {
+				t.Errorf("runsc ran with %q, want one run of restore-containers of the sandbox: %t", args, tc.asked)
 			}
 		})
 	}
 
 	t.Run("runsc fails", func(t *testing.T) {
 		opts := &Options{BinaryName: "/bin/false", Root: t.TempDir()}
-		if _, err := checkpointHolds(t.Context(), "/ckpt", writeBundle(t, subcontainer("app")), "k8s.io", opts); err == nil {
+		if _, err := checkpointHolds(t.Context(), writeBundle(t, subcontainer("app")), "k8s.io", opts); err == nil {
 			t.Errorf("checkpointHolds succeeded with a runsc that fails")
+		}
+	})
+
+	t.Run("no sandbox", func(t *testing.T) {
+		opts, argsLog := fakeRunsc(t, "sandbox", "app")
+		annotations := subcontainer("app")
+		delete(annotations, specutils.ContainerdSandboxIDAnnotation)
+		if _, err := checkpointHolds(t.Context(), writeBundle(t, annotations), "k8s.io", opts); err == nil {
+			t.Errorf("checkpointHolds succeeded for a container that names no sandbox")
+		}
+		if _, err := os.Stat(argsLog); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("runsc ran for a container that names no sandbox: %v", err)
 		}
 	})
 }

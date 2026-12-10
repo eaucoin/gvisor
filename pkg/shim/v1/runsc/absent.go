@@ -34,18 +34,20 @@ import (
 	"gvisor.dev/gvisor/runsc/specutils"
 )
 
-// checkpointHolds reports whether the checkpoint in imagePath holds the
-// container whose spec is in bundle.
+// checkpointHolds reports whether the checkpoint that the sandbox of the
+// container whose spec is in bundle is being restored from holds the
+// container.
 //
 // Only a named subcontainer can be absent from it: the root container's
 // restore brings back the whole sandbox, and runsc pairs a container whose
 // spec carries no name with one of the checkpoint's by creation order.
 //
-// runsc, which restores from the checkpoint, tells the containers it holds
-// from the checkpoint's own metadata, wherever the image lives: in imagePath,
-// or in an object store that a checkpoint gofer's options file in imagePath
-// selects.
-func checkpointHolds(ctx context.Context, imagePath, bundle, namespace string, opts *Options) (bool, error) {
+// The sandbox, restored from the checkpoint as its root container was, tells
+// the containers it holds from the checkpoint's metadata that it read then
+// (runsc restore-containers): the checkpoint is not read again, wherever it
+// lives, so that no second checkpoint gofer starts for an image in an object
+// store.
+func checkpointHolds(ctx context.Context, bundle, namespace string, opts *Options) (bool, error) {
 	spec, err := utils.ReadSpec(bundle)
 	if err != nil {
 		return false, fmt.Errorf("read oci spec: %w", err)
@@ -54,12 +56,16 @@ func checkpointHolds(ctx context.Context, imagePath, bundle, namespace string, o
 	if specutils.IsRootContainer(spec) || name == "" {
 		return true, nil
 	}
-	runsc := proc.NewRunsc(opts.Root, bundle, namespace, opts.BinaryName, opts.RunscConfig, spec)
-	info, err := runsc.ImageInspect(ctx, imagePath)
-	if err != nil {
-		return false, fmt.Errorf("checkpoint %q: %w", imagePath, err)
+	sandboxID, ok := specutils.SandboxID(spec)
+	if !ok {
+		return false, fmt.Errorf("container %q restored from a checkpoint names no sandbox", name)
 	}
-	return slices.Contains(info.Containers, name), nil
+	runsc := proc.NewRunsc(opts.Root, bundle, namespace, opts.BinaryName, opts.RunscConfig, spec)
+	held, err := runsc.RestoreContainers(ctx, sandboxID)
+	if err != nil {
+		return false, fmt.Errorf("the containers of the checkpoint that sandbox %q is restored from: %w", sandboxID, err)
+	}
+	return slices.Contains(held, name), nil
 }
 
 // absentProcess is the init process of a container that the checkpoint it is
