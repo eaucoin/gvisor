@@ -975,11 +975,29 @@ func (c *cowFile) findDataLocked(run memmap.FileRange, segEnd uint64) (memmap.Fi
 		return memmap.FileRange{}, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
 	}
 	c.holeCache = memmap.FileRange{run.Start, next}
-	next = min(next, run.End)
+	if next >= run.End {
+		return memmap.FileRange{run.End, run.End}, nil
+	}
 	// A page that holds data but is not in memory is swapped out: it is
-	// read, which swaps it in.
-	return memmap.FileRange{next, min(next+hostarch.PageSize, run.End)}, nil
+	// read, which swaps it in; and so are the pages not in memory that
+	// follow it, up to the next one that is, cowSwappedRunPages at most, as
+	// one piece, rather than a look and a seek each, as a swapped-out range
+	// would otherwise take. The piece is read with s.mu held, so marks wait
+	// for its swap-ins, cowSwappedRunPages of them at most (some ms from
+	// zswap, more from a disk); and those of its pages that are holes are
+	// read as zero, which commits them, cowSwappedRunPages-1 at most.
+	start := (next - run.Start) / hostarch.PageSize
+	end := start + 1
+	for end < uint64(len(resident)) && end-start < cowSwappedRunPages && resident[end]&1 == 0 {
+		end++
+	}
+	return memmap.FileRange{next, run.Start + end*hostarch.PageSize}, nil
 }
+
+// cowSwappedRunPages is the most pages, swapped out or holes, that
+// findDataLocked returns as one piece after a page that holds data but is not
+// in memory: those of a dirty tracking unit.
+const cowSwappedRunPages = 16
 
 // cowMincore and cowSeek are mincore and unix.Seek, which call cowSysHook
 // first, if it is not nil; and findDataLocked calls cowResidentHook, if it is

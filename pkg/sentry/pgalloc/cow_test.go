@@ -777,10 +777,11 @@ func TestCoWSaveHolesStayRight(t *testing.T) {
 	checkContents(t, loadTestImage(t, finish(t)), fr, want)
 }
 
-// TestCoWSaveReadsSwappedOutPages checks that a page that holds data but is
-// not in memory, swapped out, is saved as it is, not found a hole: it is read,
-// which swaps it in. The host's answer that page 5 is in memory is changed to
-// say that it is not.
+// TestCoWSaveReadsSwappedOutPages checks that pages that hold data but are not
+// in memory, swapped out, are saved as they are, not found holes: they are
+// read, which swaps them in, a run of them at once, with one seek, rather than
+// one seek each. The host's answer that pages 5 to 12 are in memory is changed
+// to say that they are not.
 func TestCoWSaveReadsSwappedOutPages(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
 	fr := allocate(t, f, 16*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
@@ -789,18 +790,57 @@ func TestCoWSaveReadsSwappedOutPages(t *testing.T) {
 		fillPage(f, fr.Start+i*page, 1)
 		patternPage(want[i*page:(i+1)*page], fr.Start+i*page, 2)
 	}
-	out := fr.Start + 5*page
+	out := pageRange(fr, 5, 8)
 	cowResidentHook = func(run memmap.FileRange, resident []byte) {
-		if run.Contains(out) {
-			resident[(out-run.Start)/page] = 0
+		for i := range resident {
+			if out.Contains(run.Start + uint64(i)*page) {
+				resident[i] = 0
+			}
 		}
 	}
 	defer func() { cowResidentHook = nil }()
+	n := countCoWSyscalls(t)
 	trackForCoW(f)
 	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
 	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute})
 	defer s.Cancel(errors.New("test failed"))
 	checkContents(t, loadTestImage(t, newTestPagesWriter(t).startSave(f, nil, opts)(t)), fr, want)
+	if d := n.seekData.Load(); d != 1 {
+		t.Errorf("the save seeked data %d times for %d pages swapped out in a row, want once", d, out.Length()/page)
+	}
+}
+
+// TestCoWSaveCapsSwappedOutRuns checks that a range of pages swapped out is
+// captured in pieces of cowSwappedRunPages at most, a seek each, so that a
+// capture holds the save's lock across a bounded number of swap-ins, and
+// commits a bounded number of holes. The host's answer that pages 4 to 35 are
+// in memory is changed to say that they are not.
+func TestCoWSaveCapsSwappedOutRuns(t *testing.T) {
+	f := newTestMemoryFile(t, testMemoryFileOpts{})
+	fr := allocate(t, f, 48*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+	want := make([]byte, fr.Length())
+	for i := uint64(0); i < 48; i++ {
+		fillPage(f, fr.Start+i*page, 1)
+		patternPage(want[i*page:(i+1)*page], fr.Start+i*page, 2)
+	}
+	out := pageRange(fr, 4, 2*cowSwappedRunPages)
+	cowResidentHook = func(run memmap.FileRange, resident []byte) {
+		for i := range resident {
+			if out.Contains(run.Start + uint64(i)*page) {
+				resident[i] = 0
+			}
+		}
+	}
+	defer func() { cowResidentHook = nil }()
+	n := countCoWSyscalls(t)
+	trackForCoW(f)
+	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute})
+	defer s.Cancel(errors.New("test failed"))
+	checkContents(t, loadTestImage(t, newTestPagesWriter(t).startSave(f, nil, opts)(t)), fr, want)
+	if d := n.seekData.Load(); d != 2 {
+		t.Errorf("the save seeked data %d times for %d pages swapped out in a row, want 2: pieces of %d pages", d, out.Length()/page, cowSwappedRunPages)
+	}
 }
 
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
