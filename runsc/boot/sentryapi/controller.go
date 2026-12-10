@@ -95,6 +95,11 @@ const ContMgrCheckpoint = "containerManager.Checkpoint"
 // ContMgrAbortRelease aborts the copy-on-write release under way.
 const ContMgrAbortRelease = "containerManager.AbortRelease"
 
+// AbortReleaseCoWOff is the error with which ContMgrAbortRelease refuses an
+// abort in a sandbox that does not take copy-on-write checkpoints (--cow=off),
+// whose releases cannot be aborted, as urpc carries it: its text.
+const AbortReleaseCoWOff = "copy-on-write checkpoints are off in this sandbox"
+
 // ContMgrPortForward starts port forwarding with the sandbox.
 const ContMgrPortForward = "containerManager.PortForward"
 
