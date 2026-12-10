@@ -3093,7 +3093,7 @@ func (s *Sandbox) ResumeWithOpts(cid string, opts ResumeOpts) error {
 }
 
 // RestoreContainers returns the names of the containers that the checkpoint
-// that the sandbox is being restored from holds, as
+// that the sandbox was restored from holds, as
 // containerManager.RestoreContainers says.
 func (s *Sandbox) RestoreContainers() ([]string, error) {
 	log.Debugf("Containers of the checkpoint that sandbox %q is restored from", s.ID)
