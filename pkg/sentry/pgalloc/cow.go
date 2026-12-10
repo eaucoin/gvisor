@@ -289,6 +289,12 @@ type CoWSave struct {
 	//
 	// +checklocks:mu
 	metadataBytes uint64
+
+	// residency is trimHoleLocked's buffer for mincore, one byte per page
+	// of cowSweepBytes.
+	//
+	// +checklocks:mu
+	residency [cowSweepBytes / hostarch.PageSize]byte
 }
 
 // NewCoWSave returns a copy-on-write save with the given options, to freeze
@@ -379,21 +385,13 @@ type cowFile struct {
 	// +checklocks:s.mu
 	holeEscapes []uint64
 
-	// dataCache and holeCache are the last data range and hole of the
-	// backing file that trimHoleLocked found, so that it seeks once for
-	// each rather than for each piece it is asked about. The cache may be
-	// stale, but never so as to lose a page: a pending page that it
-	// answers as a hole is still zero, since only a write or a punch,
-	// which capture it first, can make it otherwise (a read fault or a
-	// huge page may make it zero data), and one that it answers as data is
-	// read, whatever it has become. seeks counts its seeks, for tests.
+	// holeCache is the last hole of the backing file that trimHoleLocked
+	// found, from where it seeked to the next data, so that it seeks once
+	// for each hole rather than for each piece of it. It may be stale, but
+	// a pending page in it is still zero (see trimHoleLocked).
 	//
 	// +checklocks:s.mu
-	dataCache memmap.FileRange
-	// +checklocks:s.mu
 	holeCache memmap.FileRange
-	// +checklocks:s.mu
-	seeks uint64
 
 	// skipped holds the pending pages that writes of the path whose
 	// captures TestOnlyDisableCoWCapturePath disabled did not capture, at
@@ -883,12 +881,23 @@ func (c *cowFile) capturePieceLocked(run memmap.FileRange, sweep bool) uint64 {
 	return piece.End
 }
 
-// trimHoleLocked returns the first pages of run, which are all pending: if
-// they were never committed, as far as the save point's memory accounting
-// knows, and the backing file has no data there, they are zero, and
-// trimHoleLocked records them so, without reading them, which would commit
-// them, and returns true; otherwise it returns the pages of run up to the
-// first such hole, and false.
+// trimHoleLocked returns the first pages of run, which are all pending, at
+// most cowSweepBytes of them: if they were never committed, as far as the save
+// point's memory accounting knows, and the backing file has no data there,
+// they are zero, and trimHoleLocked records them so, without reading them,
+// which would commit them, and returns true; otherwise it returns the pages
+// of run up to the first such hole, and false.
+//
+// It asks the host which of the pages it looks at are in memory (mincore of
+// the Sentry's mapping), and only for one that is not whether the file holds
+// data there (SEEK_DATA), which may be swapped out, or where the hole it
+// starts ends: so it costs as much as the pages it returns, never as much as
+// the data around them, which seeking the end of the data (SEEK_HOLE) would
+// walk page by page (about 16 ms per GiB on shmem), with every write that
+// captures waiting for it. Pages that it returns as data are read, whatever
+// they have become since the save point; and a pending page that it finds a
+// hole is still zero, since only a write or a punch, which capture it first,
+// can make it otherwise.
 //
 // +checklocks:c.s.mu
 func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, error) {
@@ -897,28 +906,15 @@ func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, 
 	if i == len(segs) || segs[i].Start > run.Start {
 		panic(fmt.Sprintf("pending page %#x of MemoryFile %p is not in its memory accounting", run.Start, c.f))
 	}
-	run.End = min(run.End, segs[i].End)
+	run.End = min(run.End, segs[i].End, run.Start+cowSweepBytes)
 	if segs[i].KnownCommitted || c.f.opts.DiskBackedFile {
 		// Filesystems such as FUSE may answer SEEK_DATA without accounting
 		// for dirty page cache pages.
 		return run, false, nil
 	}
-	if !c.dataCache.Contains(run.Start) && !c.holeCache.Contains(run.Start) {
-		// Seek to the end of the segment, not of run: what is found is
-		// cached for the pieces that follow.
-		data, err := cowDataAtOrAfter(c.f.FD(), run.Start, segs[i].End)
-		c.seeks++
-		if err != nil {
-			return memmap.FileRange{}, false, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
-		}
-		c.holeCache = memmap.FileRange{run.Start, data.Start}
-		c.dataCache = data
-	}
-	var data memmap.FileRange
-	if c.holeCache.Contains(run.Start) {
-		data = memmap.FileRange{min(c.holeCache.End, run.End), min(c.holeCache.End, run.End)}
-	} else {
-		data = memmap.FileRange{run.Start, min(c.dataCache.End, run.End)}
+	data, err := c.findDataLocked(run, segs[i].End)
+	if err != nil {
+		return memmap.FileRange{}, false, err
 	}
 	if hole := (memmap.FileRange{run.Start, data.Start}); hole.Length() != 0 {
 		for page := hole.Start / hostarch.PageSize; page < hole.End/hostarch.PageSize; page++ {
@@ -936,28 +932,92 @@ func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, 
 	return data, false, nil
 }
 
-// cowDataAtOrAfter returns the first page-aligned data range of the file at
-// fd at or after off, ending at end at most, or an empty range at end if there
-// is none before end.
-func cowDataAtOrAfter(fd int, off, end uint64) (memmap.FileRange, error) {
-	data, err := unix.Seek(fd, int64(off), unix.SEEK_DATA)
-	if err == unix.ENXIO || (err == nil && uint64(data) >= end) {
+// findDataLocked returns the first data of the backing file in run, which
+// ends no further than segEnd, the end of its memory accounting segment, as
+// trimHoleLocked says: the pages from run.Start that are in memory, or the
+// first page that holds data after the hole that run starts with, or an
+// empty range at run.End if run is all hole.
+//
+// +checklocks:c.s.mu
+func (c *cowFile) findDataLocked(run memmap.FileRange, segEnd uint64) (memmap.FileRange, error) {
+	if c.holeCache.Contains(run.Start) {
+		end := min(c.holeCache.End, run.End)
 		return memmap.FileRange{end, end}, nil
 	}
+	resident := c.s.residency[:run.Length()/hostarch.PageSize]
+	var (
+		n   int
+		err error
+	)
+	c.f.forEachMappingSlice(run, func(bs []byte) {
+		if err == nil {
+			err = cowMincore(bs, resident[n:n+len(bs)/hostarch.PageSize])
+			n += len(bs) / hostarch.PageSize
+		}
+	})
 	if err != nil {
-		return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x: %w", off, err)
+		return memmap.FileRange{}, fmt.Errorf("failed to find the pages of MemoryFile backing file in memory: %w", err)
 	}
-	hole, err := unix.Seek(fd, data, unix.SEEK_HOLE)
+	if cowResidentHook != nil {
+		cowResidentHook(run, resident)
+	}
+	if resident[0]&1 != 0 {
+		k := 1
+		for k < len(resident) && resident[k]&1 != 0 {
+			k++
+		}
+		return memmap.FileRange{run.Start, run.Start + uint64(k)*hostarch.PageSize}, nil
+	}
+	// The next data up to the end of the segment, so that the hole is
+	// cached for the pieces of it that follow.
+	next, err := cowNextData(c.f.FD(), run.Start, segEnd)
 	if err != nil {
-		return memmap.FileRange{}, fmt.Errorf("SEEK_HOLE from %#x: %w", data, err)
+		return memmap.FileRange{}, fmt.Errorf("failed to find data ranges in MemoryFile backing file: %w", err)
 	}
-	if data < int64(off) || hole <= data {
-		return memmap.FileRange{}, fmt.Errorf("SEEK_DATA from %#x returned %#x, SEEK_HOLE returned %#x", off, data, hole)
+	c.holeCache = memmap.FileRange{run.Start, next}
+	next = min(next, run.End)
+	// A page that holds data but is not in memory is swapped out: it is
+	// read, which swaps it in.
+	return memmap.FileRange{next, min(next+hostarch.PageSize, run.End)}, nil
+}
+
+// cowMincore and cowSeek are mincore and unix.Seek, which call cowSysHook
+// first, if it is not nil; and findDataLocked calls cowResidentHook, if it is
+// not nil, with what mincore found of a run, which it may change. Only tests
+// set them.
+var (
+	cowSysHook      func(sysno uintptr, whence int)
+	cowResidentHook func(run memmap.FileRange, resident []byte)
+)
+
+func cowMincore(s []byte, buf []byte) error {
+	if cowSysHook != nil {
+		cowSysHook(unix.SYS_MINCORE, 0)
 	}
-	return memmap.FileRange{
-		Start: max(hostarch.PageRoundDown(uint64(data)), off),
-		End:   min(hostarch.MustPageRoundUp(uint64(hole)), end),
-	}, nil
+	return mincore(s, buf)
+}
+
+func cowSeek(fd int, off int64, whence int) (int64, error) {
+	if cowSysHook != nil {
+		cowSysHook(unix.SYS_LSEEK, whence)
+	}
+	return unix.Seek(fd, off, whence)
+}
+
+// cowNextData returns the offset of the first page of the file at fd at or
+// after off that holds data, or end if there is none before end.
+func cowNextData(fd int, off, end uint64) (uint64, error) {
+	data, err := cowSeek(fd, int64(off), unix.SEEK_DATA)
+	if err == unix.ENXIO || (err == nil && uint64(data) >= end) {
+		return end, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("SEEK_DATA from %#x: %w", off, err)
+	}
+	if data < int64(off) {
+		return 0, fmt.Errorf("SEEK_DATA from %#x returned %#x", off, data)
+	}
+	return max(hostarch.PageRoundDown(uint64(data)), off), nil
 }
 
 func (c *cowFile) notify() {

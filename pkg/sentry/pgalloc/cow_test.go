@@ -24,6 +24,7 @@ import (
 	"io"
 	"math"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -657,49 +658,80 @@ func TestCoWSaveDoesNotRecycleFreedPages(t *testing.T) {
 	}
 }
 
-// TestCoWSaveSeeksOncePerRange checks that a write to a large range of data
-// that the save point's memory accounting does not know committed captures it
-// with one seek of the backing file, not one per piece: the file's next hole
-// is as far each time.
-func TestCoWSaveSeeksOncePerRange(t *testing.T) {
+// cowSyscalls counts the system calls that a save makes to tell data from
+// holes in the backing file, while it is set (cowSysHook).
+type cowSyscalls struct {
+	mincore, seekData, seekHole atomic.Int64
+}
+
+func countCoWSyscalls(t *testing.T) *cowSyscalls {
+	var n cowSyscalls
+	cowSysHook = func(sysno uintptr, whence int) {
+		switch {
+		case sysno == unix.SYS_MINCORE:
+			n.mincore.Add(1)
+		case whence == unix.SEEK_DATA:
+			n.seekData.Add(1)
+		case whence == unix.SEEK_HOLE:
+			n.seekHole.Add(1)
+		}
+	}
+	t.Cleanup(func() { cowSysHook = nil })
+	return &n
+}
+
+// TestCoWSaveFindsDataByResidency checks that a save tells data from holes
+// that its memory accounting does not know committed by asking which pages
+// are in memory, and seeks the backing file only where they are not: a write
+// to one page of a large range of data asks once and seeks never, and a save
+// of data and holes seeks once a hole; never for the end of data
+// (SEEK_HOLE), which walks every page of the data before it, as long as 16
+// ms per GiB with the save's lock held. The image is the save point's.
+func TestCoWSaveFindsDataByResidency(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
 	const size = 16 << 20
 	fr := allocate(t, f, size, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+	// Data in [0, 8 MiB) and [12 MiB, 16 MiB), a hole between.
+	want := make([]byte, size)
 	for off := fr.Start; off < fr.End; off += page {
-		fillPage(f, off, 3)
+		if i := off - fr.Start; i < 8<<20 || i >= 12<<20 {
+			fillPage(f, off, 1)
+			patternPage(want[i:i+page], off, 2)
+		}
 	}
 	trackForCoW(f)
-	s := NewCoWSave(CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour})
-	defer s.Cancel(errors.New("test"))
-	if err := f.FreezeForCoWSave(&SaveOpts{PageHashes: true}, s); err != nil {
-		t.Fatalf("FreezeForCoWSave: %v", err)
+	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Hour})
+	gate := make(chan struct{})
+	s.copyGate = gate
+	defer s.Cancel(errors.New("test failed"))
+	n := countCoWSyscalls(t)
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, (4<<20)/page, 1))
+	fillPage(f, fr.Start+4<<20, 3)
+	if m, d, h := n.mincore.Load(), n.seekData.Load(), n.seekHole.Load(); m != 1 || d != 0 || h != 0 {
+		t.Errorf("a write to one page of data called mincore %d times and seeked data %d times and holes %d, want once, never, never", m, d, h)
 	}
-	c := f.cow.Load()
-	f.MarkDirtyBy(DirtyMarkWriteProtectFault, fr)
-	c.s.mu.Lock()
-	seeks, markBytes := c.seeks, c.s.markBytes
-	c.s.mu.Unlock()
-	if markBytes != size {
-		t.Errorf("the write captured %d bytes, want %d", markBytes, size)
+	finish := newTestPagesWriter(t).startSave(f, nil, opts)
+	close(gate)
+	img := finish(t)
+	if d, h := n.seekData.Load(), n.seekHole.Load(); d != 1 || h != 0 {
+		t.Errorf("the save seeked data %d times and holes %d, want once (the hole) and never", d, h)
 	}
-	if seeks > 2 {
-		t.Errorf("the write seeked the backing file %d times for %d bytes of data, want once or twice", seeks, size)
-	}
+	checkContents(t, loadTestImage(t, img), fr, want)
 }
 
-// TestCoWSaveHoleCacheStaysRight checks that the data ranges and holes that
-// a save caches stay right for the pages it still has to capture, as the
-// file's data changes around them: pages no longer pending are freed and
-// allocated again, or written, inside a cached data range and a cached hole,
-// and a pending page of a cached hole is read, which makes it zero data. The
-// image must be the save point's. (Verification would read every page at the
-// save point, which makes the holes zero data: the image is checked instead.)
-// The copier is held until the writes are done.
-func TestCoWSaveHoleCacheStaysRight(t *testing.T) {
+// TestCoWSaveHolesStayRight checks that a save finds right the pages it still
+// has to capture as the file's data changes around them: a pending page of a
+// hole is read, which makes it zero data, before a write captures it, and
+// pages no longer pending in data and in holes are freed, allocated again, or
+// written. The image must be the save point's. (Verification would read every
+// page at the save point, which makes the holes zero data: the image is
+// checked instead.) The copier is held until the writes are done.
+func TestCoWSaveHolesStayRight(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
 	// Data at pages [0, 8) and [24, 32), holes elsewhere, of which the save
-	// point's memory accounting knows nothing, so that it seeks. Reading the
-	// holes would make them data: what the save point holds is built aside.
+	// point's memory accounting knows nothing. Reading the holes would make
+	// them data: what the save point holds is built aside.
 	fr := allocate(t, f, 64*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
 	want := make([]byte, fr.Length())
 	for _, p := range [][2]uint64{{0, 8}, {24, 32}} {
@@ -711,31 +743,15 @@ func TestCoWSaveHoleCacheStaysRight(t *testing.T) {
 	trackForCoW(f)
 	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
 	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute})
-	// The copier waits until the writes below are done, so that only they
-	// use and change the caches.
+	// The copier waits until the writes below are done.
 	gate := make(chan struct{})
 	s.copyGate = gate
 	defer s.Cancel(errors.New("test failed"))
 	finish := newTestPagesWriter(t).startSave(f, nil, opts)
-	c := f.cow.Load()
-	cached := func() (data, hole memmap.FileRange) {
-		c.s.mu.Lock()
-		defer c.s.mu.Unlock()
-		return c.dataCache, c.holeCache
-	}
-	seeksOf := func() uint64 {
-		c.s.mu.Lock()
-		defer c.s.mu.Unlock()
-		return c.seeks
-	}
 
-	// A write to page 0 captures it, and caches the data range [0, 8).
+	// A write to page 0 captures it; page 0, no longer pending, is freed,
+	// released, allocated again, and written.
 	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 0, 1))
-	if data, _ := cached(); data != pageRange(fr, 0, 8) {
-		t.Fatalf("cached data range %v, want %v", data, pageRange(fr, 0, 8))
-	}
-	// Page 0, no longer pending, is freed, released, allocated again, and
-	// written.
 	f.DecRef(pageRange(fr, 0, 1))
 	waitForRelease(t, f)
 	again := allocate(t, f, page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
@@ -744,31 +760,47 @@ func TestCoWSaveHoleCacheStaysRight(t *testing.T) {
 		t.Fatalf("allocated %v, want page 0 %v again", again, pageRange(fr, 0, 1))
 	}
 	fillPage(f, again.Start, 2)
-	// A write to page 8 finds it a hole, and caches the hole [8, 24) and the
-	// data range [24, 32) after it; page 8, no longer pending, is written.
+	// A write to page 8 finds it a hole; page 8, no longer pending, is
+	// written.
 	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 8, 1))
-	if data, hole := cached(); hole != pageRange(fr, 8, 16) || data != pageRange(fr, 24, 8) {
-		t.Fatalf("cached hole %v and data range %v, want %v and %v", hole, data, pageRange(fr, 8, 16), pageRange(fr, 24, 8))
-	}
 	fillPage(f, fr.Start+8*page, 2)
-	// A read of pending page 12, in the cached hole, makes it zero data.
+	// A read of pending page 12, in the hole, makes it zero data.
 	if b := f.pageSlice(fr.Start + 12*page); b[0] != 0 {
 		t.Fatalf("page 12 holds %#x, want zero", b[0])
 	}
-	// Writes to every page still pending of [1, 32): the cached hole
-	// answers for [9, 24), page 12 included, and the cached data range for
-	// [24, 32); a seek then for [1, 8).
-	seeks := seeksOf()
-	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 9, 23))
-	if n := seeksOf() - seeks; n != 0 {
-		t.Errorf("the write to [9, 32) seeked %d times, want the caches to answer", n)
-	}
-	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 1, 7))
+	// Writes to every page still pending of [1, 32), page 12 included.
+	f.MarkDirtyBy(DirtyMarkWriteProtectFault, pageRange(fr, 1, 31))
 	for i := uint64(1); i < 32; i++ {
 		fillPage(f, fr.Start+i*page, 3)
 	}
 	close(gate)
 	checkContents(t, loadTestImage(t, finish(t)), fr, want)
+}
+
+// TestCoWSaveReadsSwappedOutPages checks that a page that holds data but is
+// not in memory, swapped out, is saved as it is, not found a hole: it is read,
+// which swaps it in. The host's answer that page 5 is in memory is changed to
+// say that it is not.
+func TestCoWSaveReadsSwappedOutPages(t *testing.T) {
+	f := newTestMemoryFile(t, testMemoryFileOpts{})
+	fr := allocate(t, f, 16*page, AllocOpts{Kind: usage.Anonymous, Mode: AllocateUncommitted})
+	want := make([]byte, fr.Length())
+	for i := uint64(0); i < 16; i++ {
+		fillPage(f, fr.Start+i*page, 1)
+		patternPage(want[i*page:(i+1)*page], fr.Start+i*page, 2)
+	}
+	out := fr.Start + 5*page
+	cowResidentHook = func(run memmap.FileRange, resident []byte) {
+		if run.Contains(out) {
+			resident[(out-run.Start)/page] = 0
+		}
+	}
+	defer func() { cowResidentHook = nil }()
+	trackForCoW(f)
+	tf := &imageTestFile{f: f, fr: fr, modified: make(map[uint64]bool)}
+	opts, s := freezeCoW(t, tf, nil, CoWOpts{StagingMax: math.MaxUint64, StagingWait: time.Minute})
+	defer s.Cancel(errors.New("test failed"))
+	checkContents(t, loadTestImage(t, newTestPagesWriter(t).startSave(f, nil, opts)(t)), fr, want)
 }
 
 // TestCoWSaveFreesLargeRanges checks that freeing or decommitting a range far
