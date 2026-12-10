@@ -80,6 +80,17 @@ func (as *loadingAddressSpace) mappedAs(addr hostarch.Addr) (hostarch.AccessType
 	return at, ok
 }
 
+// addressSpacePlatform is a platform.Platform whose address space is as.
+type addressSpacePlatform struct {
+	platform.Platform
+	as platform.AddressSpace
+}
+
+// NewAddressSpace implements platform.Platform.NewAddressSpace.
+func (p addressSpacePlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	return p.as, nil
+}
+
 // pagesReader is the pages file of a restore, whose reads wait until the test
 // lets them complete: all of them, or those within ranges it lets. Reads that
 // overlap ranges it fails fail at once.
@@ -372,8 +383,12 @@ func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restored
 		rp.mf.SwapDirty(true)
 	}
 
+	// The MemoryManager's address space records what it maps, and makes
+	// none of the platform's: the platform's own would take a process of
+	// its, for ptrace, that nothing maps or releases.
 	p := platform.FromContext(ctx)
-	rp.mm, err = NewMemoryManager(p, rp.mf)
+	rp.as = &loadingAddressSpace{}
+	rp.mm, err = NewMemoryManager(addressSpacePlatform{Platform: p, as: rp.as}, rp.mf)
 	if err != nil {
 		t.Fatalf("NewMemoryManager: %v", err)
 	}
@@ -427,8 +442,6 @@ func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restored
 		rp.mm.addRSSLocked(rp.ar)
 		rp.mm.activeMu.Unlock()
 	}
-	rp.as = &loadingAddressSpace{}
-	rp.mm.as = rp.as
 	if !rp.mf.IsAsyncLoading() {
 		t.Fatalf("MemoryFile is not loading")
 	}
@@ -1055,6 +1068,7 @@ func TestFaultWaitingForLoadHoldsNoReference(t *testing.T) {
 	// pages file's other slot with its awaited read, which holds references
 	// on the pages it reads. A second fault's pages, past the first's, wait
 	// for a read that cannot start.
+	rp.pf.waitStarted(t, pagesOf(0, 256))
 	first := startFault(ctx, t, rp.mm, rp.page(256+3), hostarch.Read)
 	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/hostarch.PageSize))
 	page := uint64(256 + 40)
@@ -1085,6 +1099,7 @@ func TestFaultWaitingForLoadOfFreedPages(t *testing.T) {
 
 	// As in TestFaultWaitingForLoadHoldsNoReference, the second fault's
 	// pages wait for a read that cannot start.
+	rp.pf.waitStarted(t, pagesOf(0, 256))
 	first := startFault(ctx, t, rp.mm, rp.page(256+3), hostarch.Read)
 	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/hostarch.PageSize))
 	page := uint64(256 + 40)
