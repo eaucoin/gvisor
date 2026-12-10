@@ -80,17 +80,6 @@ func (as *loadingAddressSpace) mappedAs(addr hostarch.Addr) (hostarch.AccessType
 	return at, ok
 }
 
-// addressSpacePlatform is a platform.Platform whose address space is as.
-type addressSpacePlatform struct {
-	platform.Platform
-	as platform.AddressSpace
-}
-
-// NewAddressSpace implements platform.Platform.NewAddressSpace.
-func (p addressSpacePlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
-	return p.as, nil
-}
-
 // pagesReader is the pages file of a restore, whose reads wait until the test
 // lets them complete: all of them, or those within ranges it lets. Reads that
 // overlap ranges it fails fail at once.
@@ -388,7 +377,7 @@ func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restored
 	// its, for ptrace, that nothing maps or releases.
 	p := platform.FromContext(ctx)
 	rp.as = &loadingAddressSpace{}
-	rp.mm, err = NewMemoryManager(addressSpacePlatform{Platform: p, as: rp.as}, rp.mf)
+	rp.mm, err = NewMemoryManager(recordingPlatform{Platform: p, as: rp.as}, rp.mf)
 	if err != nil {
 		t.Fatalf("NewMemoryManager: %v", err)
 	}

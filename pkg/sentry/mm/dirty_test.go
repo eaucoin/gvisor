@@ -35,14 +35,19 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
-// recordingPlatform is a platform.Platform whose AddressSpaces are
-// recordingAddressSpaces, so that tests start no platform processes.
+// recordingPlatform is a platform.Platform whose AddressSpaces record what
+// they map, so that tests start no platform processes: as, if not nil, else a
+// new recordingAddressSpace.
 type recordingPlatform struct {
 	platform.Platform
+	as platform.AddressSpace
 }
 
 // NewAddressSpace implements platform.Platform.NewAddressSpace.
-func (recordingPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+func (p recordingPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	if p.as != nil {
+		return p.as, nil
+	}
 	return &recordingAddressSpace{}, nil
 }
 
@@ -60,7 +65,7 @@ func dirtyTestMM(t testing.TB, ctx context.Context) (*MemoryManager, *recordingA
 // mappings, over the MemoryFile of ctx.
 func recordingTestMM(t testing.TB, ctx context.Context) (*MemoryManager, *recordingAddressSpace) {
 	t.Helper()
-	p := recordingPlatform{platform.FromContext(ctx)}
+	p := recordingPlatform{Platform: platform.FromContext(ctx)}
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	mm, err := NewMemoryManager(p, mf)
 	if err != nil {
