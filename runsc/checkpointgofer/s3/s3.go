@@ -245,7 +245,8 @@ type FileServerOptions struct {
 	// that go on while the store is away, and delivers nothing, from reads
 	// that ended. The file is replaced whole, written beside it and renamed
 	// over it, within servedFileEvery of a change and as the FileServer is
-	// destroyed, so that whoever reads it reads whole counts.
+	// destroyed, so that whoever reads it reads whole counts; a FileServer
+	// that makes no GET of a pages file never writes it.
 	ServedFile string
 
 	// If Trace is true, each GET of a pages file is logged as it ends, as a
