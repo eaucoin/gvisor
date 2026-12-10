@@ -370,6 +370,13 @@ type Loader struct {
 	// +checklocks:mu
 	restoreSummary *summary.WaitRestore
 
+	// checkpointedContainers holds the names of the containers that the
+	// checkpoint that the sandbox is being restored from holds, sorted,
+	// from the restore of its root container until the restore ends.
+	//
+	// +checklocks:mu
+	checkpointedContainers []string
+
 	fsRestore *fsRestore
 
 	// networkArgs contains the routes and links which were scraped from the
