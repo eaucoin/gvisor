@@ -32,15 +32,19 @@
 // generation that the table records and the filler derived from both, or be
 // zero if the table records it discarded. It appends "PASS <pages> <pages
 // written>", or "FAIL <bad index> <bad filler> <bad generation>: page <i>
-// ..." about the first bad page. On SIGUSR2, it appends "GAP <us>": the longest
-// time, in microseconds, between two ticks of a child process that ticks
-// every millisecond, since the last SIGUSR2 (how long a checkpoint kept the
-// sandbox from running). The ticker is forked before the buffer and the table
-// are mapped, so that it shares none of their pages: a child sharing them
-// would keep each page that abwriter writes, which the Sentry then copies to
-// new memory at abwriter's first write, as a private mapping's after fork.
+// ..." about the first bad page. On SIGUSR2, it appends "GAP <us> <us>": the
+// longest time, in microseconds, between two ticks of a child process that
+// ticks every millisecond, then of a thread of abwriter's own that does, since
+// the last SIGUSR2 (how long a checkpoint kept the sandbox from running, and
+// abwriter's own memory: the thread waits for what abwriter's faults wait for,
+// such as its memory manager's locks). The ticker process is forked before the
+// buffer and the table are mapped, so that it shares none of their pages: a
+// child sharing them would keep each page that abwriter writes, which the
+// Sentry then copies to new memory at abwriter's first write, as a private
+// mapping's after fork.
 #define _GNU_SOURCE
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -64,8 +68,9 @@ static uint64_t* gen;
 static uint64_t npages;
 static uint64_t written;
 static uint64_t rng = 0x2545f4914f6cdd1dULL;
-// The longest gap between the ticker's ticks since the last report, in
-// microseconds, in memory shared with the ticker.
+// The longest gaps between the ticks of the ticker process and of the ticker
+// thread since the last report, in microseconds, in memory shared with the
+// ticker process.
 static uint64_t* longest_gap_us;
 
 static void die(const char* m) {
@@ -220,8 +225,28 @@ static double now_ms(void) {
   return t.tv_sec * 1e3 + t.tv_nsec / 1e6;
 }
 
-// start_ticker forks the ticker, which wakes every millisecond and records
-// the longest time between two of its wakeups.
+// tick wakes every millisecond, and records the longest time between two of
+// its wakeups in *longest.
+static void* tick(void* longest) {
+  uint64_t* gap_us = longest;
+  const struct timespec ms = {0, 1000000};
+  double last = now_ms();
+  for (;;) {
+    nanosleep(&ms, NULL);
+    double t = now_ms();
+    uint64_t gap = (uint64_t)((t - last) * 1e3);
+    uint64_t cur = __atomic_load_n(gap_us, __ATOMIC_RELAXED);
+    while (gap > cur &&
+           !__atomic_compare_exchange_n(gap_us, &cur, gap, 1, __ATOMIC_RELAXED,
+                                        __ATOMIC_RELAXED)) {
+    }
+    last = t;
+  }
+  return NULL;
+}
+
+// start_ticker forks the ticker process, which ticks (tick) into
+// longest_gap_us[0].
 static void start_ticker(void) {
   longest_gap_us =
       mmap(NULL, PS, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
@@ -237,19 +262,7 @@ static void start_ticker(void) {
   sigaddset(&set, SIGUSR1);
   sigaddset(&set, SIGUSR2);
   if (sigprocmask(SIG_BLOCK, &set, NULL)) _exit(1);
-  const struct timespec ms = {0, 1000000};
-  double last = now_ms();
-  for (;;) {
-    nanosleep(&ms, NULL);
-    double t = now_ms();
-    uint64_t gap = (uint64_t)((t - last) * 1e3);
-    uint64_t cur = __atomic_load_n(longest_gap_us, __ATOMIC_RELAXED);
-    while (gap > cur &&
-           !__atomic_compare_exchange_n(longest_gap_us, &cur, gap, 1,
-                                        __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
-    }
-    last = t;
-  }
+  tick(&longest_gap_us[0]);
 }
 
 int main(int argc, char** argv) {
@@ -296,6 +309,12 @@ int main(int argc, char** argv) {
   sigaddset(&set, SIGUSR1);
   sigaddset(&set, SIGUSR2);
   if (sigprocmask(SIG_BLOCK, &set, NULL)) die("sigprocmask");
+  // The ticker thread, with the signals blocked, which are abwriter's main
+  // thread's to answer.
+  pthread_t ticker;
+  if (pthread_create(&ticker, NULL, tick, &longest_gap_us[1])) {
+    die("pthread_create");
+  }
   report("READY\n");
 
   // Pages to write per tick, with the fraction carried over.
@@ -310,10 +329,14 @@ int main(int argc, char** argv) {
       case SIGUSR1:
         check();
         break;
-      case SIGUSR2:
-        report("GAP %llu\n", (unsigned long long)__atomic_exchange_n(
-                                 longest_gap_us, 0, __ATOMIC_RELAXED));
+      case SIGUSR2: {
+        unsigned long long process =
+            __atomic_exchange_n(&longest_gap_us[0], 0, __ATOMIC_RELAXED);
+        unsigned long long thread =
+            __atomic_exchange_n(&longest_gap_us[1], 0, __ATOMIC_RELAXED);
+        report("GAP %llu %llu\n", process, thread);
         break;
+      }
     }
     next += TICK_MS;
     double wait = next - now_ms();
