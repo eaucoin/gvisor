@@ -246,7 +246,10 @@ type FileServerOptions struct {
 	// that ended. The file is replaced whole, written beside it and renamed
 	// over it, within servedFileEvery of a change and as the FileServer is
 	// destroyed, so that whoever reads it reads whole counts; a FileServer
-	// that makes no GET of a pages file never writes it.
+	// that makes no GET of a pages file never writes it. A file at the path
+	// as the FileServer starts is removed: its counts are an earlier one's,
+	// or, if another FileServer reads the same image at the time, that one's,
+	// which writes it again only once its counts change.
 	ServedFile string
 
 	// If Trace is true, each GET of a pages file is logged as it ends, as a
