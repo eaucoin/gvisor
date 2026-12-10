@@ -69,10 +69,11 @@ func (s *WriteProtectDirtySource) Arm(ctx context.Context, paused bool) error {
 }
 
 // preArmStep is the most memory that preArm arms at once in a MemoryManager,
-// holding its locks: at the 37-96 ms per GiB that arming costs on systrap, a
-// task of the MemoryManager that faults meanwhile waits at most a few
-// milliseconds.
-const preArmStep = 64 << 20
+// holding its locks: at the 37-96 ms per GiB that arming costs on systrap, and
+// several times that in a sandbox short of CPU, a task of the MemoryManager
+// that faults meanwhile waits about a millisecond, as long as the step's time
+// bound lets it hold the locks (mm.ArmDirtyTrackingInSteps).
+const preArmStep = 8 << 20
 
 // preArm arms, while tasks run, every MemoryManager that it reaches, each
 // under its own locks, preArmStep bytes at a time, and without pausing the
