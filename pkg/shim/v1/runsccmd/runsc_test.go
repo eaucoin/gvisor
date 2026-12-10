@@ -252,20 +252,20 @@ func TestRunscRestoreCLI(t *testing.T) {
 	}
 }
 
-// TestRunscImageInspectCLI verifies that ImageInspect runs "image inspect
-// --json" on the image, after the global flags, and reads the containers it
-// prints, or reports runsc's error.
-func TestRunscImageInspectCLI(t *testing.T) {
+// TestRunscRestoreContainersCLI verifies that RestoreContainers runs
+// "restore-containers" on the container, after the global flags, and reads
+// the containers it prints, or reports runsc's error.
+func TestRunscRestoreContainersCLI(t *testing.T) {
 	dir := t.TempDir()
 	argsLog := filepath.Join(dir, "args.txt")
 	script := filepath.Join(dir, "fake-runsc")
 	scriptBody := fmt.Sprintf(`#!/bin/sh
 printf '%%s\n' "$*" >%q
-if [ "$6" = /invalid ]; then
-	echo "/invalid is not a checkpoint image" >&2
-	exit 3
+if [ "$4" = restored ]; then
+	echo "sandbox is not being restored" >&2
+	exit 1
 fi
-echo '{"digest": "d", "containers": ["app", "sidecar"]}'
+echo '{"containers": ["app", "sidecar"]}'
 `, argsLog)
 	if err := os.WriteFile(script, []byte(scriptBody), 0o755); err != nil {
 		t.Fatal(err)
@@ -273,23 +273,23 @@ echo '{"digest": "d", "containers": ["app", "sidecar"]}'
 	root := filepath.Join(dir, "root")
 	r := &Runsc{Command: script, Root: root, Config: map[string]string{"platform": "systrap"}}
 
-	info, err := r.ImageInspect(t.Context(), "/ckpt")
+	names, err := r.RestoreContainers(t.Context(), "pod")
 	if err != nil {
-		t.Fatalf("ImageInspect: %v", err)
+		t.Fatalf("RestoreContainers: %v", err)
 	}
-	if want := []string{"app", "sidecar"}; !slices.Equal(info.Containers, want) {
-		t.Errorf("ImageInspect: containers %v, want %v", info.Containers, want)
+	if want := []string{"app", "sidecar"}; !slices.Equal(names, want) {
+		t.Errorf("RestoreContainers: containers %v, want %v", names, want)
 	}
 	rawArgs, err := os.ReadFile(argsLog)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if args, want := strings.Fields(string(rawArgs)), []string{"--root=" + root, "--platform=systrap", "image", "inspect", "--json", "/ckpt"}; !slices.Equal(args, want) {
+	if args, want := strings.Fields(string(rawArgs)), []string{"--root=" + root, "--platform=systrap", "restore-containers", "pod"}; !slices.Equal(args, want) {
 		t.Errorf("argv = %v, want %v", args, want)
 	}
 
-	if _, err := r.ImageInspect(t.Context(), "/invalid"); err == nil || !strings.Contains(err.Error(), "is not a checkpoint image") {
-		t.Errorf("ImageInspect of an invalid image: got error %v, want runsc's", err)
+	if _, err := r.RestoreContainers(t.Context(), "restored"); err == nil || !strings.Contains(err.Error(), "is not being restored") {
+		t.Errorf("RestoreContainers of a sandbox not being restored: got error %v, want runsc's", err)
 	}
 }
 
