@@ -467,6 +467,7 @@ func (fd *FileDescription) StateFields() []string {
 		"vd",
 		"opts",
 		"usedLockBSD",
+		"landlockDeniedAccess",
 		"impl",
 	}
 }
@@ -485,7 +486,8 @@ func (fd *FileDescription) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(6, &fd.vd)
 	stateSinkObject.Save(7, &fd.opts)
 	stateSinkObject.Save(8, &fd.usedLockBSD)
-	stateSinkObject.Save(9, &fd.impl)
+	stateSinkObject.SaveUint16(9, &fd.landlockDeniedAccess)
+	stateSinkObject.Save(10, &fd.impl)
 }
 
 func (fd *FileDescription) afterLoad(context.Context) {}
@@ -501,7 +503,8 @@ func (fd *FileDescription) StateLoad(ctx context.Context, stateSourceObject stat
 	stateSourceObject.Load(6, &fd.vd)
 	stateSourceObject.Load(7, &fd.opts)
 	stateSourceObject.Load(8, &fd.usedLockBSD)
-	stateSourceObject.Load(9, &fd.impl)
+	stateSourceObject.LoadUint16(9, &fd.landlockDeniedAccess)
+	stateSourceObject.Load(10, &fd.impl)
 }
 
 func (f *FileDescriptionOptions) StateTypeName() string {
@@ -865,8 +868,6 @@ func (fs *Filesystem) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(5, &fs.impl)
 }
 
-func (fs *Filesystem) afterLoad(context.Context) {}
-
 // +checklocksignore
 func (fs *Filesystem) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &fs.FilesystemRefs)
@@ -875,6 +876,12 @@ func (fs *Filesystem) StateLoad(ctx context.Context, stateSourceObject state.Sou
 	stateSourceObject.Load(3, &fs.landlockObjects)
 	stateSourceObject.LoadBool(4, &fs.landlockDetached)
 	stateSourceObject.Load(5, &fs.impl)
+	stateSourceObject.AfterLoadTo(fs)
+}
+
+// +checklocksignore
+func (fs *Filesystem) StateAfterLoad(ctx context.Context) {
+	fs.afterLoad(ctx)
 }
 
 func (p *PrependPathAtVFSRootError) StateTypeName() string {
@@ -1230,14 +1237,18 @@ func (d *LandlockDomain) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(3, &d.rules)
 }
 
-func (d *LandlockDomain) afterLoad(context.Context) {}
-
 // +checklocksignore
 func (d *LandlockDomain) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.Load(0, &d.refs)
 	stateSourceObject.Load(1, &d.parent)
 	stateSourceObject.Load(2, &d.handledAccessFS)
 	stateSourceObject.Load(3, &d.rules)
+	stateSourceObject.AfterLoadTo(d)
+}
+
+// +checklocksignore
+func (d *LandlockDomain) StateAfterLoad(ctx context.Context) {
+	d.afterLoad(ctx)
 }
 
 func (att *landlockAttachment) StateTypeName() string {
@@ -2486,6 +2497,7 @@ func (rp *ResolvingPath) StateFields() []string {
 		"mustBeDir",
 		"symlinks",
 		"curPart",
+		"landlockDeniedFDAccess",
 		"creds",
 		"nextMount",
 		"nextStart",
@@ -2510,13 +2522,14 @@ func (rp *ResolvingPath) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.SaveBool(6, &rp.mustBeDir)
 	stateSinkObject.SaveUint8(7, &rp.symlinks)
 	stateSinkObject.SaveUint8(8, &rp.curPart)
-	stateSinkObject.Save(9, &rp.creds)
-	stateSinkObject.Save(10, &rp.nextMount)
-	stateSinkObject.Save(11, &rp.nextStart)
-	stateSinkObject.Save(12, &rp.absSymlinkTarget)
-	stateSinkObject.Save(13, &rp.parts)
-	stateSinkObject.Save(14, &rp.mountSeq)
-	stateSinkObject.SaveUint64(15, &rp.renameState)
+	stateSinkObject.SaveUint16(9, &rp.landlockDeniedFDAccess)
+	stateSinkObject.Save(10, &rp.creds)
+	stateSinkObject.Save(11, &rp.nextMount)
+	stateSinkObject.Save(12, &rp.nextStart)
+	stateSinkObject.Save(13, &rp.absSymlinkTarget)
+	stateSinkObject.Save(14, &rp.parts)
+	stateSinkObject.Save(15, &rp.mountSeq)
+	stateSinkObject.SaveUint64(16, &rp.renameState)
 }
 
 func (rp *ResolvingPath) afterLoad(context.Context) {}
@@ -2532,13 +2545,14 @@ func (rp *ResolvingPath) StateLoad(ctx context.Context, stateSourceObject state.
 	stateSourceObject.LoadBool(6, &rp.mustBeDir)
 	stateSourceObject.LoadUint8(7, &rp.symlinks)
 	stateSourceObject.LoadUint8(8, &rp.curPart)
-	stateSourceObject.Load(9, &rp.creds)
-	stateSourceObject.Load(10, &rp.nextMount)
-	stateSourceObject.Load(11, &rp.nextStart)
-	stateSourceObject.Load(12, &rp.absSymlinkTarget)
-	stateSourceObject.Load(13, &rp.parts)
-	stateSourceObject.Load(14, &rp.mountSeq)
-	stateSourceObject.LoadUint64(15, &rp.renameState)
+	stateSourceObject.LoadUint16(9, &rp.landlockDeniedFDAccess)
+	stateSourceObject.Load(10, &rp.creds)
+	stateSourceObject.Load(11, &rp.nextMount)
+	stateSourceObject.Load(12, &rp.nextStart)
+	stateSourceObject.Load(13, &rp.absSymlinkTarget)
+	stateSourceObject.Load(14, &rp.parts)
+	stateSourceObject.Load(15, &rp.mountSeq)
+	stateSourceObject.LoadUint64(16, &rp.renameState)
 }
 
 func (r *resolveMountRootOrJumpError) StateTypeName() string {
@@ -2818,7 +2832,7 @@ func init() {
 	state.RegisterNoHooks((*NoLockFD)(nil))
 	state.RegisterNoHooks((*BadLockFD)(nil))
 	state.RegisterStruct((*FileDescriptionRefs)(nil))
-	state.RegisterNoHooks((*Filesystem)(nil))
+	state.RegisterStruct((*Filesystem)(nil))
 	state.RegisterNoHooks((*PrependPathAtVFSRootError)(nil))
 	state.RegisterNoHooks((*PrependPathAtNonMountRootError)(nil))
 	state.RegisterNoHooks((*PrependPathSyntheticError)(nil))
@@ -2831,7 +2845,7 @@ func init() {
 	state.RegisterNoHooks((*Watch)(nil))
 	state.RegisterNoHooks((*Event)(nil))
 	state.RegisterNoHooks((*landlockLayerAccess)(nil))
-	state.RegisterNoHooks((*LandlockDomain)(nil))
+	state.RegisterStruct((*LandlockDomain)(nil))
 	state.RegisterNoHooks((*landlockAttachment)(nil))
 	state.RegisterNoHooks((*LandlockObject)(nil))
 	state.RegisterNoHooks((*LandlockFileSlot)(nil))
