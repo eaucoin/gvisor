@@ -1950,6 +1950,7 @@ func (g *GetDentryOptions) StateTypeName() string {
 func (g *GetDentryOptions) StateFields() []string {
 	return []string{
 		"CheckSearchable",
+		"CheckReadable",
 	}
 }
 
@@ -1959,6 +1960,7 @@ func (g *GetDentryOptions) beforeSave() {}
 func (g *GetDentryOptions) StateSave(stateSinkObject state.Sink) {
 	g.beforeSave()
 	stateSinkObject.SaveBool(0, &g.CheckSearchable)
+	stateSinkObject.SaveBool(1, &g.CheckReadable)
 }
 
 func (g *GetDentryOptions) afterLoad(context.Context) {}
@@ -1966,6 +1968,7 @@ func (g *GetDentryOptions) afterLoad(context.Context) {}
 // +checklocksignore
 func (g *GetDentryOptions) StateLoad(ctx context.Context, stateSourceObject state.Source) {
 	stateSourceObject.LoadBool(0, &g.CheckSearchable)
+	stateSourceObject.LoadBool(1, &g.CheckReadable)
 }
 
 func (m *MkdirOptions) StateTypeName() string {
