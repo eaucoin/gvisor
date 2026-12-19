@@ -1606,6 +1606,7 @@ func (r *RcvBufAutoTuneParams) StateFields() []string {
 		"RTTMeasureSeqNumber",
 		"RTTMeasureTime",
 		"Disabled",
+		"UserDisabled",
 	}
 }
 
@@ -1623,6 +1624,7 @@ func (r *RcvBufAutoTuneParams) StateSave(stateSinkObject state.Sink) {
 	stateSinkObject.Save(6, &r.RTTMeasureSeqNumber)
 	stateSinkObject.Save(7, &r.RTTMeasureTime)
 	stateSinkObject.SaveBool(8, &r.Disabled)
+	stateSinkObject.SaveBool(9, &r.UserDisabled)
 }
 
 func (r *RcvBufAutoTuneParams) afterLoad(context.Context) {}
@@ -1638,6 +1640,7 @@ func (r *RcvBufAutoTuneParams) StateLoad(ctx context.Context, stateSourceObject 
 	stateSourceObject.Load(6, &r.RTTMeasureSeqNumber)
 	stateSourceObject.Load(7, &r.RTTMeasureTime)
 	stateSourceObject.LoadBool(8, &r.Disabled)
+	stateSourceObject.LoadBool(9, &r.UserDisabled)
 }
 
 func (t *TCPRcvBufState) StateTypeName() string {
