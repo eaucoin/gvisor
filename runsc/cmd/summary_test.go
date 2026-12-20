@@ -23,10 +23,12 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/google/subcommands"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointfiles"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
+	gsync "gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/boot"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
@@ -194,6 +196,14 @@ func TestCheckpointRestoreSummaryCLI(t *testing.T) {
 			s := sum.Save
 			if s.Kernel <= 0 || s.MemoryFiles <= 0 || s.CPUID <= 0 || s.Overall < s.Kernel || s.Overall < s.MemoryFiles || s.Pause < s.Overall || s.SplitFS != nil || s.GC != nil {
 				t.Errorf("the checkpoint's summary says that the save took %+v; want its parts to take some time, the whole at least each part, and the pause at least the whole", s)
+			}
+			// The sandbox's first save: the state encoder's schema
+			// fingerprint, milliseconds to compute, is computed before the
+			// pause, not as it writes the CPU features, which takes well
+			// under a millisecond otherwise (not so with the race detector,
+			// which slows the encoding itself).
+			if !gsync.RaceEnabled && s.CPUID >= summary.Duration(2*time.Millisecond) {
+				t.Errorf("the checkpoint's summary says that the sandbox's first save wrote the CPU features in %v, want less than 2ms", time.Duration(s.CPUID))
 			}
 			if _, ok := s.PrepareSave["unsavable_mappings"]; !ok || len(s.PrepareSave) < 2 {
 				t.Errorf("the checkpoint's summary says that preparing the save took %v, want the unsavable mappings' and some filesystems'", s.PrepareSave)

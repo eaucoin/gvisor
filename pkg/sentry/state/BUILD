@@ -9,6 +9,7 @@ go_library(
     name = "state",
     srcs = [
         "collector.go",
+        "prepare.go",
         "release.go",
         "state.go",
         "state_metadata.go",
@@ -30,6 +31,7 @@ go_library(
         "//pkg/sentry/time",
         "//pkg/sentry/vfs",
         "//pkg/sentry/watchdog",
+        "//pkg/state",
         "//pkg/state/statefile",
         "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
@@ -39,6 +41,10 @@ go_library(
 go_test(
     name = "state_test",
     size = "small",
-    srcs = ["collector_test.go"],
+    srcs = [
+        "collector_test.go",
+        "prepare_test.go",
+    ],
     library = ":state",
+    deps = ["//pkg/state"],
 )
