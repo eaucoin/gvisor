@@ -224,6 +224,13 @@ type Save struct {
 	GC             *Duration `json:"gc_ms"`
 	GCWorldStopped *Duration `json:"gc_world_stopped_ms"`
 
+	// GCCyclesInPause is the number of Go collections that ended while the
+	// save kept the tasks paused, for a copy-on-write save that resumes them,
+	// which turns the collector off for its pause: those under way as the
+	// pause started, and those that the Sentry's memory limit made. Nil for
+	// other saves.
+	GCCyclesInPause *uint64 `json:"gc_cycles_in_pause"`
+
 	// KernelObjects and KernelBytes are the objects and bytes of the kernel's
 	// state that the save wrote, or nil if the state engine that wrote it does
 	// not count them (--state-engine=wire).
