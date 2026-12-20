@@ -237,6 +237,11 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Copy-on-write save: no pre-copy.")
 		opts.Precopy = nil
 	}
+	if opts.Resume {
+		// A live save keeps the collector out of its pause: see
+		// pauseCollector.
+		collectBeforeLiveSave()
+	}
 	var precopy *kernel.Precopy
 	if opts.Precopy != nil {
 		if opts.PagesFile == nil {
@@ -284,6 +289,10 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 	}
 
 	log.Infof("Sandbox save started, pausing all tasks.")
+	var collector *pausedCollector
+	if opts.Resume && cow {
+		collector = pauseCollector()
+	}
 	pauseStart := time.Now()
 	k.Pause()
 	k.ReceiveTaskStates()
@@ -299,8 +308,15 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		k.Unpause()
 		pause := time.Since(pauseStart)
 		log.Infof("Tasks resumed after save, paused for %v.", pause)
+		var collections *uint64
+		if collector != nil {
+			n := collector.release()
+			collections = &n
+			log.Infof("Collections that ended during the pause, the collector off: %d.", n)
+		}
 		if opts.Summary != nil {
 			opts.Summary.Save.Pause = summary.Duration(pause)
+			opts.Summary.Save.GCCyclesInPause = collections
 		}
 		if precopy != nil {
 			precopy.RecordPause(pause)
