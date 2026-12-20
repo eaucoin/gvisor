@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
@@ -1260,4 +1261,40 @@ func TestCoWSaveDuringLoad(t *testing.T) {
 	ti := newTestPagesWriter(t).save(t, f2, nil, whole)
 	checkSameContents(t, loadTestImage(t, ti), tf.f, tf.fr)
 	checkSameContents(t, loadTestImage(t, delta), tf.f, tf.fr)
+}
+
+// TestCoWSaveCopierGivesWay checks that a copier gives way to other goroutines
+// after each sweep and each piece it writes: with one processor, a goroutine
+// that is ready to run waits for one sweep of the copier at most, not for the
+// copier to run out of pages to write or to be preempted.
+func TestCoWSaveCopierGivesWay(t *testing.T) {
+	defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+	tf := newCoWTestFile(t, (32<<20)/page)
+	opts, _ := freezeCoW(t, tf, nil, CoWOpts{StagingMax: 64 << 20, StagingWait: time.Minute})
+	c := tf.f.cow.Load()
+	if c == nil {
+		t.Fatalf("the MemoryFile has no page to capture")
+	}
+	// The other goroutine looks at the pages still pending each time it
+	// runs, and gives way at once.
+	longest := make(chan uint64, 1)
+	go func() {
+		var most uint64
+		c.s.mu.Lock()
+		last := c.pendingBytes
+		c.s.mu.Unlock()
+		for last != 0 {
+			sync.Goyield()
+			c.s.mu.Lock()
+			pending := c.pendingBytes
+			c.s.mu.Unlock()
+			most = max(most, last-pending)
+			last = pending
+		}
+		longest <- most
+	}()
+	newTestPagesWriter(t).startSave(tf.f, nil, opts)(t)
+	if most := <-longest; most > cowSweepBytes {
+		t.Errorf("the copier captured %d bytes while another goroutine was ready to run, want at most a sweep's %d", most, cowSweepBytes)
+	}
 }
