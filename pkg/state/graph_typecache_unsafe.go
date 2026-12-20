@@ -154,6 +154,19 @@ func hashUint(h, v uint64) uint64 {
 	return (h ^ (v >> 32)) * fnvPrime
 }
 
+// PrepareSchemaFingerprint computes the hash of the schemas of all registered
+// types, which every stream of the graph engine starts with, unless it is
+// computed already, and returns true if it computed it. The first Save or Load
+// of a process computes it otherwise, which takes milliseconds for thousands
+// of types: a caller that saves with its work paused computes it before.
+func PrepareSchemaFingerprint() bool {
+	if fingerprint.Load() != 0 {
+		return false
+	}
+	schemaFingerprint()
+	return true
+}
+
 // schemaFingerprint returns a hash of the schemas of all registered types.
 // Streams can only be loaded by binaries with the same fingerprint.
 func schemaFingerprint() uint64 {
