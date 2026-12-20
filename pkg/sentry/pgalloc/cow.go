@@ -1438,13 +1438,23 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 		if err := pf.exitError(); err != nil {
 			return err
 		}
+		// The copier gives way to other goroutines after each piece it
+		// writes and each sweep: in a sandbox held to a few CPUs, with as
+		// many processors, a task woken as its write is captured, or by
+		// anything else, would otherwise wait for a processor until the
+		// copier is preempted, 10 ms later, a wait that the task's
+		// application sees.
 		for _, r := range runs {
 			process(r)
+			sync.Goyield()
 		}
 		if processErr != nil {
 			return processErr
 		}
 		if len(runs) != 0 || swept {
+			if len(runs) == 0 {
+				sync.Goyield()
+			}
 			continue
 		}
 		if pendingBytes == 0 {
