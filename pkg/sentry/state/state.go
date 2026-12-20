@@ -237,11 +237,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		log.Infof("Copy-on-write save: no pre-copy.")
 		opts.Precopy = nil
 	}
-	if opts.Resume {
-		// A live save keeps the collector out of its pause: see
-		// pauseCollector.
-		collectBeforeLiveSave()
-	}
+	prepareSave(opts.Resume)
 	var precopy *kernel.Precopy
 	if opts.Precopy != nil {
 		if opts.PagesFile == nil {
