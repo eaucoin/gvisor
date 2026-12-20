@@ -148,7 +148,7 @@ func TestCheckpointRestoreSummaryCLI(t *testing.T) {
 			}
 			requireKeys(t, "summary", keys, "schema", "image", "save", "precopy", "pages")
 			requireKeys(t, "summary.image", keys["image"], "digest", "version", "cpu_features", "layers", "memory_files", "files")
-			requireKeys(t, "summary.save", keys["save"], "pause_ms", "kernel_ms", "memory_files_ms", "overall_ms", "cpuid_ms", "network_pause_ms", "split_fs_ms", "prepare_save_ms", "gc_ms", "gc_world_stopped_ms", "kernel_objects", "kernel_bytes")
+			requireKeys(t, "summary.save", keys["save"], "pause_ms", "kernel_ms", "memory_files_ms", "overall_ms", "cpuid_ms", "network_pause_ms", "split_fs_ms", "prepare_save_ms", "gc_ms", "gc_world_stopped_ms", "gc_cycles_in_pause", "kernel_objects", "kernel_bytes")
 			requireKeys(t, "summary.pages", keys["pages"], "written_bytes", "base_bytes", "unchanged_by_hash_bytes", "zero_bytes", "extents")
 			if precopy {
 				requireKeys(t, "summary.precopy", keys["precopy"], "rounds", "bytes", "ms", "converged", "skipped")
