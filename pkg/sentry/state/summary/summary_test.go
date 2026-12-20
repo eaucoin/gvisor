@@ -77,7 +77,7 @@ func TestCheckpointJSON(t *testing.T) {
 	}
 	want := `{"schema":1,` +
 		`"image":{"digest":"d","version":"v","cpu_features":"fpu,sse","layers":["l"],"memory_files":[{"layer_bytes":[4096,0]}],"files":[{"name":"pages.img","bytes":4096}]},` +
-		`"save":{"pause_ms":1.5,"prepare_save_ms":{"unsavable_mappings":1},"cpuid_ms":0,"network_pause_ms":0,"kernel_ms":2,"split_fs_ms":null,"memory_files_ms":0,"overall_ms":0,"gc_ms":null,"gc_world_stopped_ms":null,"kernel_objects":3,"kernel_bytes":null},` +
+		`"save":{"pause_ms":1.5,"prepare_save_ms":{"unsavable_mappings":1},"cpuid_ms":0,"network_pause_ms":0,"kernel_ms":2,"split_fs_ms":null,"memory_files_ms":0,"overall_ms":0,"gc_ms":null,"gc_world_stopped_ms":null,"gc_cycles_in_pause":null,"kernel_objects":3,"kernel_bytes":null},` +
 		`"precopy":null,` +
 		`"pages":{"written_bytes":4096,"precopied_bytes":0,"base_bytes":0,"unchanged_by_hash_bytes":0,"zero_bytes":0,"extents":1},` +
 		`"cow":null}`
