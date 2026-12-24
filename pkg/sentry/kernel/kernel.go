@@ -72,6 +72,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/ktime"
 	"gvisor.dev/gvisor/pkg/sentry/limits"
 	"gvisor.dev/gvisor/pkg/sentry/loader"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/mm"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
@@ -1434,8 +1435,9 @@ func (k *Kernel) armSeccompRestartSyscallBypasses() {
 
 // Preconditions: The kernel must be paused.
 func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
+	invalidated := make(map[memmap.Mappable]struct{})
 	for _, memMgr := range k.memoryManagersPaused() {
-		if err := memMgr.InvalidateUnsavable(ctx); err != nil {
+		if err := memMgr.InvalidateUnsavable(ctx, invalidated); err != nil {
 			return err
 		}
 	}
