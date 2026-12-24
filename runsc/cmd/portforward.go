@@ -135,6 +135,10 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 	}
 
 	// Start port forwarding with the local port.
+	l, err := net.Listen("tcp", ":"+strconv.Itoa(localPort))
+	if err != nil {
+		return util.Errorf("port forwarding: %v", err)
+	}
 	var wg sync.WaitGroup
 	ctx, cancel := context.WithCancel(ctx)
 	wg.Add(1)
@@ -143,7 +147,7 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 		defer wg.Done()
 		// Print message to local user.
 		fmt.Printf("Forwarding local port %d to %d...\n", localPort, portNum)
-		if err := localForward(ctx, c, localPort, uint16(portNum)); err != nil {
+		if err := localForward(ctx, c, l, uint16(portNum)); err != nil {
 			log.Warningf("port forwarding: %v", err)
 		}
 	}(localPort, portNum)
@@ -170,12 +174,8 @@ func (p *PortForward) Execute(ctx context.Context, f *flag.FlagSet, args ...any)
 	return subcommands.ExitSuccess
 }
 
-// localForward starts port forwarding from the given local port.
-func localForward(ctx context.Context, c *container.Container, localPort int, containerPort uint16) error {
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(localPort))
-	if err != nil {
-		return err
-	}
+// localForward forwards connections from l to containerPort and closes l on return.
+func localForward(ctx context.Context, c *container.Container, l net.Listener, containerPort uint16) error {
 	defer l.Close()
 
 	localConnChan := make(chan net.Conn, 1)
