@@ -134,6 +134,9 @@ func (k *Kernel) memoryManagersPaused() []*mm.MemoryManager {
 	}
 	k.tasks.mu.RLock()
 	defer k.tasks.mu.RUnlock()
+	if k.tasks.Root == nil {
+		return nil
+	}
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
 		add(t.image.MemoryManager)
