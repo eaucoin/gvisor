@@ -160,9 +160,36 @@ func (m *countingInvalidateMappable) InvalidateUnsavable(ctx context.Context) er
 	return m.err
 }
 
+// unmappedPlatform is a platform whose AddressSpaces map nothing. A test that
+// only looks at a MemoryManager's own state needs no more, and systrap's
+// AddressSpaces do not start under the race detector.
+type unmappedPlatform struct {
+	platform.Platform
+}
+
+// NewAddressSpace implements platform.Platform.NewAddressSpace.
+func (unmappedPlatform) NewAddressSpace(platform.AddressSpaceOptions) (platform.AddressSpace, error) {
+	return unmappedAddressSpace{}, nil
+}
+
+type unmappedAddressSpace struct {
+	platform.AddressSpace
+}
+
+// MapFile implements platform.AddressSpace.MapFile.
+func (unmappedAddressSpace) MapFile(hostarch.Addr, memmap.File, memmap.FileRange, hostarch.AccessType, bool) error {
+	return nil
+}
+
+// Unmap implements platform.AddressSpace.Unmap.
+func (unmappedAddressSpace) Unmap(hostarch.Addr, uint64) {}
+
+// Release implements platform.AddressSpace.Release.
+func (unmappedAddressSpace) Release() {}
+
 func TestInvalidateUnsavableMappingsDeduplicates(t *testing.T) {
 	ctx := contexttest.Context(t)
-	p := platform.FromContext(ctx)
+	p := unmappedPlatform{platform.FromContext(ctx)}
 	mf := pgalloc.MemoryFileFromContext(ctx)
 	lim := limits.FromContext(ctx)
 	pageSize := uint64(hostarch.PageSize)
