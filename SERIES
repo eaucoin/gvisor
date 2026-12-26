@@ -77,3 +77,5 @@ series/44-restore-containers on series/43-cow-saves
 series/45-test-fixes on series/44-restore-containers
 # A save's pause stays short: a copy-on-write pre-arm holds the address space's locks 1 ms at most a step, the copier gives way after each piece, a live save keeps the Go collector out of its pause, and every save hashes the state schemas before it (mm, kernel, pgalloc, state).
 series/46-save-pause on series/45-test-fixes
+# A background restore can hold back the pages outside the image's working set until the application has come back (--restore-bulk-hold; pgalloc, runsc).
+series/47-restore-bulk-hold on series/46-save-pause
