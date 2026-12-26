@@ -399,6 +399,12 @@ func startLoad(t *testing.T, img *testImage, ar stateio.AsyncReader, fs ...*Memo
 // set, which it reads first as prefetch decides.
 func startLoadWithPrefetch(t *testing.T, img *testImage, ar stateio.AsyncReader, prefetch PrefetchPolicy, fs ...*MemoryFile) *testLoad {
 	t.Helper()
+	return startLoadWithOpts(t, img, ar, prefetch, AsyncPagesFileLoadOpts{}, fs...)
+}
+
+// startLoadWithOpts is startLoadWithPrefetch with options for the loader.
+func startLoadWithOpts(t *testing.T, img *testImage, ar stateio.AsyncReader, prefetch PrefetchPolicy, loadOpts AsyncPagesFileLoadOpts, fs ...*MemoryFile) *testLoad {
+	t.Helper()
 	l := &testLoad{
 		done:   make(chan struct{}),
 		mfErrs: make(chan error, len(fs)),
@@ -406,7 +412,7 @@ func startLoadWithPrefetch(t *testing.T, img *testImage, ar stateio.AsyncReader,
 	apfl, err := StartAsyncPagesFileLoad(ar, func(err error) {
 		l.err = err
 		close(l.done)
-	}, nil /* timeline */, AsyncPagesFileLoadOpts{})
+	}, nil /* timeline */, loadOpts)
 	if err != nil {
 		t.Fatalf("StartAsyncPagesFileLoad: %v", err)
 	}
