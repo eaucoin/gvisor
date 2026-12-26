@@ -673,8 +673,10 @@ func (r *restorer) restore(l *Loader) error {
 				return err
 			}
 			r.timer.Reached("MF metadata loaded")
-			// The kernel is restored; load the remaining pages at full speed.
+			// The kernel is restored; load the remaining pages at full speed,
+			// but for those that --restore-bulk-hold holds back a while yet.
 			r.asyncMFLoader.Unthrottle()
+			r.cm.loadHold.HoldFor(l.root.conf.RestoreBulkHold)
 		} else {
 			if err := r.asyncMFLoader.Wait(); err != nil {
 				return err

@@ -2393,8 +2393,14 @@ func TestCheckpointRestoreWorkingSet(t *testing.T) {
 			if unit := ws.GetUnit(); unit != uint64(conf.WorkingSetUnit) {
 				t.Errorf("working set unit = %d, want %d", unit, conf.WorkingSetUnit)
 			}
-			// child, whose image has a working set, restores.
+			// child, whose image has a working set, restores, also when the
+			// rest of its memory is held back, and then paused for longer
+			// than it is.
 			checkpoint(child, false /* paused */)
+			conf.RestoreBulkHold = time.Second
+			checkpoint(child, false /* paused */)
+			checkpoint(child, true /* paused */)
+			conf.RestoreBulkHold = 0
 
 			// A sandbox restored paused records from its first resume: it
 			// would record nothing in a window spent paused, which ends
