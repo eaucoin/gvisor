@@ -1710,6 +1710,10 @@ type AsyncPagesFileLoad struct {
 	// no other read is in flight.
 	throttled atomicbitops.Bool
 
+	// hold, if not nil, holds back reads of pages without waiters outside the
+	// working set (see LoadHold). hold is immutable.
+	hold *LoadHold
+
 	// wake is notified when a range is added to priority, so that the async
 	// page loader goroutine enqueues its read without waiting for an inflight
 	// read to complete, if ar implements stateio.WaitOrAsyncReader. wake is
@@ -2273,6 +2277,15 @@ func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, ex
 		}
 		amfl.pf.mu.Unlock()
 	}
+	if bytes != 0 {
+		// Every layer's loader holds back, also one that holds none of the
+		// working set. None has pages to sweep before startSweep.
+		for _, amfl := range loads.amfls {
+			if amfl != nil {
+				amfl.pf.hold.arm()
+			}
+		}
+	}
 	log.Infof("MemoryFile(%p): the working set holds %d bytes of loaded pages, in %d ranges recorded over %v", loads.f, bytes, len(ws.GetExtents()), time.Duration(ws.GetWindowNs()))
 }
 
@@ -2381,6 +2394,10 @@ type AsyncPagesFileLoadOpts struct {
 	// until AsyncPagesFileLoad.Unthrottle() is called.
 	Throttled bool
 
+	// Hold, if not nil, holds back reads of pages without waiters outside the
+	// image's working set. The loads of all layers of an image share it.
+	Hold *LoadHold
+
 	// If Trace is true, the async page loader logs each read as it completes,
 	// as a line beginning "Async page loading trace:": its kind, pages file
 	// offset, bytes and bytes of gaps, when it was issued and completed (Unix
@@ -2415,6 +2432,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 		ar:               ar,
 		maxReadBytes:     maxReadBytes,
 		throttled:        atomicbitops.FromBool(opts.Throttled),
+		hold:             opts.Hold,
 		trace:            opts.Trace,
 		discard:          discard,
 		discardSlot:      discardSlot,
@@ -3389,6 +3407,7 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 	op.awaitedInflight = apfl.awaitedInflight
 	if !op.background {
 		apfl.awaitedInflight++
+		apfl.hold.noteAwaited(op.total)
 	}
 	op.firstRound = op.background && !apfl.firstRoundClosed
 	if op.firstRound {
@@ -3808,7 +3827,19 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 		// Fill remaining queue with reads for pages with no waiters.
 		throttled := apfl.throttled.Load()
-		if apfl.canEnqueue() && (!throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)) {
+		maySweep := !throttled || (apfl.qavail == maxParallel && apfl.curOp == nil)
+		if apfl.hold.held() {
+			// Read the working sets of all MemoryFiles now, without waiting
+			// for the first round to tell whether they are worth reading
+			// first (see decidePrefetch), and other pages only once no
+			// background read is in flight, one read at a time.
+			if apfl.canEnqueue() {
+				apfl.enqueuePrefetch()
+			}
+			throttled = true
+			maySweep = apfl.bgInflight == 0 && apfl.curOp == nil
+		}
+		if apfl.canEnqueue() && maySweep {
 			apfl.amflsMu.Lock()
 			// Unawaited loads from earlier MemoryFiles are prioritized over
 			// unawaited loads from later MemoryFiles. Callers of
@@ -4103,6 +4134,25 @@ func (apfl *AsyncPagesFileLoad) decidePrefetch(bandwidth float64) {
 	}
 	apfl.prefetch = true
 	log.Infof("Async page loading: reading working sets (%d bytes) first; the rest of the pages file loads in about %v", prefetchTotal, estimate.Round(time.Millisecond))
+}
+
+// enqueuePrefetch enqueues background reads of the pages of the working sets
+// of all MemoryFiles that are not being loaded, as far as it can.
+//
+// Preconditions: apfl.canEnqueue() == true.
+func (apfl *AsyncPagesFileLoad) enqueuePrefetch() {
+	apfl.amflsMu.Lock()
+	defer apfl.amflsMu.Unlock()
+	for amfl := apfl.amfls.Front(); amfl != nil; amfl = amfl.Next() {
+		amfl.f.mu.Lock()
+		apfl.mu.Lock()
+		full := apfl.enqueuePrefetchLocked(amfl)
+		apfl.mu.Unlock()
+		amfl.f.mu.Unlock()
+		if full {
+			return
+		}
+	}
 }
 
 // enqueuePrefetchLocked enqueues background reads of the pages of amfl's
