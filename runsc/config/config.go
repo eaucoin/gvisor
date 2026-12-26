@@ -583,6 +583,12 @@ type Config struct {
 	// saved in the image before the rest of its memory.
 	WorkingSetPrefetch WorkingSetPrefetch `flag:"working-set-prefetch"`
 
+	// RestoreBulkHold is how long after a background restore, and again after
+	// the first resume of a sandbox restored paused, the restore holds back
+	// the pages outside the working set saved in the image, which it then
+	// reads first. 0, the default, holds nothing back.
+	RestoreBulkHold time.Duration `flag:"restore-bulk-hold"`
+
 	// WorkingSetAfterSave is whether a save that leaves the sandbox running
 	// records its working set as a restore does, for WorkingSetWindow.
 	WorkingSetAfterSave WorkingSetAfterSave `flag:"working-set-after-save"`
