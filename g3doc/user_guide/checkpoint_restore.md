@@ -1055,6 +1055,12 @@ one restore to the next, a background restore of an image that holds a working
 set (`--background`) reads the set's pages before the rest of `pages.img`,
 while faults still come first, unless `--working-set-prefetch=off`, or unless
 the image loads whole within 300 ms, when reading it first cannot help.
+With `--restore-bulk-hold` (a duration, `0` by default), it reads the set at
+once, whatever the image's size, and then the rest one read at a time until
+that long after the restore, and again until that long after the first resume
+of a sandbox restored with `--paused`: reading the rest at full speed takes CPU
+time and bandwidth from the application just as it comes back. The hold ends
+early once the application has waited for 32 MiB of memory outside the set.
 Rewriting the image with `--working-set-first` makes reading it one sequential
 read of the head of `pages.img`, which matters on object stores, where every
 read is a request.

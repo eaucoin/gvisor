@@ -172,6 +172,11 @@ type containerManager struct {
 	//
 	// +checklocks:pauseMu
 	postRestorePending bool
+
+	// loadHold holds back the pages outside the working set of the image
+	// being restored in the background, for --restore-bulk-hold; it is nil
+	// if nothing does. It is set before the restored kernel is loaded.
+	loadHold *pgalloc.LoadHold
 }
 
 // StartRoot will start the root container process.
@@ -508,7 +513,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// loader bounds its background reads by a budget that leaves a slot
 		// to awaited reads, and its slow start measures the pages file from
 		// the first reads, which a throttle phase would serialize.
+		if o.Background && cm.l.root.conf.RestoreBulkHold > 0 {
+			cm.loadHold = pgalloc.NewLoadHold()
+		}
 		cm.restorer.asyncMFLoader = kernel.NewAsyncMFLoader(image, pagesFiles, cm.restorer.mainMF, prefetch, timer.Fork("PagesFileLoader"), pgalloc.AsyncPagesFileLoadOpts{
+			Hold:  cm.loadHold,
 			Trace: cm.l.root.conf.AsyncLoadTrace == config.AsyncLoadTraceAll,
 		}) // transfers ownership
 		pagesFiles = nil
@@ -995,6 +1004,7 @@ func (cm *containerManager) Resume(args *sentryapi.ResumeArgs, _ *struct{}) erro
 		cm.postRestorePending = false
 		defer cm.l.stopIfKilled()
 		cm.l.startWorkingSetRecording()
+		cm.loadHold.HoldFor(cm.l.root.conf.RestoreBulkHold)
 		cm.l.k.Unpause()
 		reason := ""
 		if args != nil {
