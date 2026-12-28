@@ -181,9 +181,11 @@ the save saves (those of tmpfs filesystems and overlay upper layers backed by
 a filestore, which `vfs.PrepareSave` records; the Kernel finds them, while
 tasks run, as `tmpfs.MemoryFileOf` the Kernel's filesystems). Dirty tracking
 starts at the end of a save or restore, for the MemoryFiles it saved or
-loaded: a pre-copy starts it, with the Kernel paused for the arming, for those
-that are not tracked yet, the application MemoryFile at a Kernel's first save
-among them. Rounds track first writes in single pages (Sentry write-protection
+loaded: a pre-copy starts it for those that are not tracked yet, the
+application MemoryFile at a Kernel's first save among them. Write protection
+is armed in short steps while tasks run, and then again with the Kernel paused,
+which leaves only what was written meanwhile to arm; if tracking of all of
+them just started, round 0, which copies them whole, needs no epoch of its own. Rounds track first writes in single pages (Sentry write-protection
 otherwise tracks 64 KiB units, in which random writes dirty every unit of a
 large image within a round, so that rounds never converge).
 
@@ -312,10 +314,10 @@ Metric                                | Kind                                    
 `/checkpoint/precopy_longest_stall`   | distribution, ns                           | per pre-copy, the longest that tasks were kept from running before the pause
 `/checkpoint/precopy_throttled_ns`    | counter                                    | time that throttling delayed tasks
 
-Tasks are kept from running while a pre-copy starts dirty tracking (a Kernel
-pause), while it re-arms the dirty sources for a round (Sentry
-write-protection pauses the Kernel to arm every MemoryManager), and while
-throttling delays them.
+Tasks are kept from running while a pre-copy starts dirty tracking or re-arms
+the dirty sources for a round (Sentry write-protection pauses the Kernel to arm
+what was written since its steps, each of which holds a MemoryManager's locks
+for about a millisecond), and while throttling delays them.
 
 ### Measurements
 
