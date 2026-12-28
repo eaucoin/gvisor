@@ -144,9 +144,13 @@ import (
 // backoff that doubles at each such drain, up to aplMaxBackoff, and starts
 // over from aplBandwidthWindows quiet periods once a drain issued enough of
 // them one at a time. No drain starts while less is left to load than the
-// pages file delivers over one: loading would end within it, at one read
-// rather than the floor's, and the floor's reads, and what they do to awaited
-// reads, with it.
+// pages file delivers over aplDrainShare drains at the bandwidth measured, for
+// want of which the floor is not judged: a drain gives up most of the
+// bandwidth while it lasts, to set the reads in flight for the rest of the
+// load, and may cost it no more than a fraction of its time. From an S3-like
+// store, whose awaited reads take 180 ms each, a drain took a second of the
+// five that loading 1 GiB takes at the floor's reads, and cut the floor to
+// half of them for the seconds left.
 //
 // Awaited reads alone are compared with as they were issued one at a time, with
 // no other awaited read in flight, where aplAwaitedSamples/2 of the last were.
@@ -268,6 +272,10 @@ const aplMaxBackoff = 16
 // the floor of a pages file that serves reads in parallel, and the number of
 // awaited reads issued alone that a judgement compares them with.
 const aplAwaitedSamples = 8
+
+// aplDrainShare is the number of times what the pages file delivers over a
+// drain that must be left to load for the drain to start.
+const aplDrainShare = 4
 
 // aplAwaitedSlowdown is the fraction by which awaited reads issued with the
 // floor's background reads in flight may be slower than awaited reads issued
@@ -711,8 +719,8 @@ func (b *aplBackgroundBudget) parallelAwaitedReadCompleted(now int64, n uint64, 
 // beside other awaited reads, and slower than one issued with no other in
 // flight by more than aplAwaitedSlowdown, or with only those measured too long
 // ago to cut the floor by, it starts a drain to measure them instead, unless a
-// drain that measured too few defers it or less is left to load than the
-// pages file delivers over the drain.
+// drain that measured too few defers it or too little is left to load for one
+// (drainPays).
 func (b *aplBackgroundBudget) judgeFloor(now int64) {
 	loaded, loadedReads := b.loaded[:b.loadedCount], b.loadedReads[:b.loadedCount]
 	// Those of loaded issued one at a time, before loaded is reordered.
@@ -733,7 +741,7 @@ func (b *aplBackgroundBudget) judgeFloor(now int64) {
 		// take to complete, plus what the awaited reads of a judgement take
 		// one after another.
 		drain := 2*b.minLatency + aplAwaitedSamples*aplMedian(loaded)
-		if now >= b.nextDrain && float64(b.unloaded) > b.bandwidth()*drain.Seconds() {
+		if now >= b.nextDrain && b.drainPays(drain) {
 			b.startDrain(now, drain)
 			return
 		}
@@ -751,7 +759,7 @@ func (b *aplBackgroundBudget) judgeFloor(now int64) {
 		// Measure awaited reads alone anew, as when there were none, to
 		// judge by.
 		drain := 2*b.minLatency + aplAwaitedSamples*median
-		if now >= b.nextDrain && float64(b.unloaded) > b.bandwidth()*drain.Seconds() {
+		if now >= b.nextDrain && b.drainPays(drain) {
 			b.startDrain(now, drain)
 		}
 		return
@@ -868,6 +876,12 @@ func (b *aplBackgroundBudget) setFloorReads(now int64, reads uint64) {
 	}
 	b.floorReads = reads
 	b.setBandwidthDelayProduct(now)
+}
+
+// drainPays returns true if so much is left to load that a drain that takes
+// drain costs only a fraction of the time that loading it takes.
+func (b *aplBackgroundBudget) drainPays(drain time.Duration) bool {
+	return float64(b.unloaded) > aplDrainShare*b.bandwidth()*drain.Seconds()
 }
 
 // startDrain holds at now the floor at none and the budget at one read, so
