@@ -462,7 +462,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 		// limit.
 		readerCPUs = cm.l.root.applicationCores
 	}
-	stateFile, image, pagesFiles, gofer, err := getRestoreReaders(o, readerCPUs)
+	stateFile, image, pagesFiles, layers, gofer, err := getRestoreReaders(o, readerCPUs)
 	if err != nil {
 		return err
 	}
@@ -525,11 +525,21 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	}
 
 	cm.restorer.stateFile, cm.restorer.metadata, err = state.NewStatefileReader(stateFile /* transfers ownership on success */, nil)
+	if err == nil {
+		stateFile = nil
+	}
+	timer.Reached("created statefile reader")
+
+	// An image whose files are not all there fails the restore of the
+	// sandbox, before any other container is restored. The state file's first
+	// bytes were waited for meanwhile.
+	if err := layers.wait(); err != nil {
+		return err
+	}
+	timer.Reached("image layers checked")
 	if err != nil {
 		return fmt.Errorf("creating statefile reader: %w", err)
 	}
-	stateFile = nil
-	timer.Reached("created statefile reader")
 
 	cm.l.state = restoringUnstarted
 
@@ -589,15 +599,17 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 // getRestoreReaders returns the readers of the checkpoint files in o: the
 // state file and, if o.HavePagesFile, the image read from the pages metadata
 // file and the pages file of each of its layers (appropriate for `cpus`
-// CPUs); and, if they are read through a checkpoint gofer, a reference on
-// its client. The pages metadata file and the identity of every layer are
-// checked before anything is loaded.
-func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, *stateipc.AsyncFileClient, error) {
+// CPUs); and, if they are read through a checkpoint gofer, the check of its
+// layers, which goes on as it returns, and a reference on the gofer's client.
+// The pages metadata file is checked before anything is loaded, and the
+// caller must wait for the check of the layers before it answers that the
+// sandbox is restored.
+func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, *layersCheck, *stateipc.AsyncFileClient, error) {
 	if o.UseCheckpointGofer {
 		return getRestoreReadersForCheckpointGofer(o)
 	}
 	stateFile, image, pagesFiles, err := getRestoreReadersForLocalCheckpointFiles(o, cpus)
-	return stateFile, image, pagesFiles, nil, err
+	return stateFile, image, pagesFiles, nil, nil, err
 }
 
 func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, error) {
@@ -668,29 +680,29 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 	return stateFile, image, pagesFiles, nil
 }
 
-func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, *stateipc.AsyncFileClient, error) {
+func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, *layersCheck, *stateipc.AsyncFileClient, error) {
 	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
 	}
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
-		return nil, nil, nil, nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to create unet.Socket for checkpoint gofer client FD: %w", err)
 	}
 	afc, err := stateipc.NewAsyncFileClient(urpc.NewClient(clientSock) /* transfers ownership */)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to create stateipc client: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to create stateipc client: %w", err)
 	}
 	defer afc.DecRef()
 
 	stateFileAsync, err := afc.OpenRead(checkpointfiles.StateFileName)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to open state file: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to open state file: %w", err)
 	}
 	stateFile, err := stateio.NewBufReader(stateFileAsync /* transfers ownership */, 8<<20 /* size = 8 MiB */)
 	if err != nil {
-		return nil, nil, nil, nil, fmt.Errorf("failed to buffer state file: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to buffer state file: %w", err)
 	}
 	cu := cleanup.Make(func() { stateFile.Close() })
 	defer cu.Clean()
@@ -707,11 +719,11 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 		log.Infof("Failed to open pages metadata file: %v", err)
 		o.HavePagesFile = false
 		cu.Release()
-		return stateFile, nil, nil, nil, nil
+		return stateFile, nil, nil, nil, nil, nil
 	}
 	image, err := readImage(pagesMetadata /* transfers ownership */, checkpointfiles.PagesMetadataFileName, true /* hashes */)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, nil, err
 	}
 	var pagesFiles []stateio.AsyncReader
 	cu.Add(func() {
@@ -719,40 +731,26 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 			pagesFile.Close()
 		}
 	})
-	// Before any page is loaded, check the identity of every layer but the
-	// image itself, and that every layer's pages file can be read to its end,
-	// all at once, so that a chain's depth adds no read to wait for, and a
-	// restore whose files are not all there fails before it starts.
 	layers := image.Layers()
 	names := make([]string, len(layers))
-	var checks []func() error
 	for i, layer := range layers {
 		names[i] = checkpointfiles.PagesFileName
 		if i != 0 {
 			names[i] = checkpointimage.LayerPath(layer.Digest, checkpointfiles.PagesFileName)
-			checks = append(checks, func() error { return checkLayer(afc, i, layer) })
-		}
-		checks = append(checks, func() error { return checkPagesFile(afc, i, names[i], layer.PagesSize) })
-	}
-	errs := make([]error, len(checks))
-	var wg sync.WaitGroup
-	for j, check := range checks {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			errs[j] = check()
-		}()
-	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, nil, nil, nil, err
 		}
 	}
+	// The checks take as long as a store's first byte, so pages are loaded
+	// meanwhile.
+	check := startLayersCheck(afc, layers, names)
 	for _, name := range names {
 		pagesFile, err := afc.OpenRead(name)
 		if err != nil {
-			return nil, nil, nil, nil, fmt.Errorf("failed to open pages file %s: %w", name, err)
+			err = fmt.Errorf("failed to open pages file %s: %w", name, err)
+			if checkErr := check.wait(); checkErr != nil {
+				// It says which layer lacks what.
+				err = checkErr
+			}
+			return nil, nil, nil, nil, nil, err
 		}
 		pagesFiles = append(pagesFiles, pagesFile)
 	}
@@ -761,7 +759,62 @@ func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadClose
 	// The caller asks the checkpoint gofer of its cache once the pages are
 	// loaded (restorer.postRestore).
 	afc.IncRef()
-	return stateFile, image, pagesFiles, afc, nil
+	return stateFile, image, pagesFiles, check, afc, nil
+}
+
+// layersCheck is the check of an image's layers that runs while the image is
+// loaded.
+type layersCheck struct {
+	// done is closed once the check has ended, with error err.
+	done chan struct{}
+	err  error
+}
+
+// startLayersCheck starts checking the identity of every one of layers, an
+// image's, but the first, the image itself, and that every layer's pages file,
+// which afc serves by its name in names, can be read to its end: all at once,
+// so that a chain's depth adds no read to wait for.
+func startLayersCheck(afc *stateipc.AsyncFileClient, layers []checkpointimage.Layer, names []string) *layersCheck {
+	var checks []func() error
+	for i, layer := range layers {
+		if i != 0 {
+			checks = append(checks, func() error { return checkLayer(afc, i, layer) })
+		}
+		checks = append(checks, func() error { return checkPagesFile(afc, i, names[i], layer.PagesSize) })
+	}
+	c := &layersCheck{done: make(chan struct{})}
+	afc.IncRef()
+	go func() {
+		defer close(c.done)
+		defer afc.DecRef()
+		errs := make([]error, len(checks))
+		var wg sync.WaitGroup
+		for j, check := range checks {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				errs[j] = check()
+			}()
+		}
+		wg.Wait()
+		for _, err := range errs {
+			if err != nil {
+				c.err = err
+				return
+			}
+		}
+	}()
+	return c
+}
+
+// wait waits for the check to end, and returns its error. A nil c checks
+// nothing.
+func (c *layersCheck) wait() error {
+	if c == nil {
+		return nil
+	}
+	<-c.done
+	return c.err
 }
 
 // checkLayer checks that the pages metadata file of layer i of an image,
