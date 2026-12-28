@@ -148,10 +148,13 @@ func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr,
 		return 0, false
 	}
 
-	// Unmap the pmas that were writable, with one call per vma (spanning the
-	// non-writable pmas between them) rather than one per pma: after an epoch,
-	// written units are separate pmas, and unmapping each costs a host
-	// syscall on systrap and a TLB invalidation on KVM.
+	// Unmap the pmas that were writable, with one call for as many as
+	// possible rather than one per pma: after an epoch, written units are
+	// separate pmas, and unmapping each costs a host syscall on systrap and a
+	// TLB invalidation on KVM. A call spans the non-writable pmas between
+	// those of a vma, which fault again at the cost of a call at most, and the
+	// addresses between vmas where no pma lies: thread stacks, for one, lie
+	// between guard pages, a vma each.
 	var (
 		unmapAR hostarch.AddrRange
 		vseg    = mm.vmas.LowerBoundSegment(addr)
@@ -159,10 +162,14 @@ func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr,
 		armed   uint64
 		visited int
 		stepped = limit != ^uint64(0)
+		// between is true if a pma that need not be unmapped was visited
+		// since the last that must.
+		between bool
 	)
 	for ; pseg.Ok() && armed < limit && (!stepped || visited < dirtyArmStepPMAs && (visited == 0 || dirtyArmClock().Before(deadline))); pseg = pseg.NextSegment() {
 		visited++
 		if pma := pseg.ValuePtr(); pma.dirtyArmed || !pma.dirtyTracked() {
+			between = true
 			continue
 		}
 		if left := limit - armed; stepped && uint64(pseg.Range().Length()) > left {
@@ -182,12 +189,14 @@ func (mm *MemoryManager) armDirtyTrackingLocked(unit uint64, addr hostarch.Addr,
 		pma.armDirty()
 		armed += uint64(pseg.Range().Length())
 		if !wasWritable {
+			between = true
 			continue
 		}
-		if unmapAR.Length() != 0 && pseg.Start() >= vseg.End() {
+		if unmapAR.Length() != 0 && between && pseg.Start() >= vseg.End() {
 			mm.unmapASLocked(unmapAR)
 			unmapAR = hostarch.AddrRange{}
 		}
+		between = false
 		vseg = vseg.seekNextLowerBound(pseg.Start())
 		unmapAR = joinAddrRanges(unmapAR, pseg.Range())
 	}

@@ -355,15 +355,6 @@ func (k *Kernel) precopyRounds(ctx context.Context, p *Precopy, parent *checkpoi
 		precopyStops.Increment(precopyStopReasons[precopySkipped])
 		return nil
 	}
-	if len(untracked) != 0 {
-		// Tracking starts at saves and restores, for the MemoryFiles they
-		// save or load: these were not, and the rounds need their writes.
-		stall, err := k.trackDirtyRunning(ctx, untracked)
-		p.stalled(stall)
-		if err != nil {
-			return err
-		}
-	}
 
 	// Track first writes in single pages during rounds: with larger units,
 	// random writes dirty every unit of a large image within a round, and
@@ -372,6 +363,15 @@ func (k *Kernel) precopyRounds(ctx context.Context, p *Precopy, parent *checkpoi
 		if us, ok := s.(*WriteProtectDirtySource); ok {
 			defer us.SetUnit(us.unit)
 			us.SetUnit(hostarch.PageSize)
+		}
+	}
+	if len(untracked) != 0 {
+		// Tracking starts at saves and restores, for the MemoryFiles they
+		// save or load: these were not, and the rounds need their writes.
+		stall, err := k.trackDirtyRunning(ctx, untracked)
+		p.stalled(stall)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -389,10 +389,20 @@ func (k *Kernel) precopyRounds(ctx context.Context, p *Precopy, parent *checkpoi
 		throttling bool
 	)
 	for round := 0; ; round++ {
-		e, stall, err := k.precopyEpoch(ctx)
-		p.stalled(stall)
-		if err != nil {
-			return err
+		// Tracking that just started needs no new epoch: round 0 copies the
+		// MemoryFiles whole, and what tasks wrote of them since then stays in
+		// their dirty sets, for the next round or the save to write.
+		e := &DirtyEpochResult{}
+		if round != 0 || len(untracked) != len(mfs) {
+			var (
+				stall time.Duration
+				err   error
+			)
+			e, stall, err = k.precopyEpoch(ctx)
+			p.stalled(stall)
+			if err != nil {
+				return err
+			}
 		}
 		p.rounds = append(p.rounds, e)
 		roundStart := time.Now()
@@ -532,29 +542,37 @@ func (k *Kernel) recordThrottleDelay(d time.Duration) {
 
 // precopyEpoch ends the dirty tracking epoch of a round, as DirtyEpoch does
 // while tasks run, and returns its dirty sets and the time that re-arming the
-// dirty sources took, for which the write-protection source stops tasks.
+// dirty sources kept tasks from running: the write-protection source arms most
+// memory in short steps as they run, and stops them to arm the rest.
 func (k *Kernel) precopyEpoch(ctx context.Context) (*DirtyEpochResult, time.Duration, error) {
 	e, err := k.swapDirty(ctx, false /* paused */)
 	if err != nil {
 		return nil, 0, err
 	}
+	_, longest, _ := k.preArmDirtySources(ctx)
 	start := time.Now()
 	if err := k.armDirtySources(ctx, false /* paused */); err != nil {
 		e.Abort()
 		return nil, 0, err
 	}
-	return e, time.Since(start), nil
+	return e, max(longest, time.Since(start)), nil
 }
 
 // trackDirtyRunning starts dirty tracking of mfs, which are not tracked, while
-// k runs, and returns how long it paused k. Tracking of the application
-// MemoryFile starts so when the first save of a Kernel pre-copies it.
+// k runs, and returns how long it kept tasks from running. Tracking of the
+// application MemoryFile starts so when the first save of a Kernel pre-copies
+// it, whose arm covers all of its memory, most of it in short steps before k
+// is paused.
 func (k *Kernel) trackDirtyRunning(ctx context.Context, mfs []*pgalloc.MemoryFile) (stall time.Duration, err error) {
+	for _, mf := range mfs {
+		mf.EnableDirtyTracking()
+	}
+	_, longest, _ := k.preArmDirtySources(ctx)
 	start := time.Now()
 	k.Pause()
 	defer func() {
 		k.Unpause()
-		stall = time.Since(start)
+		stall = max(longest, time.Since(start))
 	}()
 	for _, mf := range mfs {
 		mf.EnableDirtyTracking()
