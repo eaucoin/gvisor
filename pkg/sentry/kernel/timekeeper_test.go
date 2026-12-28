@@ -150,6 +150,56 @@ func stateTestTimekeeper(tb testing.TB) *Timekeeper {
 	return t
 }
 
+// TestVDSOParamPageClear tests that a cleared parameter page reads as zeroes,
+// which the VDSO takes for no clock being ready, and that the next write
+// continues the sequence count from before it.
+func TestVDSOParamPageClear(t *testing.T) {
+	_, params := stateTestClocklessTimekeeper(t)
+	want := vdsoParams{realtimeReady: 1, realtimeBaseRef: 1}
+	write := func() {
+		t.Helper()
+		if err := params.Write(func() vdsoParams { return want }); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	readSeq := func() uint64 {
+		t.Helper()
+		paramPage, err := params.access()
+		if err != nil {
+			t.Fatalf("access: %v", err)
+		}
+		var buf [8]byte
+		if _, err := safemem.Copy(safemem.BlockFromSafeSlice(buf[:]), paramPage); err != nil {
+			t.Fatalf("reading the page: %v", err)
+		}
+		return hostarch.ByteOrder.Uint64(buf[:])
+	}
+	write()
+	write()
+	before := readSeq()
+
+	// Twice, as by a save that failed and the next one.
+	for range 2 {
+		params.clear()
+		if got := readVDSOParams(t, params); got != (vdsoParams{}) {
+			t.Errorf("cleared page holds %+v, want zeroes", got)
+		}
+		if got := readSeq(); got != 0 {
+			t.Errorf("cleared page's sequence count is %d, want 0", got)
+		}
+	}
+
+	want.realtimeBaseRef = 2
+	write()
+	if got := readVDSOParams(t, params); got != want {
+		t.Errorf("page written after clear holds %+v, want %+v", got, want)
+	}
+	if got := readSeq(); got != before+2 {
+		t.Errorf("sequence count after clear and a write is %d, want %d", got, before+2)
+	}
+	write()
+}
+
 // TestTimekeeperMonotonicZero tests that monotonic and boot time start at
 // zero.
 func TestTimekeeperMonotonicZero(t *testing.T) {

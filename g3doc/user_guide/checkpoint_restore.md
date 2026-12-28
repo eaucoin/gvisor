@@ -305,9 +305,10 @@ Images read through a checkpoint gofer (such as `gs://` image paths) find their
 layers under the image's prefix, as objects `layers/<identity>/pages_meta.img`
 and `layers/<identity>/pages.img`. The identities of all layers, and that each
 layer's `pages.img` can be read to its end, are checked at once, while the
-state file is read, so that before it loads anything such a restore waits for
-two round trips to the store however many layers the image has, and fails if
-any file is missing (or, with `etags`, another version of it is found).
+image is loaded, so that such a restore waits for one round trip to the store
+before it loads anything, however many layers the image has. It fails before
+the sandbox is restored if any file is missing (or, with `etags`, another
+version of it is found).
 
 With `--background`, pages are loaded from every layer in parallel, each
 layer's `pages.img` read from start to end, and an access to a page that is not

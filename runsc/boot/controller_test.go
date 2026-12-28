@@ -153,9 +153,10 @@ func testCheckpointFiles(t *testing.T, state []byte) (map[string][]byte, []check
 
 // TestRestoreReadersForCheckpointGoferWaits checks that the readers of a
 // restore through a checkpoint gofer are ready, and the state file's first
-// bytes read, after two waits for the store's first byte whatever the image's
-// depth: the state file and the pages metadata at once, then the metadata of
-// every other layer and the end of every layer's pages file at once.
+// bytes read, after one wait for the store's first byte, of the state file and
+// the pages metadata at once, and the check of the image's layers done after
+// another whatever its depth, of the metadata of every other layer and the end
+// of every layer's pages file at once.
 func TestRestoreReadersForCheckpointGoferWaits(t *testing.T) {
 	const delay = 300 * time.Millisecond
 	state := []byte("the state file")
@@ -164,7 +165,7 @@ func TestRestoreReadersForCheckpointGoferWaits(t *testing.T) {
 	o.Files = []*os.File{serveCheckpoint(t, &slowStore{files: files, delay: delay})}
 
 	start := time.Now()
-	stateFile, image, pagesFiles, gofer, err := getRestoreReadersForCheckpointGofer(o)
+	stateFile, image, pagesFiles, check, gofer, err := getRestoreReadersForCheckpointGofer(o)
 	if err != nil {
 		t.Fatalf("getRestoreReadersForCheckpointGofer: %v", err)
 	}
@@ -186,15 +187,21 @@ func TestRestoreReadersForCheckpointGoferWaits(t *testing.T) {
 	if !o.HavePagesFile || len(image.Layers()) != 3 || len(pagesFiles) != 3 {
 		t.Errorf("got HavePagesFile %t, %d layers and %d pages files, want true, 3 and 3", o.HavePagesFile, len(image.Layers()), len(pagesFiles))
 	}
+	if took >= delay*3/2 {
+		t.Errorf("readers ready and the state file's first bytes read after %v, want less than %v (a read of %v)", took, delay*3/2, delay)
+	}
+	if err := check.wait(); err != nil {
+		t.Errorf("checking the layers: %v", err)
+	}
 	// One after another, the reads would take 4 delays: the pages metadata,
-	// each other layer's, then the state file.
-	if took >= delay*5/2 {
-		t.Errorf("readers ready and the state file's first bytes read after %v, want less than %v (2 reads of %v each)", took, delay*5/2, delay)
+	// each other layer's, then the ends of the pages files.
+	if took := time.Since(start); took >= delay*5/2 {
+		t.Errorf("layers checked after %v, want less than %v (2 reads of %v each)", took, delay*5/2, delay)
 	}
 }
 
 // TestRestoreReadersForCheckpointGoferLayers checks that a restore through a
-// checkpoint gofer fails before any page is loaded where a layer's pages
+// checkpoint gofer fails before the sandbox is restored where a layer's pages
 // metadata is not the layer's or is missing, or where a layer's pages file is
 // missing or shorter than the image says.
 func TestRestoreReadersForCheckpointGoferLayers(t *testing.T) {
@@ -246,17 +253,20 @@ func TestRestoreReadersForCheckpointGoferLayers(t *testing.T) {
 			tc.edit(files, layers)
 			o := &sentryapi.RestoreOpts{UseCheckpointGofer: true}
 			o.Files = []*os.File{serveCheckpoint(t, &slowStore{files: files})}
-			stateFile, _, pagesFiles, gofer, err := getRestoreReadersForCheckpointGofer(o)
+			stateFile, _, pagesFiles, check, gofer, err := getRestoreReadersForCheckpointGofer(o)
 			if err == nil {
+				err = check.wait()
 				stateFile.Close()
 				gofer.DecRef()
 				for _, pagesFile := range pagesFiles {
 					pagesFile.Close()
 				}
-				t.Fatalf("getRestoreReadersForCheckpointGofer succeeded, want an error")
+			}
+			if err == nil {
+				t.Fatalf("the image's layers passed their check, want an error")
 			}
 			if !strings.HasPrefix(err.Error(), tc.want) {
-				t.Errorf("getRestoreReadersForCheckpointGofer: %v, want an error starting %q", err, tc.want)
+				t.Errorf("the image's layers: %v, want an error starting %q", err, tc.want)
 			}
 		})
 	}
