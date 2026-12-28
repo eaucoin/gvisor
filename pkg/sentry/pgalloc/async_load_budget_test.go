@@ -1127,9 +1127,24 @@ func TestBackgroundBudgetParallelReadsHoldBackoffKnee(t *testing.T) {
 	}
 }
 
+// TestBackgroundBudgetDrainPays checks that a drain pays only where
+// aplDrainShare times what the pages file delivers over it is left to load.
+func TestBackgroundBudgetDrainPays(t *testing.T) {
+	b := startParallelReads(t, 15)
+	const drain = time.Second
+	b.unloaded = uint64((aplDrainShare - 0.5) * b.bandwidth() * drain.Seconds())
+	if b.drainPays(drain) {
+		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v pays, want not", b.unloaded, b.bandwidth(), drain)
+	}
+	b.unloaded = uint64((aplDrainShare + 0.5) * b.bandwidth() * drain.Seconds())
+	if !b.drainPays(drain) {
+		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v does not pay, want it to", b.unloaded, b.bandwidth(), drain)
+	}
+}
+
 // TestBackgroundBudgetParallelReadsNoDrainNearEnd checks that no drain starts
-// while less is left to load than the pages file delivers over the drain,
-// where loading would end within it at one read: the floor stays.
+// while too little is left to load for one, where loading would end within it
+// or soon after: the floor stays.
 func TestBackgroundBudgetParallelReadsNoDrainNearEnd(t *testing.T) {
 	const reads = 15
 	b := startParallelReads(t, reads)
