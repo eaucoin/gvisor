@@ -314,18 +314,30 @@ func (k *Kernel) CoWSaveApplies(resume bool, pagesMetadata io.WriteCloser, pages
 // returns the number of steps of the arm, the longest that a step held a
 // MemoryManager's locks, and how long the steps waited for them in all.
 func (k *Kernel) PreArmCoWSave(ctx context.Context) (steps int, longest, waited time.Duration) {
-	start := time.Now()
 	k.mf.EnableDirtyTracking()
 	for _, mf := range k.privateMemoryFiles(ctx) {
 		mf.EnableDirtyTracking()
 	}
+	return k.preArmDirtySources(ctx)
+}
+
+// preArmDirtySources arms the write-protection source, if k has one, while
+// tasks run, in every MemoryManager it reaches, in steps, so that the arm that
+// must follow with tasks paused covers only the memory first written since. It
+// returns what PreArmCoWSave does.
+//
+// If it follows swapDirty in an epoch that ends while tasks run (DirtyEpoch),
+// pages written before a step arms them are in the sets swapped, and those
+// written after are marked again, as for the arm that follows.
+func (k *Kernel) preArmDirtySources(ctx context.Context) (steps int, longest, waited time.Duration) {
+	start := time.Now()
 	for _, s := range k.dirty.Sources {
 		if wp, ok := s.(*WriteProtectDirtySource); ok {
 			n, wpSteps, wpLongest, wpWaited := wp.preArm(ctx)
 			steps += wpSteps
 			longest = max(longest, wpLongest)
 			waited += wpWaited
-			log.Infof("Copy-on-write save: pre-armed %d MemoryManagers in %v, in %d steps, the longest holding their locks %v, waiting %v for them in all", n, time.Since(start), wpSteps, wpLongest, wpWaited)
+			log.Infof("Dirty tracking: pre-armed %d MemoryManagers in %v, in %d steps, the longest holding their locks %v, waiting %v for them in all", n, time.Since(start), wpSteps, wpLongest, wpWaited)
 		}
 	}
 	return steps, longest, waited

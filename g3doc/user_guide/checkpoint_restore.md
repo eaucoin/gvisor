@@ -628,8 +628,9 @@ These metrics (see [observability](observability.md)) describe pre-copies:
 -   `/checkpoint/precopy_longest_stall`: a distribution, over pre-copies, of
     the longest time that a pre-copy kept tasks from running while the
     container ran: to start dirty tracking, at the first checkpoint, to
-    re-arm it for a round, which `--dirty-tracking=wp` does with tasks
-    stopped, or to throttle a task's dirtying.
+    re-arm it for a round, of which `--dirty-tracking=wp` leaves only the
+    memory written meanwhile to do with tasks stopped, or to throttle a task's
+    dirtying.
 -   `/checkpoint/precopy_throttled_ns`: the time that throttling delayed
     tasks.
 
