@@ -440,6 +440,61 @@ func TestDirtyTrackingArmInStepsSplitsAtHugePages(t *testing.T) {
 	}
 }
 
+// TestDirtyTrackingArmUnmapsTogether checks that arming unmaps mappings that
+// lie apart with one call, as thread stacks between their guard pages do, but
+// not across a page that stays mapped.
+func TestDirtyTrackingArmUnmapsTogether(t *testing.T) {
+	ctx := contexttest.Context(t)
+	mm, as := dirtyTestMM(t, ctx)
+	// Every other page of a range is a mapping of its own, between pages with
+	// no access.
+	const nvmas = 8
+	addr, err := mm.MMap(ctx, memmap.MMapOpts{
+		Length:   2 * nvmas * hostarch.PageSize,
+		Private:  true,
+		MaxPerms: hostarch.AnyAccess,
+	})
+	if err != nil {
+		t.Fatalf("MMap: %v", err)
+	}
+	ar := hostarch.AddrRange{addr, addr + 2*nvmas*hostarch.PageSize}
+	for i := uint64(0); i < nvmas; i++ {
+		if err := mm.MProtect(page(ar, 2*i), hostarch.PageSize, hostarch.ReadWrite, false /* growsDown */); err != nil {
+			t.Fatalf("MProtect: %v", err)
+		}
+	}
+	arm := func(want int) {
+		t.Helper()
+		for i := uint64(0); i < nvmas; i++ {
+			fault(t, ctx, mm, page(ar, 2*i), hostarch.Write)
+		}
+		before := as.unmaps
+		mm.ArmDirtyTracking(hostarch.PageSize)
+		if got := as.unmaps - before; got != want {
+			t.Errorf("armed with %d unmaps, want %d", got, want)
+		}
+		for i := uint64(0); i < nvmas; i++ {
+			if at, ok := as.pages[page(ar, 2*i)]; ok && at.Write {
+				t.Errorf("page %d still mapped writable", 2*i)
+			}
+		}
+	}
+	arm(1)
+
+	// A page only read, in a mapping between two of them, stays mapped.
+	middle := page(ar, nvmas+1)
+	if err := mm.MProtect(middle, hostarch.PageSize, hostarch.Read, false /* growsDown */); err != nil {
+		t.Fatalf("MProtect: %v", err)
+	}
+	fault(t, ctx, mm, middle, hostarch.Read)
+	mm.ArmDirtyTracking(hostarch.PageSize)
+	fault(t, ctx, mm, middle, hostarch.Read)
+	arm(2)
+	if _, ok := as.pages[middle]; !ok {
+		t.Errorf("page %d was unmapped, though only read", nvmas+1)
+	}
+}
+
 func TestDirtyTrackingRearm(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, as := dirtyTestMM(t, ctx)
