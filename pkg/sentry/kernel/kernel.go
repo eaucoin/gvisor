@@ -1001,6 +1001,14 @@ func (k *Kernel) saveToLocked(ctx context.Context, stateFile, pagesMetadata io.W
 		mf.MarkSavable()
 	}
 
+	// The VDSO's parameters are written anew once tasks run again, here or
+	// restored. The page is marked dirty before the save's dirty tracking
+	// epoch ends below, so that an incremental save does not refer to its
+	// parent's.
+	if k.vdsoParams != nil {
+		k.vdsoParams.clear()
+	}
+
 	mfsToSaveActual := mfsToSave
 	var matchCtxs []*fsCheckpointMatchContext
 	if fsOpts != nil {

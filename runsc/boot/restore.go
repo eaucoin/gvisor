@@ -281,6 +281,10 @@ type restorer struct {
 	// are loaded (reportCache). gofer is protected by mu.
 	gofer *stateipc.AsyncFileClient
 
+	// layers, if not nil, is the check of the image's layers, which must have
+	// succeeded before the restored application runs.
+	layers *layersCheck
+
 	// deviceFile is the required to start the platform.
 	deviceFile *fd.FD
 
@@ -649,13 +653,16 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer.Reached("loading kernel")
 	if r.extractRootFsMode {
 		if err := l.k.ExtractRootfsUpperLayer(ctx, r.stateFile, r.asyncMFLoader, nil, clocks, r.rootFsOutputTar); err != nil {
-			return fmt.Errorf("failed to extract rootfs upper layer: %w", err)
+			return fmt.Errorf("failed to extract rootfs upper layer: %w", r.layersError(err))
+		}
+		if err := r.layers.wait(); err != nil {
+			return err
 		}
 		r.timer.Reached("rootfs upper layer extracted")
 		return nil
 	}
 	if err := l.k.LoadFrom(ctx, r.stateFile, r.asyncMFLoader, nil, l, clocks, completeRestoreOptions(l.root.conf, l.containerSpecs), r.timer.Fork("kernel load"), &r.sum); err != nil {
-		return fmt.Errorf("failed to load kernel: %w", err)
+		return fmt.Errorf("failed to load kernel: %w", r.layersError(err))
 	}
 	r.sum.OverallLoad = summary.Duration(time2.Since(r.start))
 	// Stop the restore if a hash does not cover all of the statefile data.
@@ -663,6 +670,11 @@ func (r *restorer) restore(l *Loader) error {
 		return fmt.Errorf("statefile integrity check failed: %w", err)
 	}
 	r.timer.Reached("kernel loaded")
+	// The application must not run on an image whose files are not all there.
+	if err := r.layers.wait(); err != nil {
+		return err
+	}
+	r.timer.Reached("image layers checked")
 	if oldNvidiaDriverVersion.Major() > 0 && !l.k.NvidiaDriverVersion.Equals(oldNvidiaDriverVersion) {
 		return fmt.Errorf("nvidia driver version changed during restore: was %v, now %v", oldNvidiaDriverVersion, l.k.NvidiaDriverVersion)
 	}
@@ -798,6 +810,16 @@ func (r *restorer) restore(l *Loader) error {
 	r.timer = nil
 
 	return nil
+}
+
+// layersError returns the error of the check of the image's layers, if it
+// failed, or else err, with which loading failed: a file that is missing or
+// another image's fails both, and the check says which it is.
+func (r *restorer) layersError(err error) error {
+	if checkErr := r.layers.wait(); checkErr != nil {
+		return checkErr
+	}
+	return err
 }
 
 // restoreNamespacePathsLocked lets containers started after restore join the
