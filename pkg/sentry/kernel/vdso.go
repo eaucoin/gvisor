@@ -81,6 +81,10 @@ type VDSOParamPage struct {
 	// save / restore.
 	seq uint64
 
+	// cleared is true if the page was cleared since the last call to Write: it
+	// then holds zeroes, a sequence count of 0 among them, rather than seq.
+	cleared bool
+
 	// copyScratchBuffer is a temporary buffer used to marshal the params before
 	// copying it to the real parameter page. The parameter page is typically
 	// updated at a moderate frequency of ~O(seconds) throughout the lifetime of
@@ -130,12 +134,31 @@ func (v *VDSOParamPage) incrementSeq(paramPage safemem.Block) error {
 		return err
 	}
 
-	if old != v.seq {
-		return fmt.Errorf("unexpected VDSOParamPage seq value: got %d expected %d; application may hang or get incorrect time from the VDSO", old, v.seq)
+	want := v.seq
+	if v.cleared {
+		want = 0
+	}
+	if old != want {
+		return fmt.Errorf("unexpected VDSOParamPage seq value: got %d expected %d; application may hang or get incorrect time from the VDSO", old, want)
 	}
 
 	v.seq = next
+	v.cleared = false
 	return nil
+}
+
+// clear decommits the param page, so that a checkpoint holds no contents for
+// it: the next Write, resumed or restored, writes all of them anew, and a
+// restore that loads pages asynchronously would otherwise wait for the page to
+// be loaded only to overwrite it. Until then, the VDSO finds no clock ready in
+// the page, and makes system calls instead. The sequence count continues from
+// its value before clear, so that the VDSO retries what it was reading of the
+// page as the application was paused.
+//
+// Preconditions: The Kernel, and so its Timekeeper, is paused.
+func (v *VDSOParamPage) clear() {
+	v.mf.Decommit(v.fr)
+	v.cleared = true
 }
 
 // Write updates the VDSO parameters.
