@@ -79,3 +79,9 @@ series/45-test-fixes on series/44-restore-containers
 series/46-save-pause on series/45-test-fixes
 # A background restore can hold back the pages outside the image's working set until the application has come back (--restore-bulk-hold; pgalloc, runsc).
 series/47-restore-bulk-hold on series/46-save-pause
+# A lazy restore waits for neither the VDSO's parameter page nor the checks of its image's layers before it goes on (kernel, runsc/boot).
+series/48-restore-waits on series/47-restore-bulk-hold
+# The page loader measures awaited reads alone only in loads long enough for it (pgalloc).
+series/49-load-drain on series/48-restore-waits
+# A pre-copy write-protects memory mostly while tasks run, and unmaps mappings together (mm, kernel).
+series/50-arm-while-running on series/49-load-drain
