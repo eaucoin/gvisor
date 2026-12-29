@@ -1844,6 +1844,9 @@ type AsyncPagesFileLoad struct {
 	// waiters when they were enqueued) in flight.
 	awaitedInflight int
 
+	// yield has background reads yield to awaited ones.
+	yield aplYield
+
 	// prefetch is true once the loader decided to read the working sets of
 	// the MemoryFiles first (see decidePrefetch), and prefetched is the
 	// number of bytes of background reads of working sets.
@@ -3388,13 +3391,18 @@ func (apfl *AsyncPagesFileLoad) canEnqueue() bool {
 
 // mayStartBackgroundRead returns true if a new background read may be
 // started: if a full-size read more stays within the background reads'
-// budget, or none is in flight, and background reads leave a slot free for
-// awaited reads, so that an awaited read never waits for a slot.
+// budget, or none is in flight, background reads leave a slot free for awaited
+// reads, so that an awaited read never waits for a slot, and they do not yield
+// to awaited reads (see aplYield).
 //
 // Preconditions:
 // - apfl.canEnqueue() == true.
 // - apfl.curOp == nil.
 func (apfl *AsyncPagesFileLoad) mayStartBackgroundRead() bool {
+	if apfl.yields() && (apfl.bgInflight != 0 || apfl.yield.reads < aplYieldReads) {
+		apfl.yield.heldBack = true
+		return false
+	}
 	withinBudget := apfl.bgInflight == 0 || apfl.bgInflight+apfl.maxReadBytes <= apfl.bgBudget.bytes
 	return withinBudget && (apfl.qavail > 1 || len(apfl.ops) == 1)
 }
@@ -3417,6 +3425,7 @@ func (apfl *AsyncPagesFileLoad) enqueueCurOp() {
 	op.issued = aplNanotime()
 	if op.background {
 		apfl.bgInflight += op.total
+		apfl.yield.reads = 0
 	}
 	op.bgInflight = apfl.bgInflight
 	op.awaitedInflight = apfl.awaitedInflight
@@ -3771,6 +3780,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 		}
 
 		// Enqueue as many reads as possible.
+		apfl.yield.heldBack = false
 		if !apfl.canEnqueue() {
 			panic("main loop invariant failed")
 		}
@@ -3833,7 +3843,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 						apfl.priority.PushBack(fr)
 						break
 					}
-					ulseg = ulseg.NextSegment()
+					ulseg = apfl.readAheadLocked(ulseg).NextSegment()
 				}
 			}
 			apfl.mu.Unlock()
@@ -3924,6 +3934,11 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.enqueueCurOp()
 		}
 
+		if apfl.qavail == maxParallel && apfl.yield.heldBack {
+			// Nothing is in flight, and what is left to load yields.
+			apfl.awaitYield()
+			continue
+		}
 		if apfl.qavail == maxParallel {
 			// We are out of work to do.
 			ev := apfl.lfStatus.Wait()
@@ -4016,6 +4031,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			}
 			if !op.background {
 				apfl.awaitedInflight--
+				apfl.yield.awaitedReadCompleted(now, op.issued, apfl.bgBudget.timeLeft())
 			}
 			apfl.bgBudget.readCompleted(now, c.N, op.issued, kind, op.bgInflight, op.awaitedInflight)
 			if apfl.trace {
@@ -4123,6 +4139,35 @@ func (apfl *AsyncPagesFileLoad) main() {
 			apfl.decidePrefetch(float64(apfl.firstRoundBytes) / time.Duration(now-apfl.firstRoundStart).Seconds())
 		}
 	}
+}
+
+// readAheadLocked extends the awaited read under construction, whose last pages
+// are ulseg's, with the pages after them in both the MemoryFile and the pages
+// file, up to aplReadAhead bytes in all, if the pages file is served in order:
+// the application likely needs them next, and reading them now costs less than
+// another read. It returns the segment of the last pages the read loads.
+//
+// Preconditions: As for apfl.combine; ulseg.Ok(); the MemoryFile's mu and
+// apfl.mu must be locked.
+func (apfl *AsyncPagesFileLoad) readAheadLocked(ulseg aplUnloadedIterator) aplUnloadedIterator {
+	for apfl.curOp != nil && apfl.curOp.total < aplReadAhead && apfl.servedInOrder() {
+		amfl := apfl.curOp.amfl
+		next := ulseg.NextSegment()
+		if !next.Ok() || next.Start() != ulseg.End() || next.ValuePtr().started || len(next.ValuePtr().waiters) != 0 || next.ValuePtr().off != apfl.curOp.end {
+			break
+		}
+		fr := next.Range()
+		fr.End = min(fr.End, fr.Start+aplReadAhead-apfl.curOp.total)
+		n := apfl.combine(amfl, fr, next.ValuePtr().off, false /* background */)
+		if n == 0 {
+			break
+		}
+		fr.End = fr.Start + n
+		ulseg = amfl.unloaded.SplitAfter(next, fr.End)
+		ulseg.ValuePtr().started = true
+		amfl.f.incRefLocked(fr)
+	}
+	return ulseg
 }
 
 // decidePrefetch decides, once the first round of background reads has
