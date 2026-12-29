@@ -225,6 +225,14 @@ func (pf *pagesFile) MaxParallel() int {
 	return pf.maxParallel
 }
 
+// ParallelReads implements stateio.ParallelAsyncReader.ParallelReads: each read
+// has a goroutine of its own. Loading then reads for a fault the pages it
+// awaits alone, and none ahead of them, as from a disk, so that the tests know
+// which pages load.
+func (pf *pagesFile) ParallelReads() int {
+	return pf.maxParallel
+}
+
 // AddRead implements stateio.AsyncReader.AddRead.
 func (pf *pagesFile) AddRead(id int, off int64, _ stateio.DestinationFile, _ memmap.FileRange, dstMap []byte) {
 	pf.read(id, off, stateio.LocalClientMapping(dstMap))
