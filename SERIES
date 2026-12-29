@@ -85,3 +85,5 @@ series/48-restore-waits on series/47-restore-bulk-hold
 series/49-load-drain on series/48-restore-waits
 # A pre-copy write-protects memory mostly while tasks run, and unmaps mappings together (mm, kernel).
 series/50-arm-while-running on series/49-load-drain
+# The sandbox's startup timer is written by one goroutine at a time, also where a restore comes as the control server starts (runsc/boot).
+series/51-startup-timer on series/50-arm-while-running
