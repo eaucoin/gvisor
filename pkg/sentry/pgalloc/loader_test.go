@@ -19,6 +19,7 @@ package pgalloc
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"math"
 	"strings"
 	"testing"
@@ -764,6 +765,66 @@ func TestAsyncLoadAwaitCanceled(t *testing.T) {
 	if numWaiters != 0 {
 		t.Errorf("%d waiters remain once loaded", numWaiters)
 	}
+	checkInvariants(t, restored)
+}
+
+// TestAsyncLoadLateWakeups checks that a goroutine awaiting pages waits until
+// they are loaded, however its waiter is woken meanwhile: a waiter that an
+// earlier await used may still be woken for that one, by the loader or by
+// CancelAwaits, whichever came second.
+func TestAsyncLoadLateWakeups(t *testing.T) {
+	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
+		maxReadBytes: hostarch.PageSize,
+		maxParallel:  2,
+		latency:      time.Millisecond,
+		manual:       true,
+	})
+	restored := newTestMemoryFile(t, testMemoryFileOpts{})
+	l := startLoad(t, img, r, restored)
+	t.Cleanup(func() { releaseAll(t, restored) })
+	r.waitInflight(1)
+
+	page := memmap.FileRange{fr.Start + 8*hostarch.PageSize, fr.Start + 9*hostarch.PageSize}
+	var amfl *asyncMemoryFileLoad
+	for _, amfl = range restored.asyncPageLoad.Load().amfls {
+		if amfl != nil {
+			break
+		}
+	}
+	w, err := amfl.startAwait(page)
+	if w == nil || err != nil {
+		t.Fatalf("startAwait(%v) of a page that is not loaded: got (%v, %v), want a waiter", page, w, err)
+	}
+	// Late, as if w had been reused before it came.
+	w.wakeup.Notify(1)
+	result := make(chan error, 1)
+	go func() {
+		err := amfl.finishAwait(w)
+		if err == nil && !restored.IsLoaded(page) {
+			err = fmt.Errorf("the await of %v ended before it was loaded", page)
+		}
+		result <- err
+	}()
+	// Nor does another, once it waits again, end its wait.
+	for i := 0; i < 10; i++ {
+		time.Sleep(time.Millisecond)
+		w.wakeup.Notify(1)
+	}
+	select {
+	case err := <-result:
+		t.Fatalf("await of a page whose read is held: got %v, want it to wait", err)
+	default:
+	}
+
+	r.finish()
+	if err := receive(t, result, "the await"); err != nil {
+		t.Errorf("await: got %v, want success", err)
+	}
+	if err := l.wait(t); err != nil {
+		t.Fatalf("async page loading failed: %v", err)
+	}
+	gens.checkPages(t, restored, fr)
 	checkInvariants(t, restored)
 }
 
