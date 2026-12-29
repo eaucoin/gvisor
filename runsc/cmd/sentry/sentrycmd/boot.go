@@ -765,8 +765,9 @@ func (b *Boot) Execute(_ context.Context, f *flag.FlagSet, args ...any) subcomma
 		l.PreSeccompCallback = func() {
 			// Call validateOpenFDs() before umounting /proc.
 			validateOpenFDs(bootArgs.PassFDs, l.WriteTrackingProcFD())
-			// This callback runs on the same goroutine as the rest of sandbox
-			// startup (for now at least...), so safe to record here.
+			// This callback runs either on the goroutine that runs the rest of
+			// sandbox startup, or on that of a restore, while the former waits
+			// for a start signal, so safe to record here.
 			timer.Reached("open FDs validated")
 			// Umount /proc right before installing seccomp filters.
 			if b.procMountSyncFile != nil {

@@ -1101,8 +1101,11 @@ func New(args Args) (*Loader, error) {
 // StartControlServer starts serving control RPCs, including those that might
 // have been backlogged while the sandbox was booting.
 func (l *Loader) StartControlServer() {
-	l.ctrl.srv.StartServing()
+	// Recorded before the server starts, not after: a restore that the server
+	// serves records its steps on this timer, which is for one goroutine at a
+	// time, while the goroutine that called StartControlServer goes on.
 	l.startupTimer.Reached("control server started")
+	l.ctrl.srv.StartServing()
 }
 
 // ConfigureNetwork implements inet.NetworkArgs.ConfigureNetwork.
