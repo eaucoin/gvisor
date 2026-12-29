@@ -89,3 +89,5 @@ series/50-arm-while-running on series/49-load-drain
 series/51-startup-timer on series/50-arm-while-running
 # A test of a checkpoint's load wait loads what its save/restore binary needs first (runsc/container).
 series/52-load-wait-test on series/51-startup-timer
+# An await of pages being loaded ends only once they are, or it is cut short, however late a wakeup of an earlier await comes (pgalloc).
+series/53-late-wakes on series/52-load-wait-test
