@@ -2320,8 +2320,9 @@ type aplWaiter struct {
 	timeStart int64
 
 	// pending is the number of unloaded bytes that this waiter is waiting for.
-	// pending is protected by aplShared.mu.
-	pending uint64
+	// pending is mutated with aplShared.mu locked, before the waiter is woken
+	// as it becomes zero; finishAwait reads it without the lock.
+	pending atomicbitops.Uint64
 
 	// canceled is true once the await of the goroutine that registered this
 	// waiter is cut short (CancelAwaits), which then withdraws the waiter
@@ -3231,7 +3232,7 @@ func (amfl *asyncMemoryFileLoad) startAwait(fr memmap.FileRange) (*aplWaiter, er
 	}
 	w := aplWaiterPool.Get().(*aplWaiter)
 	w.fr = fr
-	w.pending = 0
+	w.pending.Store(0)
 	w.canceled.Store(false)
 	prioritized := false
 	amfl.unloaded.MutateRange(fr, func(ulseg aplUnloadedIterator) bool {
@@ -3253,10 +3254,10 @@ func (amfl *asyncMemoryFileLoad) startAwait(fr memmap.FileRange) (*aplWaiter, er
 			}
 		}
 		ul.waiters = append(ul.waiters, w)
-		w.pending += ullen
+		w.pending.Add(ullen)
 		return true
 	})
-	if w.pending == 0 {
+	if w.pending.Load() == 0 {
 		aplWaiterPool.Put(w)
 		return nil, nil
 	}
@@ -3282,12 +3283,26 @@ func (amfl *asyncMemoryFileLoad) finishAwait(w *aplWaiter) error {
 	if logAwaitedLoads {
 		log.Infof("MemoryFile(%p): awaitLoad goid %d start: %v (%d bytes)", amfl.f, goid.Get(), w.fr, w.fr.Length())
 	}
-	w.wakeup.WaitAndAckAll()
+	canceled := false
+	for {
+		// A wakeup does not say that w's pages are loaded, or that w was cut
+		// short: it may be a late one, of an earlier await that used w. The
+		// loader and CancelAwaits may each wake a waiter, and the second to do
+		// so may come once the first ended the await, and w was reused.
+		w.wakeup.WaitAndAckAll()
+		if w.canceled.Load() {
+			canceled = amfl.withdrawAwait(w)
+			break
+		}
+		if w.pending.Load() == 0 {
+			break
+		}
+	}
 	if logAwaitedLoads {
 		waitNS := aplNanotime() - w.timeStart
 		log.Infof("MemoryFile(%p): awaitLoad goid %d waited %v: %v (%d bytes)", amfl.f, goid.Get(), time.Duration(waitNS), w.fr, w.fr.Length())
 	}
-	if w.canceled.Load() && amfl.withdrawAwait(w) {
+	if canceled {
 		return linuxerr.EINTR
 	}
 	fr := w.fr
@@ -3309,7 +3324,7 @@ func (amfl *asyncMemoryFileLoad) withdrawAwait(w *aplWaiter) bool {
 	apfl := amfl.pf
 	apfl.mu.Lock()
 	defer apfl.mu.Unlock()
-	if w.pending == 0 {
+	if w.pending.Load() == 0 {
 		return false
 	}
 	// startAwait split amfl.unloaded around w.fr, and its segments with
@@ -3324,13 +3339,13 @@ func (amfl *asyncMemoryFileLoad) withdrawAwait(w *aplWaiter) bool {
 		// Elements of ul.waiters may be shared with other segments' (see
 		// aplUnloaded's split), so a new slice holds the others.
 		ul.waiters = slices.Concat(ul.waiters[:i:i], ul.waiters[i+1:])
-		w.pending -= ulseg.Range().Length()
+		w.pending.Add(-ulseg.Range().Length())
 		if len(ul.waiters) == 0 && !ul.started {
 			unawaited = true
 		}
 	}
-	if w.pending != 0 {
-		panic(fmt.Sprintf("MemoryFile(%p): waiter for %v withdrawn with %d bytes pending in no unloaded segment", amfl.f, w.fr, w.pending))
+	if pending := w.pending.Load(); pending != 0 {
+		panic(fmt.Sprintf("MemoryFile(%p): waiter for %v withdrawn with %d bytes pending in no unloaded segment", amfl.f, w.fr, pending))
 	}
 	if unawaited {
 		apfl.prunePriorityLocked()
@@ -3639,8 +3654,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 				ul := ulseg.ValuePtr()
 				ullen := ulseg.Range().Length()
 				for _, w := range ul.waiters {
-					w.pending -= ullen
-					if w.pending == 0 {
+					if w.pending.Add(-ullen) == 0 {
 						w.wakeup.Notify(1)
 					}
 				}
@@ -4064,8 +4078,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 					}
 					for _, w := range ul.waiters {
 						haveWaiters = true
-						w.pending -= ullen
-						if w.pending == 0 {
+						if w.pending.Add(-ullen) == 0 {
 							wakeups = append(wakeups, w)
 							// This definition of "wait time" skips the time
 							// taken for w to wake up (bad), but avoids having
@@ -4249,8 +4262,7 @@ func (amfl *asyncMemoryFileLoad) cancelWasteLoad(fr memmap.FileRange) {
 // Preconditions: apfl.mu must be locked.
 func (apfl *AsyncPagesFileLoad) unwaitLocked(ul *aplUnloadedInfo, ullen uint64, now int64, wakeups []*aplWaiter) []*aplWaiter {
 	for _, w := range ul.waiters {
-		w.pending -= ullen
-		if w.pending == 0 {
+		if w.pending.Add(-ullen) == 0 {
 			wakeups = append(wakeups, w)
 			apfl.durWaitedTotal += time.Duration(now - w.timeStart)
 			apfl.numWaiters--
