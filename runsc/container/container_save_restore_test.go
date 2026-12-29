@@ -1677,6 +1677,18 @@ func TestCheckpointRestoreS3StoreAwayLoadWaitLater(t *testing.T) {
 				}
 				backTimer := time.AfterFunc(storeBack, func() { r.setAwayIf(nil) })
 				defer backTimer.Stop()
+				if !tc.inBinary {
+					// Run the binary once, so that the pages it needs are
+					// loaded, and the load wait expires in the pause rather
+					// than in the binary: the restore returned before they
+					// were. Most of the application's data is still to load.
+					if ws, err := execute(conf, r.cont, "/bin/bash", hookPath); err != nil || ws != 0 {
+						t.Fatalf("error running the hook ahead of the checkpoint: status %v, error %v", ws, err)
+					}
+					if err := os.Truncate(hookLogPath, 0); err != nil {
+						t.Fatalf("error truncating hook log: %v", err)
+					}
+				}
 
 				err := r.checkpointLoadWaitExpires(t, sandbox.CheckpointOpts{
 					SaveRestoreExecArgv:        "/bin/bash " + hookPath,
