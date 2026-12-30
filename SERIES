@@ -52,4 +52,8 @@ from series/upstream-20261230
 #   54-faults-first: On a pages file served in order, such as a disk, a restore's background reads yield to the pages that tasks wait for (pgalloc).
 #   55-tcp-test-order: A test of the TCP listen queue listens for a connection's delivery before it completes it (tcp/test/e2e).
 
+# A copy-on-write save's pause no longer collects garbage again and again, and
+# invalidates few file mappings (state, kernel, mm).
+series/56-shorter-pauses
+
 series/fork-infra
