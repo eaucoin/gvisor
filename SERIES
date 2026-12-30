@@ -93,3 +93,5 @@ series/52-load-wait-test on series/51-startup-timer
 series/53-late-wakes on series/52-load-wait-test
 # On a pages file served in order, such as a disk, a restore's background reads yield to the pages that tasks wait for (pgalloc).
 series/54-faults-first on series/53-late-wakes
+# A test of the TCP listen queue listens for a connection's delivery before it completes it (tcp/test/e2e).
+series/55-tcp-test-order on series/54-faults-first
