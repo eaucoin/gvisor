@@ -32,6 +32,9 @@ defaults:
 
 env:
   REF: ${{ inputs.ref || github.ref_name }}
+  # Dispatched from a series branch, which can carry a SERIES file of its own,
+  # such as the next base's, the checks read that file.
+  SERIES_REF: refs/remotes/origin/${{ startsWith(github.ref_name, 'series/') && github.ref_name || 'series/fork-infra' }}
   # Bazel's disk cache, inside the directory tools/bazel.mk shares with its
   # build container.
   BAZEL_REMOTE_CACHE: --disk_cache=/home/runner/.cache/bazel/disk
