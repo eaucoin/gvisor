@@ -41,7 +41,7 @@ import (
 const (
 	aplYieldFor   = 2 * time.Millisecond
 	aplYieldReads = 4
-	aplYieldShare = 0.5
+	aplYieldShare = 1.0
 	aplReadAhead  = 128 << 10
 )
 
