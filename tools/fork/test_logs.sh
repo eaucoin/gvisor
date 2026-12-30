@@ -16,8 +16,9 @@
 
 # test_logs.sh copies to DIR the logs and outputs, runsc's own logs among them,
 # of the tests that failed in the last Bazel run of the tree it is run in, as
-# the run's build events name them, and prints the tests' labels. CI keeps DIR
-# as an artifact.
+# the run's build events name them, and the kernel's log, which alone says that
+# a seccomp filter killed a sandbox and for which system call; and prints the
+# tests' labels. CI keeps DIR as an artifact.
 #
 # Usage: tools/fork/test_logs.sh DIR
 
@@ -26,6 +27,7 @@ set -euo pipefail
 readonly DIR="${1:?usage: test_logs.sh DIR}"
 
 mkdir -p "${DIR}"
+sudo dmesg --time-format=iso >"${DIR}/kernel.log" || true
 if [[ ! -f .build_events.json ]]; then
   echo "Bazel ran no test." >&2
   exit 0
