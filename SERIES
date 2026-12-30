@@ -3,95 +3,53 @@
 # main is the base below plus the commits of the series listed here, applied in
 # this order by tools/fork/series.sh, which also checks each series, as far as
 # the series' tips pass tier 1 (.github/workflows/fork-integrate.yml). Each
-# series is a branch holding one work item as a clean stack of commits on the
-# base, or on the series it is declared "on" when it builds on them or
-# conflicts with them. Moving to a newer upstream release means changing the
-# base and rebasing every series onto it.
+# series is a branch holding one work item as a clean stack of commits on
+# main's start, or on the series it is declared "on" when it builds on them or
+# conflicts with them.
 #
-# Lines: "base TAG", then "BRANCH [on BRANCH...]"; "#" starts a comment.
+# Moving to a newer upstream release means merging it into a branch that holds
+# all of the series before it, changing the base to it, starting main "from"
+# that branch, and listing only the series that come after the merge.
+#
+# Lines: "base TAG", then optionally "from BRANCH", then
+# "BRANCH [on BRANCH...]"; "#" starts a comment.
 
-base release-20261102.0
+base release-20261230.0
+from series/upstream-20261230
+# It holds these series, each on the one before, and the merge of the base:
+#   10-pgalloc-save-restore-tests: pgalloc's save/restore tests, written beside google/gvisor#14430, which upstream has merged.
+#   13-pod-restore: Carries google/gvisor#14760 (restore through the shim's task service) by its author.
+#   23-killable-page-loads: A task waiting for pages being loaded is killable (pgalloc, kernel, runsc/boot).
+#   24-post-restore-hook-stalls: The save/restore binary that runs after a lazy restore outlasts a store that is away (control, pgalloc).
+#   26-s3-reads-stop-at-end: A checkpoint gofer's reads past an object's end end there, without a GET (s3 reader).
+#   27-gofer-sync-errors: fsync(2) and close(2) fail where the host's do on gofer-mounted files (gofer client).
+#   28-coalesced-page-loads: A lazy restore's background page loads read through short gaps between a parent layer's pages (pgalloc, stateio).
+#   29-parallel-reads: A lazy restore keeps as many background reads in flight as its pages file serves at once (pgalloc, stateio, checkpoint gofers).
+#   30-sandbox-fixes: Pre-copy dirtying is limited for the whole sandbox, the OOM killer kills a sandbox whole, and a save returns its garbage to the host once it has ended (kernel, runsc/cgroup, control).
+#   31-standby: A standby sandbox boots with its containers created, and takes one restore over a socket its shim serves (shim).
+#   32-save-load-wait: A checkpoint's waits for pages still loading are bounded, and the sandbox runs on when they run out (--load-wait; pgalloc, kernel, control, runsc).
+#   33-async-load-trace: A background restore's reads say whether a task awaits them, and can be traced (--async-load-trace; stateio, stateipc, pgalloc, s3 reader).
+#   34-gofer-save-restore: A checkpoint saves the remote metadata of only the files a restore validates and can evict the gofer's cached dentries before its pause, and a restore reopens its files in parallel (--save-remote-metadata, --save-dentry-eviction, --restore-file-parallelism; vfs, gofer, state, runsc).
+#   35-save-restore-summary: Checkpoints and restores are summarized as JSON (runsc checkpoint --summary-file, runsc wait --restore --summary; state, kernel, pgalloc, runsc).
+#   36-restore-validate-exclude: Chosen paths are left out of a restore's file validation (--restore-validate-files-exclude; runsc/boot).
+#   37-restore-metadata-at-once: A restore checks its image's layers at once, whatever its depth, and reads each file as the version its ETag names (runsc/boot, stateio, s3 checkpoint gofer).
+#   38-working-set-after-save: A checkpoint that leaves the sandbox running records its working set after the resume, if the sandbox holds none (--working-set-after-save; state, kernel, mm).
+#   39-pages-cache: A restore's checkpoint gofer can write the pages files it reads through to a cache on the node (s3 checkpoint gofer, stateipc, runsc).
+#   40-restore-reads-by-url: A background restore's loading can be ended on demand, and its checkpoint gofer can read by presigned URLs (runsc fail-load; pgalloc, s3 checkpoint gofer, runsc).
+#   41-save-restore-socket: A save/restore socket in the sandbox can be asked instead of a binary run, and a resume can say why (--save-restore-exec-socket, --save-restore-exec-save-timeout, runsc resume --save-restore-reason; control, kernel, runsc).
+#   42-save-restore-sync: A save over the save/restore socket can have the sandbox's filesystems synced once the socket has answered, and a save/restore binary that fails says why (runsc checkpoint --save-restore-exec-sync; control, runsc).
+#   43-cow-saves: Checkpoints can be copy-on-write: the sandbox is paused only while their save point is taken, and its memory is written as it runs; a checkpoint that ends the sandbox can be aborted (--cow, runsc checkpoint --abort-release; pgalloc, mm, kernel, state, control, runsc).
+#   44-restore-containers: A sandbox being restored says which containers its checkpoint holds, and a checkpoint gofer writes its served file only once it reads a pages file (runsc restore-containers; runsc/boot, shim, s3 checkpoint gofer).
+#   45-test-fixes: Tests and a signal fix: a destroyed container can no longer be signalled, and the s3 retry and mm fault tests no longer depend on timing or on the platform (runsc/container, s3 checkpoint gofer, mm).
+#   46-save-pause: A save's pause stays short: a copy-on-write pre-arm holds the address space's locks 1 ms at most a step, the copier gives way after each piece, a live save keeps the Go collector out of its pause, and every save hashes the state schemas before it (mm, kernel, pgalloc, state).
+#   47-restore-bulk-hold: A background restore can hold back the pages outside the image's working set until the application has come back (--restore-bulk-hold; pgalloc, runsc).
+#   48-restore-waits: A lazy restore waits for neither the VDSO's parameter page nor the checks of its image's layers before it goes on (kernel, runsc/boot).
+#   49-load-drain: The page loader measures awaited reads alone only in loads long enough for it (pgalloc).
+#   50-arm-while-running: A pre-copy write-protects memory mostly while tasks run, and unmaps mappings together (mm, kernel).
+#   51-startup-timer: The sandbox's startup timer is written by one goroutine at a time, also where a restore comes as the control server starts (runsc/boot).
+#   52-load-wait-test: A test of a checkpoint's load wait loads what its save/restore binary needs first (runsc/container).
+#   53-late-wakes: An await of pages being loaded ends only once they are, or it is cut short, however late a wakeup of an earlier await comes (pgalloc).
+#   54-faults-first: On a pages file served in order, such as a disk, a restore's background reads yield to the pages that tasks wait for (pgalloc).
+#   55-tcp-test-order: A test of the TCP listen queue listens for a connection's delivery before it completes it (tcp/test/e2e).
 
 series/fork-infra
-# Fixes to the base: upstream's own bugs, in systrap and in its tests.
-series/00-base-fixes
-# pgalloc's save/restore tests, written beside google/gvisor#14430, which upstream has merged.
-series/10-pgalloc-save-restore-tests
-series/17-image-format-v2 on series/10-pgalloc-save-restore-tests
-series/18-image-tooling on series/17-image-format-v2
-series/11-fault-first-restore on series/18-image-tooling
-series/14-dirty-tracking-framework on series/11-fault-first-restore
-series/15-dirty-source-write-protection on series/14-dirty-tracking-framework
-series/19-incremental-save on series/15-dirty-source-write-protection
-series/20-precopy on series/19-incremental-save
-series/16-dirty-source-uffd-wp on series/20-precopy
-# Carries google/gvisor#14760 (restore through the shim's task service) by its author.
-series/13-pod-restore on series/16-dirty-source-uffd-wp
-series/12-s3-checkpoint-gofer on series/13-pod-restore
-series/21-working-set on series/12-s3-checkpoint-gofer
-series/22-shim-incremental-checkpoints on series/21-working-set
-series/03-release-versions on series/22-shim-incremental-checkpoints
-# A task waiting for pages being loaded is killable (pgalloc, kernel, runsc/boot).
-series/23-killable-page-loads on series/03-release-versions
-# The save/restore binary that runs after a lazy restore outlasts a store that is away (control, pgalloc).
-series/24-post-restore-hook-stalls on series/23-killable-page-loads
-# A checkpoint gofer's reads past an object's end end there, without a GET (s3 reader).
-series/26-s3-reads-stop-at-end on series/24-post-restore-hook-stalls
-# fsync(2) and close(2) fail where the host's do on gofer-mounted files (gofer client).
-series/27-gofer-sync-errors on series/26-s3-reads-stop-at-end
-# A lazy restore's background page loads read through short gaps between a parent layer's pages (pgalloc, stateio).
-series/28-coalesced-page-loads on series/27-gofer-sync-errors
-# A lazy restore keeps as many background reads in flight as its pages file serves at once (pgalloc, stateio, checkpoint gofers).
-series/29-parallel-reads on series/28-coalesced-page-loads
-# Pre-copy dirtying is limited for the whole sandbox, the OOM killer kills a sandbox whole, and a save returns its garbage to the host once it has ended (kernel, runsc/cgroup, control).
-series/30-sandbox-fixes on series/29-parallel-reads
-# A standby sandbox boots with its containers created, and takes one restore over a socket its shim serves (shim).
-series/31-standby on series/30-sandbox-fixes
-# A checkpoint's waits for pages still loading are bounded, and the sandbox runs on when they run out (--load-wait; pgalloc, kernel, control, runsc).
-series/32-save-load-wait on series/31-standby
-# A background restore's reads say whether a task awaits them, and can be traced (--async-load-trace; stateio, stateipc, pgalloc, s3 reader).
-series/33-async-load-trace on series/32-save-load-wait
-# A checkpoint saves the remote metadata of only the files a restore validates and can evict the gofer's cached dentries before its pause, and a restore reopens its files in parallel (--save-remote-metadata, --save-dentry-eviction, --restore-file-parallelism; vfs, gofer, state, runsc).
-series/34-gofer-save-restore on series/33-async-load-trace
-# Checkpoints and restores are summarized as JSON (runsc checkpoint --summary-file, runsc wait --restore --summary; state, kernel, pgalloc, runsc).
-series/35-save-restore-summary on series/34-gofer-save-restore
-# Chosen paths are left out of a restore's file validation (--restore-validate-files-exclude; runsc/boot).
-series/36-restore-validate-exclude on series/35-save-restore-summary
-# A restore checks its image's layers at once, whatever its depth, and reads each file as the version its ETag names (runsc/boot, stateio, s3 checkpoint gofer).
-series/37-restore-metadata-at-once on series/36-restore-validate-exclude
-# A checkpoint that leaves the sandbox running records its working set after the resume, if the sandbox holds none (--working-set-after-save; state, kernel, mm).
-series/38-working-set-after-save on series/37-restore-metadata-at-once
-# A restore's checkpoint gofer can write the pages files it reads through to a cache on the node (s3 checkpoint gofer, stateipc, runsc).
-series/39-pages-cache on series/38-working-set-after-save
-# A background restore's loading can be ended on demand, and its checkpoint gofer can read by presigned URLs (runsc fail-load; pgalloc, s3 checkpoint gofer, runsc).
-series/40-restore-reads-by-url on series/39-pages-cache
-# A save/restore socket in the sandbox can be asked instead of a binary run, and a resume can say why (--save-restore-exec-socket, --save-restore-exec-save-timeout, runsc resume --save-restore-reason; control, kernel, runsc).
-series/41-save-restore-socket on series/40-restore-reads-by-url
-# A save over the save/restore socket can have the sandbox's filesystems synced once the socket has answered, and a save/restore binary that fails says why (runsc checkpoint --save-restore-exec-sync; control, runsc).
-series/42-save-restore-sync on series/41-save-restore-socket
-# Checkpoints can be copy-on-write: the sandbox is paused only while their save point is taken, and its memory is written as it runs; a checkpoint that ends the sandbox can be aborted (--cow, runsc checkpoint --abort-release; pgalloc, mm, kernel, state, control, runsc).
-series/43-cow-saves on series/42-save-restore-sync
-# A sandbox being restored says which containers its checkpoint holds, and a checkpoint gofer writes its served file only once it reads a pages file (runsc restore-containers; runsc/boot, shim, s3 checkpoint gofer).
-series/44-restore-containers on series/43-cow-saves
-# Tests and a signal fix: a destroyed container can no longer be signalled, and the s3 retry and mm fault tests no longer depend on timing or on the platform (runsc/container, s3 checkpoint gofer, mm).
-series/45-test-fixes on series/44-restore-containers
-# A save's pause stays short: a copy-on-write pre-arm holds the address space's locks 1 ms at most a step, the copier gives way after each piece, a live save keeps the Go collector out of its pause, and every save hashes the state schemas before it (mm, kernel, pgalloc, state).
-series/46-save-pause on series/45-test-fixes
-# A background restore can hold back the pages outside the image's working set until the application has come back (--restore-bulk-hold; pgalloc, runsc).
-series/47-restore-bulk-hold on series/46-save-pause
-# A lazy restore waits for neither the VDSO's parameter page nor the checks of its image's layers before it goes on (kernel, runsc/boot).
-series/48-restore-waits on series/47-restore-bulk-hold
-# The page loader measures awaited reads alone only in loads long enough for it (pgalloc).
-series/49-load-drain on series/48-restore-waits
-# A pre-copy write-protects memory mostly while tasks run, and unmaps mappings together (mm, kernel).
-series/50-arm-while-running on series/49-load-drain
-# The sandbox's startup timer is written by one goroutine at a time, also where a restore comes as the control server starts (runsc/boot).
-series/51-startup-timer on series/50-arm-while-running
-# A test of a checkpoint's load wait loads what its save/restore binary needs first (runsc/container).
-series/52-load-wait-test on series/51-startup-timer
-# An await of pages being loaded ends only once they are, or it is cut short, however late a wakeup of an earlier await comes (pgalloc).
-series/53-late-wakes on series/52-load-wait-test
-# On a pages file served in order, such as a disk, a restore's background reads yield to the pages that tasks wait for (pgalloc).
-series/54-faults-first on series/53-late-wakes
-# A test of the TCP listen queue listens for a connection's delivery before it completes it (tcp/test/e2e).
-series/55-tcp-test-order on series/54-faults-first
