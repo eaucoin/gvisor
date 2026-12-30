@@ -91,3 +91,5 @@ series/51-startup-timer on series/50-arm-while-running
 series/52-load-wait-test on series/51-startup-timer
 # An await of pages being loaded ends only once they are, or it is cut short, however late a wakeup of an earlier await comes (pgalloc).
 series/53-late-wakes on series/52-load-wait-test
+# On a pages file served in order, such as a disk, a restore's background reads yield to the pages that tasks wait for (pgalloc).
+series/54-faults-first on series/53-late-wakes
