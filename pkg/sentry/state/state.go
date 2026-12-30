@@ -268,6 +268,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 			rel = beginRelease()
 			defer endRelease()
 		}
+		k.InvalidateMappingsBeforeSave(ctx)
 		// Arm write protection while tasks run, so that the arm at the save
 		// point covers only what they write first from now on.
 		preArmStart := time.Now()
@@ -308,7 +309,7 @@ func (opts *SaveOpts) Save(ctx context.Context, k *kernel.Kernel, w *watchdog.Wa
 		if collector != nil {
 			n := collector.release()
 			collections = &n
-			log.Infof("Collections that ended during the pause, the collector off: %d.", n)
+			log.Infof("Collections that ended during the pause, the collector held back: %d.", n)
 		}
 		if opts.Summary != nil {
 			opts.Summary.Save.Pause = summary.Duration(pause)

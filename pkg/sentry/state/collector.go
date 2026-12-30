@@ -35,25 +35,31 @@ import (
 // its last collection set, and the save point's own allocations cross it.
 //
 // So a live save collects as it starts, while its tasks run, which leaves its
-// pause a heap far from the goal; and a copy-on-write one turns the collector
-// off from its pause to its resume, which no collection can then start in but
-// for the memory limit (pausedCollectorHeapAllowance). A live save without
-// copy-on-write leaves the collector on: it writes the sandbox's memory in its
+// pause a heap far from the goal; and a copy-on-write one raises the goal from
+// its pause to its resume (pausedCollectorHeapAllowance), which few saves then
+// reach. One that saves hundreds of thousands of objects does, and collects a
+// few times, as its heap grows by a factor each time: a fixed limit would make
+// it collect again and again once reached, as what the save allocates is in
+// use until it ends. A live save without copy-on-write leaves the goal as it
+// is: it writes the sandbox's memory in its
 // pause, allocating in proportion to it, hundreds of megabytes for a sandbox
 // of a few gigabytes, which the Sentry would otherwise hold until the save
 // ends.
 
-// pausedCollectorHeapAllowance is how many bytes the Go runtime's memory may
-// grow by during a copy-on-write save's pause, the collector off, before the
-// memory limit makes it collect all the same: far more than such a pause
-// allocates. A variable for tests.
-var pausedCollectorHeapAllowance int64 = 64 << 20
+// pausedCollectorHeapAllowance is how many bytes the heap may at least grow by
+// from the last collection to its goal during a copy-on-write save's pause:
+// far more than such a pause allocates, but for one that saves very many
+// objects. A collection starts somewhat before the goal.
+const pausedCollectorHeapAllowance = 128 << 20
+
+// minHeap is the least live heap that the collector's goal is relative to.
+const minHeap = 4 << 20
 
 // gcCyclesMetric counts the Go collector's completed cycles.
 const gcCyclesMetric = "/gc/cycles/total:gc-cycles"
 
-// totalMemoryMetric is all the memory that the Go runtime maps.
-const totalMemoryMetric = "/memory/classes/total:bytes"
+// liveHeapMetric is the memory that the last collection found in use.
+const liveHeapMetric = "/gc/heap/live:bytes"
 
 // readUint64Metrics returns the values of the uint64 runtime metrics names.
 func readUint64Metrics(names ...string) []uint64 {
@@ -83,32 +89,34 @@ func collectBeforeLiveSave() {
 	log.Infof("Collected before the save, tasks running, in %v, the world stopped for %v of it: heap in use %d -> %d bytes", time.Since(start), time.Duration(after.PauseTotalNs-before.PauseTotalNs), before.HeapAlloc, after.HeapAlloc)
 }
 
-// pausedCollector is the Go collector turned off for a live save's pause.
+// pausedCollector is the Go collector held back for a live save's pause.
 type pausedCollector struct {
-	gcPercent   int
-	memoryLimit int64
-	cycles      uint64
+	gcPercent int
+	cycles    uint64
 }
 
-// pauseCollector turns the collector off until release, the memory limit
-// lowered to the runtime's memory now plus pausedCollectorHeapAllowance unless
-// it is lower already.
+// pausedGCPercent returns the percentage of a live heap of live bytes that the
+// heap may grow by before it is collected during a pause, instead of
+// gcPercent: as much, and pausedCollectorHeapAllowance at least.
+func pausedGCPercent(gcPercent int, live uint64) int {
+	live = max(live, minHeap)
+	return max(gcPercent, int((100*pausedCollectorHeapAllowance+live-1)/live))
+}
+
+// pauseCollector raises the goal of the collector until release, unless the
+// collector is off.
 func pauseCollector() *pausedCollector {
-	m := readUint64Metrics(gcCyclesMetric, totalMemoryMetric)
-	c := &pausedCollector{cycles: m[0]}
-	c.memoryLimit = debug.SetMemoryLimit(-1)
-	if limit := int64(m[1]) + pausedCollectorHeapAllowance; limit < c.memoryLimit {
-		debug.SetMemoryLimit(limit)
+	m := readUint64Metrics(gcCyclesMetric, liveHeapMetric)
+	c := &pausedCollector{cycles: m[0], gcPercent: debug.SetGCPercent(-1)}
+	if c.gcPercent >= 0 {
+		debug.SetGCPercent(pausedGCPercent(c.gcPercent, m[1]))
 	}
-	c.gcPercent = debug.SetGCPercent(-1)
 	return c
 }
 
-// release turns the collector back on as it was before pauseCollector, and
-// returns the number of collections that ended since: those under way as the
-// pause started, and those that the memory limit made.
+// release sets the collector's goal back to what it was before pauseCollector, and
+// returns the number of collections that ended since.
 func (c *pausedCollector) release() uint64 {
 	debug.SetGCPercent(c.gcPercent)
-	debug.SetMemoryLimit(c.memoryLimit)
 	return readUint64Metrics(gcCyclesMetric)[0] - c.cycles
 }

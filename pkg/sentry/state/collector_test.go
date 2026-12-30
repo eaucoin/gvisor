@@ -36,24 +36,17 @@ func gcCycles() uint64 {
 }
 
 // TestPausedCollectorStartsNoCollection checks that no collection starts
-// while the collector is paused, however far allocations go past the heap's
-// goal within the allowance, and that the collector runs again, with its
-// memory limit as it was, once released.
+// while the collector is held back, though allocations go far past the heap's
+// goal before, and that the goal is as it was once released.
 func TestPausedCollectorStartsNoCollection(t *testing.T) {
-	defer func(a int64) { pausedCollectorHeapAllowance = a }(pausedCollectorHeapAllowance)
-	pausedCollectorHeapAllowance = 256 << 20
-	limit := debug.SetMemoryLimit(-1)
 	runtime.GC()
 
 	c := pauseCollector()
 	// The test's heap is a few MiB: 64 MiB of garbage is many times its
-	// goal, which starts collections unless the collector is off.
+	// goal, which starts collections unless the goal is raised.
 	allocate(64 << 20)
 	if n := c.release(); n != 0 {
-		t.Errorf("%d collections ended while the collector was paused, want none", n)
-	}
-	if got := debug.SetMemoryLimit(-1); got != limit {
-		t.Errorf("memory limit %d after release, want %d", got, limit)
+		t.Errorf("%d collections ended while the collector was held back, want none", n)
 	}
 
 	before := gcCycles()
@@ -63,18 +56,29 @@ func TestPausedCollectorStartsNoCollection(t *testing.T) {
 	}
 }
 
-// TestPausedCollectorKeepsMemoryLimit checks that the memory limit still
-// makes the collector run while it is paused, once the runtime's memory grows
-// past the allowance.
-func TestPausedCollectorKeepsMemoryLimit(t *testing.T) {
-	defer func(a int64) { pausedCollectorHeapAllowance = a }(pausedCollectorHeapAllowance)
-	pausedCollectorHeapAllowance = 32 << 20
+// TestPausedCollectorLargeSave checks that a pause that allocates many times
+// the allowance, and keeps all of it, as the save of very many objects does,
+// is collected in, but only a few times.
+func TestPausedCollectorLargeSave(t *testing.T) {
 	runtime.GC()
-
 	c := pauseCollector()
-	allocate(256 << 20)
-	if n := c.release(); n == 0 {
-		t.Errorf("no collection while 256 MiB of garbage was allocated with an allowance of 32 MiB")
+	var kept [][]byte
+	for range 1024 {
+		kept = append(kept, make([]byte, 1<<20))
+	}
+	n := c.release()
+	runtime.KeepAlive(kept)
+	if n == 0 || n > 4 {
+		t.Errorf("%d collections ended while 1 GiB was allocated and kept, want 1 to 4", n)
+	}
+}
+
+// TestPausedCollectorOff checks that a collector that is off stays off.
+func TestPausedCollectorOff(t *testing.T) {
+	defer debug.SetGCPercent(debug.SetGCPercent(-1))
+	pauseCollector().release()
+	if got := debug.SetGCPercent(-1); got != -1 {
+		t.Errorf("GC percent %d after release, want -1", got)
 	}
 }
 
