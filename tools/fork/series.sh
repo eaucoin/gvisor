@@ -22,15 +22,21 @@
 #   tools/fork/series.sh build [COUNT]      # print the commit main must point to,
 #                                           # made of the first COUNT series only
 #   tools/fork/series.sh base               # print the base
+#   tools/fork/series.sh from               # print "from BRANCH TIP", if main starts from one
 #   tools/fork/series.sh list               # print "BRANCH TIP COMMITS" per series
 #
-# A series is checked alone: it must contain the base, contain the series it
+# With a "from" line, main starts from that branch instead of the base: the
+# merge of the base into what main held on the base before it, which earlier
+# series are part of. It is checked to contain the base, and none of its
+# commits is a series' own.
+#
+# A series is checked alone: it must contain main's start, contain the series it
 # is declared on, and add only commits that are not merges, not fixups and
 # carry no AI attribution; the subject of each commit its committer also
 # authored must read "area: summary" (carried commits of other authors, such
 # as upstream pull requests, keep theirs).
 #
-# build applies every series' own commits, in order, onto the base, without
+# build applies every series' own commits, in order, onto main's start, without
 # a working tree (git merge-tree). Each commit keeps its author, committer,
 # dates and message, so a rebuild with unchanged inputs gives the same main,
 # and the commits of a series applied directly on its own parent keep their
@@ -51,9 +57,11 @@ die() {
   exit 1
 }
 
-# Parsed SERIES: the base, then parallel arrays of branches and of the
-# space-separated branches each one is declared on.
+# Parsed SERIES: the base, the branch main starts from if it is not the base,
+# then parallel arrays of branches and of the space-separated branches each one
+# is declared on.
 declare BASE=""
+declare FROM=""
 declare -a BRANCHES=()
 declare -a PREREQS=()
 
@@ -72,6 +80,12 @@ parse_series() {
       continue
     fi
     [[ -n "${BASE}" ]] || die "SERIES:${lineno}: the base line must come first"
+    if [[ "${name}" == "from" ]]; then
+      [[ -z "${FROM}" && ${#BRANCHES[@]} -eq 0 && "${rest}" == series/* && "${rest}" != *" "* ]] ||
+        die "SERIES:${lineno}: expected one 'from BRANCH' line, before the series"
+      FROM="${rest}"
+      continue
+    fi
     [[ "${name}" == series/* ]] || die "SERIES:${lineno}: ${name} is not a series/ branch"
     local prereqs=""
     if [[ -n "${rest}" ]]; then
@@ -108,28 +122,62 @@ base_commit() {
   git rev-parse --verify --quiet "${BASE}^{commit}" || die "base ${BASE} not found; are tags fetched?"
 }
 
+# start_commit prints the commit main starts from.
+start_commit() {
+  if [[ -n "${FROM}" ]]; then
+    tip_of "${FROM}"
+  else
+    base_commit
+  fi
+}
+
 tip_of() {
   git rev-parse --verify --quiet "refs/remotes/${REMOTE}/$1^{commit}" ||
     die "$1 not found at ${REMOTE}"
 }
 
-# own_commits prints, oldest first, the commits a listed series adds to the
-# base and to the series it is declared on.
+# own_commits prints, oldest first, the commits a listed series adds to main's
+# start and to the series it is declared on.
 own_commits() {
   local i="$1" p
-  local -a excludes=("^$(base_commit)")
+  local -a excludes=("^$(start_commit)")
   for p in ${PREREQS[$i]}; do
     excludes+=("^$(tip_of "${p}")")
   done
   git rev-list --reverse --topo-order "$(tip_of "${BRANCHES[$i]}")" "${excludes[@]}"
 }
 
+# attributed says whether the body of commit $1 has an AI attribution or a
+# co-author trailer.
+attributed() {
+  git show -s --format=%b "$1" |
+    grep -iE '^(co-authored-by|assisted-by|generated-by):|generated with ' >/dev/null
+}
+
+# check_start checks the branch main starts from, if it is not the base.
+check_start() {
+  [[ -n "${FROM}" ]] || return 0
+  local tip c problems=0
+  tip="$(tip_of "${FROM}")"
+  if ! git merge-base --is-ancestor "$(base_commit)" "${tip}"; then
+    echo "${FROM}: does not contain the base ${BASE}; merge it" >&2
+    return 1
+  fi
+  # Commits of other authors came with a pull request, and keep their messages.
+  for c in $(git rev-list "${tip}" "^$(base_commit)"); do
+    if [[ "$(git show -s --format=%ae "${c}")" == "$(git show -s --format=%ce "${c}")" ]] && attributed "${c}"; then
+      echo "${FROM}: ${c:0:12} carries an AI attribution or co-author trailer" >&2
+      problems=$((problems + 1))
+    fi
+  done
+  return $((problems > 0))
+}
+
 check_one() {
-  local i="$1" branch="${BRANCHES[$1]}" tip base p c subject body problems=0
+  local i="$1" branch="${BRANCHES[$1]}" tip p c subject problems=0
   tip="$(tip_of "${branch}")"
-  base="$(base_commit)"
-  if ! git merge-base --is-ancestor "${base}" "${tip}"; then
-    echo "${branch}: does not contain the base ${BASE}; rebase it" >&2
+  if ! git merge-base --is-ancestor "$(start_commit)" "${tip}"; then
+    echo "${branch}: does not contain ${FROM:-the base ${BASE}}; rebase it" >&2
     return 1
   fi
   for p in ${PREREQS[$i]}; do
@@ -140,7 +188,6 @@ check_one() {
   done
   for c in $(own_commits "${i}"); do
     subject="$(git show -s --format=%s "${c}")"
-    body="$(git show -s --format=%b "${c}")"
     if [[ "$(git show -s --format=%p "${c}" | wc -w)" -ne 1 ]]; then
       echo "${branch}: ${c:0:12} is a merge commit" >&2
       problems=$((problems + 1))
@@ -149,7 +196,7 @@ check_one() {
       echo "${branch}: ${c:0:12} is a fixup; squash it into its commit" >&2
       problems=$((problems + 1))
     fi
-    if grep -qiE '^(co-authored-by|assisted-by|generated-by):|generated with ' <<<"${body}"; then
+    if attributed "${c}"; then
       echo "${branch}: ${c:0:12} carries an AI attribution or co-author trailer" >&2
       problems=$((problems + 1))
     fi
@@ -170,11 +217,20 @@ cmd_check() {
   local failed=0 name i n
   local -a names=("$@")
   if [[ ${#names[@]} -eq 0 ]]; then
-    names=("${BRANCHES[@]}")
+    names=("${FROM:+${FROM}}" "${BRANCHES[@]}")
   fi
   for name in "${names[@]}"; do
+    [[ -n "${name}" ]] || continue
+    if [[ "${name}" == "${FROM}" ]]; then
+      if check_start; then
+        echo "${name}: ok (main's start)"
+      else
+        failed=1
+      fi
+      continue
+    fi
     if ! i="$(index_of "${name}")"; then
-      echo "${name}: not listed in SERIES; checked as a series on the base" >&2
+      echo "${name}: not listed in SERIES; checked as a series on main's start" >&2
       BRANCHES+=("${name}")
       PREREQS+=("")
       i=$((${#BRANCHES[@]} - 1))
@@ -210,7 +266,7 @@ commit_like() {
 
 # conflicting prints which of the series applied before series $2 (indices
 # $3...) changed a file that the git merge-tree output $1 reports in conflict,
-# leaving out those series $2 contains, or "the base".
+# leaving out those series $2 contains, or "the start of main".
 conflicting() {
   local out="$1" i="$2" j
   shift 2
@@ -226,7 +282,7 @@ conflicting() {
       found+=("${BRANCHES[$j]}")
     fi
   done
-  echo "${found[*]:-the base}"
+  echo "${found[*]:-the start of main}"
 }
 
 cmd_build() {
@@ -234,7 +290,8 @@ cmd_build() {
   # The indices of the series applied so far.
   local -a applied=()
   [[ "${count}" =~ ^[0-9]+$ && "${count}" -le ${#BRANCHES[@]} ]] || die "build: bad count ${count}"
-  head="$(base_commit)"
+  check_start || die "${FROM} fails its checks; main is not built"
+  head="$(start_commit)"
   for ((i = 0; i < count; i++)); do
     check_one "${i}" || die "${BRANCHES[$i]} fails its checks; main is not built"
     for c in $(own_commits "${i}"); do
@@ -265,12 +322,13 @@ cmd_list() {
   done
 }
 
-[[ $# -ge 1 ]] || die "usage: series.sh check [BRANCH...] | build [COUNT] | base | list"
+[[ $# -ge 1 ]] || die "usage: series.sh check [BRANCH...] | build [COUNT] | base | from | list"
 parse_series
 case "$1" in
   check) shift && cmd_check "$@" ;;
   build) shift && cmd_build "$@" ;;
   base) echo "${BASE}" ;;
+  from) [[ -z "${FROM}" ]] || echo "from ${FROM} $(tip_of "${FROM}")" ;;
   list) cmd_list ;;
   *) die "unknown command $1" ;;
 esac
