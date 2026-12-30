@@ -19,7 +19,6 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/metric"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -119,7 +118,7 @@ func (f *MemoryFile) WorkingSet() *pgallocpb.WorkingSetProto {
 // are touched, for window or until StopWorkingSetRecording is called. unit
 // must be a power of 2 multiple of the page size.
 func (f *MemoryFile) StartWorkingSetRecording(unit uint64, window time.Duration) {
-	if unit < hostarch.PageSize || unit&(unit-1) != 0 {
+	if unit < checkpointimage.PageSize || unit&(unit-1) != 0 {
 		panic(fmt.Sprintf("invalid working set unit %d", unit))
 	}
 	ws := &f.ws

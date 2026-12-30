@@ -62,7 +62,10 @@ for driver in "${versions[@]}"; do
     echo "Installing driver ${driver} failed. Not testing this version." >&2
     continue
   fi
-  make gpu-smoke-tests
+  # The loop above already divides the driver versions between the shards.
+  # Each driver version must get all the smoke tests, so do not let the tests
+  # divide themselves between the shards again.
+  PARTITION=1 TOTAL_PARTITIONS=1 make gpu-smoke-tests
   num_successful="$(( "$num_successful" + 1 ))"
 done
 if [[ "$num_successful" == 0 ]]; then

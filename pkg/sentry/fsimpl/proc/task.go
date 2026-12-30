@@ -278,15 +278,7 @@ func (i *taskOwnedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.
 	if err != nil {
 		return linux.Statx{}, err
 	}
-	if opts.Mask&(linux.STATX_UID|linux.STATX_GID) != 0 {
-		uid, gid := i.getOwner(linux.FileMode(stat.Mode))
-		if opts.Mask&linux.STATX_UID != 0 {
-			stat.UID = uint32(uid)
-		}
-		if opts.Mask&linux.STATX_GID != 0 {
-			stat.GID = uint32(gid)
-		}
-	}
+	fillTaskOwner(i.owner, &stat, opts.Mask)
 	return stat, nil
 }
 
@@ -294,15 +286,59 @@ func (i *taskOwnedInode) Stat(ctx context.Context, fs *vfs.Filesystem, opts vfs.
 //
 // +checklocksexclude:i.owner.mu
 func (i *taskOwnedInode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
-	mode := i.Mode()
-	uid, gid := i.getOwner(mode)
-	return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
+	if ats.MayWrite() && i.TaskFromProcPIDInode() != nil {
+		// Linux's proc_pid_instantiate() and proc_task_instantiate() set
+		// S_IMMUTABLE, which inode_permission() checks before mode bits.
+		return linuxerr.EPERM
+	}
+	return i.checkModePermissions(creds, ats)
+}
+
+// CheckSyntheticMountpointWrite checks directory permissions without applying
+// inode immutability to the runtime's in-memory mountpoint.
+//
+// +checklocksexclude:i.owner.mu
+func (i *taskOwnedInode) CheckSyntheticMountpointWrite(ctx context.Context, creds *auth.Credentials) error {
+	return i.checkModePermissions(creds, vfs.MayWrite)
 }
 
 // +checklocksexclude:i.owner.mu
-func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
+func (i *taskOwnedInode) checkModePermissions(creds *auth.Credentials, ats vfs.AccessTypes) error {
+	mode := i.Mode()
+	uid, gid := taskOwner(i.owner, mode)
+	return vfs.GenericCheckPermissions(creds, ats, mode, nil, uid, gid)
+}
+
+// fillTaskOwner updates the owner fields of stat that stat.Mask marks valid
+// with taskOwner(t, stat.Mode). When requestedMask requests neither ID, it
+// clears the owner bits in stat.Mask instead of taking t.mu.
+//
+// +checklocksexclude:t.mu
+func fillTaskOwner(t *kernel.Task, stat *linux.Statx, requestedMask uint32) {
+	if requestedMask&(linux.STATX_UID|linux.STATX_GID) == 0 {
+		stat.Mask &^= linux.STATX_UID | linux.STATX_GID
+		return
+	}
+	if stat.Mask&(linux.STATX_UID|linux.STATX_GID) == 0 {
+		return
+	}
+	uid, gid := taskOwner(t, linux.FileMode(stat.Mode))
+	if stat.Mask&linux.STATX_UID != 0 {
+		stat.UID = uint32(uid)
+	}
+	if stat.Mask&linux.STATX_GID != 0 {
+		stat.GID = uint32(gid)
+	}
+}
+
+// taskOwner returns the owner of a /proc/[pid] file with the given mode. It
+// must be computed on each access rather than at inode creation, since the
+// task's credentials and dumpability change over its lifetime.
+//
+// +checklocksexclude:t.mu
+func taskOwner(t *kernel.Task, mode linux.FileMode) (auth.KUID, auth.KGID) {
 	// By default, set the task owner as the file owner.
-	creds := i.owner.Credentials()
+	creds := t.Credentials()
 	uid := creds.EffectiveKUID
 	gid := creds.EffectiveKGID
 
@@ -315,7 +351,7 @@ func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
 
 	// If the task is not dumpable, then root (in the namespace preferred)
 	// owns the file.
-	m := getMM(i.owner)
+	m := getMM(t)
 	if m == nil {
 		return auth.RootKUID, auth.RootKGID
 	}
@@ -338,9 +374,9 @@ func (i *taskOwnedInode) getOwner(mode linux.FileMode) (auth.KUID, auth.KGID) {
 
 func newIO(t *kernel.Task, isThreadGroup bool) *ioData {
 	if isThreadGroup {
-		return &ioData{ioUsage: t.ThreadGroup()}
+		return &ioData{task: t, ioUsage: t.ThreadGroup()}
 	}
-	return &ioData{ioUsage: t}
+	return &ioData{task: t, ioUsage: t}
 }
 
 // newFakeCgroupData creates an inode that shows fake cgroup

@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 )
 
 const (
@@ -224,7 +225,7 @@ func startParallel(exitLatency time.Duration) *aplBackgroundBudget {
 	b := &aplBackgroundBudget{}
 	b.init(0, testBudgetRead, testBudgetMax, 0)
 	ms := int64(time.Millisecond)
-	b.readCompleted(1*ms, hostarch.PageSize, 0, aplReadAwaited, 0, 0)
+	b.readCompleted(1*ms, checkpointimage.PageSize, 0, aplReadAwaited, 0, 0)
 	b.readCompleted(10*ms, testBudgetRead, 0, aplReadFullBackground, testBudgetRead, 0)
 	b.update(10 * ms)
 	b.readCompleted(15*ms, testBudgetRead, 15*ms-int64(exitLatency), aplReadFullBackground, 2*testBudgetRead, 0)
@@ -310,12 +311,12 @@ func TestBackgroundBudgetProbeFaultLatency(t *testing.T) {
 	// of a full-size read (256 KiB in 10 ms), more than the awaited read
 	// before probing took. While probing, an awaited read of a page takes
 	// 3 ms: still fine.
-	b.readCompleted(25*ms, hostarch.PageSize, 22*ms, aplReadAwaited, 2*testBudgetRead, 0)
+	b.readCompleted(25*ms, checkpointimage.PageSize, 22*ms, aplReadAwaited, 2*testBudgetRead, 0)
 	if b.probe != 2 {
 		t.Fatalf("an awaited read taking 3 ms ended the probe")
 	}
 	// One that takes 4 ms ends it.
-	b.readCompleted(26*ms, hostarch.PageSize, 22*ms, aplReadAwaited, 2*testBudgetRead, 0)
+	b.readCompleted(26*ms, checkpointimage.PageSize, 22*ms, aplReadAwaited, 2*testBudgetRead, 0)
 	if b.probe != 0 || b.floor != 0 || b.bytes != b.bdpBytes || b.nextProbe <= 26*ms {
 		t.Errorf("after an awaited read 3 ms slower: probe %d, floor %d, budget %d (bandwidth-delay product %d), next probe at %v; want the bandwidth-delay product and probing deferred", b.probe, b.floor, b.bytes, b.bdpBytes, time.Duration(b.nextProbe))
 	}
@@ -383,14 +384,14 @@ func TestBackgroundBudgetParallelReadsProbeFaultLatency(t *testing.T) {
 	// A page read in 21 ms, mostly the store's latency to a first byte,
 	// against 0.47 ms at the rate of a full-size read: not slowed, since no
 	// read was quicker. Another in 23 ms is within aplQueueDelay of it.
-	b.readCompleted(now+21*ms, hostarch.PageSize, now, aplReadAwaited, 8*testBudgetRead, 0)
-	b.readCompleted(now+45*ms, hostarch.PageSize, now+22*ms, aplReadAwaited, 8*testBudgetRead, 0)
+	b.readCompleted(now+21*ms, checkpointimage.PageSize, now, aplReadAwaited, 8*testBudgetRead, 0)
+	b.readCompleted(now+45*ms, checkpointimage.PageSize, now+22*ms, aplReadAwaited, 8*testBudgetRead, 0)
 	if b.drops != 0 || b.floor != 8 {
 		t.Fatalf("awaited reads of 21 and 23 ms, the quickest read 21 ms: %d drops, floor %d; want none and 8", b.drops, b.floor)
 	}
 	// One in 24 ms was slowed.
 	now += 70 * ms
-	b.readCompleted(now, hostarch.PageSize, now-24*ms, aplReadAwaited, 8*testBudgetRead, 0)
+	b.readCompleted(now, checkpointimage.PageSize, now-24*ms, aplReadAwaited, 8*testBudgetRead, 0)
 	if b.drops != 1 || b.floor != 0 || b.bytes != b.bdpBytes {
 		t.Fatalf("after an awaited read of 24 ms: %d drops, floor %d, budget %d (bandwidth-delay product %d); want the bandwidth-delay product", b.drops, b.floor, b.bytes, b.bdpBytes)
 	}
@@ -412,7 +413,7 @@ func TestBackgroundBudgetGapBytes(t *testing.T) {
 	b.init(0, testBudgetRead, testBudgetMax, 0)
 	ms := int64(time.Millisecond)
 	// A short read completes first, in 1 ms.
-	b.readCompleted(1*ms, hostarch.PageSize, 0, aplReadBackground, hostarch.PageSize, 0)
+	b.readCompleted(1*ms, checkpointimage.PageSize, 0, aplReadBackground, checkpointimage.PageSize, 0)
 	if got := b.gapBytes(); got != testBudgetRead {
 		t.Errorf("gapBytes() before a full-size read completed = %d, want %d", got, testBudgetRead)
 	}
@@ -423,7 +424,7 @@ func TestBackgroundBudgetGapBytes(t *testing.T) {
 		t.Errorf("gapBytes() = %d, want %d", got, want)
 	}
 	// A quicker awaited read lowers it, to whole pages.
-	b.readCompleted(9*ms, hostarch.PageSize, 9*ms-ms/3, aplReadAwaited, 0, 0)
+	b.readCompleted(9*ms, checkpointimage.PageSize, 9*ms-ms/3, aplReadAwaited, 0, 0)
 	if got, want := b.gapBytes(), hostarch.PageRoundDown(uint64(testBudgetRead/24)); got != want {
 		t.Errorf("gapBytes() after a read of 1/3 ms = %d, want %d", got, want)
 	}
@@ -470,7 +471,7 @@ func testAwaitedBeside(b *aplBackgroundBudget, now *int64, latencies []time.Dura
 		}
 		issued, bg := *now, inflight()
 		*now += int64(latencies[i%len(latencies)])
-		b.readCompleted(*now, hostarch.PageSize, issued, aplReadAwaited, bg, others)
+		b.readCompleted(*now, checkpointimage.PageSize, issued, aplReadAwaited, bg, others)
 		b.update(*now)
 	}
 	return n
@@ -1157,7 +1158,7 @@ func TestBackgroundBudgetParallelReadsNoDrainNearEnd(t *testing.T) {
 	if b.bandwidth() == 0 {
 		t.Fatalf("no bandwidth measured after the slow start")
 	}
-	b.unloaded = hostarch.PageSize
+	b.unloaded = checkpointimage.PageSize
 	testAwaited(b, &now, latency, loaded, 3*aplAwaitedSamples, nil)
 	if b.draining || b.drains != 0 || b.floor != reads {
 		t.Fatalf("with %d bytes left at %.0f bytes/s: draining %t, %d drains, floor %d; want no drain and %d reads", b.unloaded, b.bandwidth(), b.draining, b.drains, b.floor, reads)

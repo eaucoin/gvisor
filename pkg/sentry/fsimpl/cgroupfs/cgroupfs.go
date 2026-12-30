@@ -189,6 +189,14 @@ func (fs *filesystem) RootCgroup() kernel.Cgroup {
 	}
 }
 
+// EffectiveRootCgroup implements kernel.cgroupFS.EffectiveRootCgroup.
+func (fs *filesystem) EffectiveRootCgroup() kernel.Cgroup {
+	return kernel.Cgroup{
+		Dentry:     fs.effectiveRoot,
+		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
+	}
+}
+
 // Name implements vfs.FilesystemType.Name.
 func (FilesystemType) Name() string {
 	return Name
@@ -199,15 +207,11 @@ func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
-	devMinor, err := vfsObj.GetAnonBlockDevMinor()
-	if err != nil {
-		return nil, nil, err
-	}
-
 	mopts := vfs.GenericParseMountOptions(opts.Data)
 	maxCachedDentries := defaultMaxCachedDentries
 	if str, ok := mopts["dentry_cache_limit"]; ok {
 		delete(mopts, "dentry_cache_limit")
+		var err error
 		maxCachedDentries, err = strconv.ParseUint(str, 10, 64)
 		if err != nil {
 			ctx.Warningf("sys.FilesystemType.GetFilesystem: invalid dentry cache limit: dentry_cache_limit=%s", str)
@@ -244,14 +248,10 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		delete(mopts, "pids")
 		wantControllers = append(wantControllers, kernel.CgroupControllerPIDs)
 	}
+	var all bool
 	if _, ok := mopts["all"]; ok {
-		if len(wantControllers) > 0 {
-			ctx.Debugf("cgroupfs.FilesystemType.GetFilesystem: other controllers specified with all: %v", wantControllers)
-			return nil, nil, linuxerr.EINVAL
-		}
-
+		all = true
 		delete(mopts, "all")
-		wantControllers = allControllers
 	}
 
 	var name string
@@ -266,14 +266,47 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		delete(mopts, "none")
 	}
 
+	if len(mopts) != 0 {
+		ctx.Debugf("cgroupfs.FilesystemType.GetFilesystem: unknown options: %v", mopts)
+		return nil, nil, linuxerr.EINVAL
+	}
+
+	k := kernel.KernelFromContext(ctx)
+
+	// Mounting cgroup requires CAP_SYS_ADMIN in the user namespace that owns
+	// the mounting task's cgroup namespace. Sentry-internal mounts are exempt.
+	var cgns *kernel.CgroupNamespace
+	if !opts.InternalMount {
+		owner := k.RootUserNamespace()
+		if t := kernel.TaskFromContext(ctx); t != nil {
+			cgns = t.GetCgroupNamespace()
+		} else {
+			cgns = kernel.GetCgroupNamespaceFromContext(ctx)
+		}
+		if cgns != nil {
+			owner = cgns.UserNamespace()
+			defer cgns.DecRef(ctx)
+		}
+		if err := vfs.CheckMountCapability(ctx, creds, owner); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	// Some combinations of "none", "all", "name=" and explicit controllers are
+	// not allowed. See Linux, kernel/cgroup.c:parse_cgroupfs_options().
+	if all {
+		if len(wantControllers) > 0 {
+			ctx.Debugf("cgroupfs.FilesystemType.GetFilesystem: other controllers specified with all: %v", wantControllers)
+			return nil, nil, linuxerr.EINVAL
+		}
+		wantControllers = allControllers
+	}
+
 	if !none && len(wantControllers) == 0 {
 		// Specifying no controllers implies all controllers, unless "none" was
 		// explicitly requested.
 		wantControllers = allControllers
 	}
-
-	// Some combinations of "none", "all", "name=" and explicit controllers are
-	// not allowed. See Linux, kernel/cgroup.c:parse_cgroupfs_options().
 
 	// All empty hierarchies must have a name.
 	if len(wantControllers) == 0 && name == "" {
@@ -287,12 +320,6 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		return nil, nil, linuxerr.EINVAL
 	}
 
-	if len(mopts) != 0 {
-		ctx.Debugf("cgroupfs.FilesystemType.GetFilesystem: unknown options: %v", mopts)
-		return nil, nil, linuxerr.EINVAL
-	}
-
-	k := kernel.KernelFromContext(ctx)
 	r := k.CgroupRegistry()
 
 	// "It is not possible to mount the same controller against multiple
@@ -317,6 +344,18 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			fs.effectiveRoot.IncRef()
 		}
 		return vfsfs, fs.root.VFSDentry(), nil
+	}
+
+	// Creating a new cgroup v1 hierarchy requires being in the initial cgroup
+	// namespace (which already requires CAP_SYS_ADMIN in the initial user
+	// namespace above). Sentry-internal mounts are exempt.
+	if cgns != nil && cgns != k.RootCgroupNamespace() {
+		return nil, nil, linuxerr.EPERM
+	}
+
+	devMinor, err := vfsObj.GetAnonBlockDevMinor()
+	if err != nil {
+		return nil, nil, err
 	}
 
 	// No existing hierarchy with the exactly controllers found. Make a new
@@ -398,7 +437,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 
 	// Move all existing tasks to the root of the new hierarchy.
-	k.PopulateNewCgroupHierarchy(fs.effectiveRootCgroup())
+	k.PopulateNewCgroupHierarchy(fs.EffectiveRootCgroup())
 
 	return fs.VFSFilesystem(), rootD.VFSDentry(), nil
 }
@@ -454,13 +493,6 @@ func (fs *filesystem) prepareInitialCgroup(ctx context.Context, vfsObj *vfs.Virt
 	}
 	fs.effectiveRoot = initDentry // Reference from WalkDentryTree transferred here.
 	return nil
-}
-
-func (fs *filesystem) effectiveRootCgroup() kernel.Cgroup {
-	return kernel.Cgroup{
-		Dentry:     fs.effectiveRoot,
-		CgroupImpl: fs.effectiveRoot.Inode().(kernel.CgroupImpl),
-	}
 }
 
 // Release implements vfs.FilesystemImpl.Release.

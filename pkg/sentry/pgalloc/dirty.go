@@ -20,8 +20,8 @@ import (
 	"math/bits"
 	"sync/atomic"
 
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -74,7 +74,7 @@ import (
 // controls" below).
 
 // dirtyChunkWords is the number of words in the dirty bitmap of a chunk.
-const dirtyChunkWords = chunkSize / hostarch.PageSize / 64
+const dirtyChunkWords = chunkSize / checkpointimage.PageSize / 64
 
 // dirtyChunk is the dirty bitmap of a chunk: bit i%64 of word i/64 is set if
 // page i of the chunk is dirty.
@@ -113,8 +113,8 @@ func (b *dirtyBitmap) growLocked(nrChunks int) {
 // mark sets the bits of all pages overlapping fr.
 func (b *dirtyBitmap) mark(fr memmap.FileRange) {
 	chunks := b.load()
-	page := fr.Start / hostarch.PageSize
-	end := (fr.End + hostarch.PageSize - 1) / hostarch.PageSize
+	page := fr.Start / checkpointimage.PageSize
+	end := (fr.End + checkpointimage.PageSize - 1) / checkpointimage.PageSize
 	if end > uint64(len(chunks))*dirtyChunkWords*64 {
 		panic(fmt.Sprintf("dirty pages %v beyond the MemoryFile's %d chunks", fr, len(chunks)))
 	}
@@ -139,7 +139,7 @@ type DirtySet struct {
 
 // Contains returns true if the page containing off is in s.
 func (s *DirtySet) Contains(off uint64) bool {
-	page := off / hostarch.PageSize
+	page := off / checkpointimage.PageSize
 	return page/64 < uint64(len(s.words)) && s.words[page/64]&(1<<(page%64)) != 0
 }
 
@@ -149,21 +149,21 @@ func (s *DirtySet) Bytes() uint64 {
 	for _, w := range s.words {
 		n += uint64(bits.OnesCount64(w))
 	}
-	return n * hostarch.PageSize
+	return n * checkpointimage.PageSize
 }
 
 // ForEachRange calls fn on each maximal range of pages in s that overlaps fr,
 // intersected with fr, in increasing order, until fn returns false.
 func (s *DirtySet) ForEachRange(fr memmap.FileRange, fn func(memmap.FileRange) bool) {
-	limit := min((fr.End+hostarch.PageSize-1)/hostarch.PageSize, uint64(len(s.words))*64)
-	page := fr.Start / hostarch.PageSize
+	limit := min((fr.End+checkpointimage.PageSize-1)/checkpointimage.PageSize, uint64(len(s.words))*64)
+	page := fr.Start / checkpointimage.PageSize
 	for {
 		start := s.next(page, limit, true)
 		if start == limit {
 			return
 		}
 		page = s.next(start, limit, false)
-		if !fn(memmap.FileRange{start * hostarch.PageSize, page * hostarch.PageSize}.Intersect(fr)) {
+		if !fn(memmap.FileRange{start * checkpointimage.PageSize, page * checkpointimage.PageSize}.Intersect(fr)) {
 			return
 		}
 	}
@@ -198,7 +198,7 @@ func (s *DirtySet) Union(o *DirtySet) {
 
 // add adds every page in fr to s.
 func (s *DirtySet) add(fr memmap.FileRange) {
-	for page := fr.Start / hostarch.PageSize; page*hostarch.PageSize < fr.End; page++ {
+	for page := fr.Start / checkpointimage.PageSize; page*checkpointimage.PageSize < fr.End; page++ {
 		s.words[page/64] |= 1 << (page % 64)
 	}
 }
@@ -447,14 +447,14 @@ type pageHashes struct {
 var pageHashSeed = maphash.MakeSeed()
 
 // zeroPageHash is the hash of a zero page.
-var zeroPageHash = maphash.Bytes(pageHashSeed, make([]byte, hostarch.PageSize))
+var zeroPageHash = maphash.Bytes(pageHashSeed, make([]byte, checkpointimage.PageSize))
 
 func (h *pageHashes) get(off uint64) uint64 {
 	c := off / chunkSize
 	if c >= uint64(len(h.chunks)) || h.chunks[c] == nil {
 		return zeroPageHash
 	}
-	return h.chunks[c][(off%chunkSize)/hostarch.PageSize]
+	return h.chunks[c][(off%chunkSize)/checkpointimage.PageSize]
 }
 
 func (h *pageHashes) set(off, hash uint64) {
@@ -463,12 +463,12 @@ func (h *pageHashes) set(off, hash uint64) {
 		if hash == zeroPageHash {
 			return
 		}
-		h.chunks[c] = make([]uint64, chunkSize/hostarch.PageSize)
+		h.chunks[c] = make([]uint64, chunkSize/checkpointimage.PageSize)
 		for i := range h.chunks[c] {
 			h.chunks[c][i] = zeroPageHash
 		}
 	}
-	h.chunks[c][(off%chunkSize)/hostarch.PageSize] = hash
+	h.chunks[c][(off%chunkSize)/checkpointimage.PageSize] = hash
 }
 
 // hashPagesLocked returns the hashes of every allocated page of f that may
@@ -484,9 +484,9 @@ func (f *MemoryFile) hashPagesLocked() (*pageHashes, error) {
 	hash := func(fr memmap.FileRange) {
 		off := fr.Start
 		f.forEachMappingSlice(fr, func(bs []byte) {
-			for i := 0; i < len(bs); i += hostarch.PageSize {
-				h.set(off, maphash.Bytes(pageHashSeed, bs[i:i+hostarch.PageSize]))
-				off += hostarch.PageSize
+			for i := 0; i < len(bs); i += checkpointimage.PageSize {
+				h.set(off, maphash.Bytes(pageHashSeed, bs[i:i+checkpointimage.PageSize]))
+				off += checkpointimage.PageSize
 			}
 		})
 	}
@@ -602,7 +602,7 @@ func (f *MemoryFile) VerifyDirty(s *DirtySet) (*DirtyVerification, error) {
 		if ma.wasteOrReleasing {
 			continue
 		}
-		for off := seg.Start(); off < seg.End(); off += hostarch.PageSize {
+		for off := seg.Start(); off < seg.End(); off += checkpointimage.PageSize {
 			if s.Contains(off) || v.hashes.get(off) == old.get(off) {
 				continue
 			}

@@ -11,6 +11,7 @@ go_library(
         "cgroup.go",
         "hostmm.go",
         "membarrier.go",
+        "mseal_unsafe.go",
         "uffdwp.go",
         "uffdwp_unsafe.go",
     ],
@@ -29,8 +30,11 @@ go_library(
 go_test(
     name = "hostmm_test",
     size = "small",
-    srcs = ["uffdwp_test.go"],
-    library = ":hostmm",
+    srcs = [
+        "mseal_test.go",
+        "uffdwp_test.go",
+    ],
+    embed = [":hostmm"],
     deps = [
         "//pkg/sentry/hostmm/hostmmtest",
         "@org_golang_x_sys//unix:go_default_library",

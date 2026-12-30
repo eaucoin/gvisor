@@ -16,6 +16,7 @@ package icmp_test
 
 import (
 	"bytes"
+	"net/netip"
 	"os"
 	"testing"
 
@@ -28,7 +29,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/testing/context"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -38,9 +38,9 @@ import (
 // See the issue for remaining areas of work.
 
 var (
-	localV4Addr1 = testutil.MustParse4("10.0.0.1")
-	localV4Addr2 = testutil.MustParse4("10.0.0.2")
-	remoteV4Addr = testutil.MustParse4("10.0.0.3")
+	localV4Addr1 = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	localV4Addr2 = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	remoteV4Addr = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 const (
@@ -48,7 +48,7 @@ const (
 	testTTL = 42
 )
 
-func addNICWithDefaultRoute(t *testing.T, s *stack.Stack, id tcpip.NICID, name string, addrV4 tcpip.Address) *channel.Endpoint {
+func addNICWithDefaultRoute(t *testing.T, s *stack.Stack, id tcpip.NICID, name string, addrV4 netip.Addr) *channel.Endpoint {
 	t.Helper()
 
 	ep := channel.New(1 /* size */, header.IPv4MinimumMTU, "" /* linkAddr */)
@@ -66,7 +66,7 @@ func addNICWithDefaultRoute(t *testing.T, s *stack.Stack, id tcpip.NICID, name s
 
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: addrV4.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addrV4),
 	}
 	if err := s.AddProtocolAddress(id, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", id, protocolAddr, err)
@@ -177,7 +177,7 @@ func TestWriteUnboundWithBindToDevice(t *testing.T) {
 			To: &tcpip.FullAddress{Addr: remoteV4Addr},
 		})
 		if err != nil {
-			t.Fatalf("socket.Write(_, {To:%s}) = %s", tcpip.Address(remoteV4Addr), err)
+			t.Fatalf("socket.Write(_, {To:%s}) = %s", netip.Addr(remoteV4Addr), err)
 		}
 		if n != int64(len(buf)) {
 			t.Fatalf("got n = %d, want n = %d", n, len(buf))
@@ -220,7 +220,7 @@ func TestWriteUnboundWithBindToDevice(t *testing.T) {
 			To: &tcpip.FullAddress{Addr: remoteV4Addr},
 		})
 		if err != nil {
-			t.Fatalf("socket.Write(_, {To:%s}) = %s", tcpip.Address(remoteV4Addr), err)
+			t.Fatalf("socket.Write(_, {To:%s}) = %s", netip.Addr(remoteV4Addr), err)
 		}
 		if n != int64(len(buf)) {
 			t.Fatalf("got n = %d, want n = %d", n, len(buf))

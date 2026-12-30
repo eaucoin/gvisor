@@ -15,7 +15,9 @@
 package tcp_rack_test
 
 import (
+	"bytes"
 	"flag"
+	"slices"
 	"testing"
 	"time"
 
@@ -28,6 +30,150 @@ import (
 
 func init() {
 	testbench.Initialize(flag.CommandLine)
+}
+
+// TestCongestionControlSelection compares the sender's learned window on an
+// established connection before and after TCP_CONGESTION, without intervening
+// traffic. Use a real loss so reinitializing to the initial window is visible.
+func TestCongestionControlSelection(t *testing.T) {
+	for _, algorithm := range []string{"cubic", "reno"} {
+		for _, change := range []string{"none", "same", "other"} {
+			t.Run(algorithm+"_"+change, func(t *testing.T) {
+				congestionControlAfterLoss(t, algorithm, change, "")
+			})
+		}
+	}
+}
+
+// TestCongestionControlAfterPeerFIN distinguishes a change to the sender
+// from a change to the string returned by getsockopt. Each control measures
+// the selected algorithm's own response to the same loss on this DUT.
+func TestCongestionControlAfterPeerFIN(t *testing.T) {
+	threshold := make(map[string]uint32)
+	for _, test := range []struct{ initial, selected string }{
+		{"cubic", "cubic"}, {"reno", "reno"},
+		{"cubic", "reno"}, {"reno", "cubic"},
+	} {
+		t.Run(test.initial+"_to_"+test.selected, func(t *testing.T) {
+			got := congestionControlAfterLoss(t, test.initial, "none", test.selected)
+			if test.initial == test.selected {
+				threshold[test.selected] = got
+				return
+			}
+			if len(threshold) != 2 || threshold["cubic"] == threshold["reno"] {
+				t.Fatalf("controls did not distinguish algorithms: thresholds = %v", threshold)
+			}
+			if want := threshold[test.selected]; got != want {
+				t.Errorf("threshold after selecting %s in CLOSE_WAIT = %d, want its measured control %d", test.selected, got, want)
+			}
+		})
+	}
+}
+
+func congestionControlAfterLoss(t *testing.T, algorithm, change, afterFIN string) uint32 {
+	t.Helper()
+	dut, conn, fd, mss := createSACKConnection(t)
+	set := func(name string) { dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(name)) }
+	get := func() string {
+		return string(bytes.TrimRight(dut.GetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, 16), "\x00"))
+	}
+	info := func() linux.TCPInfo { return dut.GetSockOptTCPInfo(t, fd) }
+	set(algorithm)
+	if got := get(); got != algorithm {
+		t.Fatalf("TCP_CONGESTION = %q, want %q", got, algorithm)
+	}
+	dut.SetSockOptInt(t, fd, unix.IPPROTO_TCP, unix.TCP_NODELAY, 1)
+	ack := func(sn seqnum.Value, options []byte) {
+		conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(sn)), WindowSize: testbench.Uint16(60000), Options: options})
+	}
+	payload := &testbench.Payload{Bytes: make([]byte, mss)}
+	send := func(sn seqnum.Value) {
+		t.Helper()
+		if n := dut.Send(t, fd, payload.Bytes, 0); int(n) != mss {
+			t.Fatalf("send = %d, want %d", n, mss)
+		}
+		if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(sn))}, payload, time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+	head := *conn.RemoteSeqNum(t)
+	send(head)
+	head = head.Add(seqnum.Size(mss))
+	time.Sleep(10 * time.Millisecond)
+	ack(head, nil)
+	if afterFIN != "" {
+		// FIN consumes one sequence number; the DUT can still send data.
+		fin := *conn.LocalSeqNum(t)
+		conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagFin | header.TCPFlagAck), AckNum: testbench.Uint32(uint32(head)), WindowSize: testbench.Uint16(60000)})
+		if _, err := conn.Expect(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(fin.Add(1)))}, time.Second); err != nil {
+			t.Fatalf("FIN acknowledgment: %v", err)
+		}
+		if got := info().State; got != uint8(linux.TCP_CLOSE_WAIT) {
+			t.Fatalf("TCP_INFO state after peer FIN = %d, want CLOSE_WAIT", got)
+		}
+		set(afterFIN)
+		if got := get(); got != afterFIN {
+			t.Fatalf("TCP_CONGESTION = %q, want %q", got, afterFIN)
+		}
+	}
+	initial := info()
+	for n := range 5 {
+		send(head.Add(seqnum.Size(n * mss)))
+	}
+	for n := 2; n <= 4; n++ {
+		var options [40]byte
+		l := header.EncodeNOP(options[:])
+		l += header.EncodeNOP(options[l:])
+		l += header.EncodeSACKBlocks([]header.SACKBlock{{Start: head.Add(seqnum.Size(mss)), End: head.Add(seqnum.Size(n * mss))}}, options[l:])
+		ack(head, options[:l])
+	}
+	if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(head))}, payload, time.Second); err != nil {
+		t.Fatalf("missing first segment retransmission: %v", err)
+	}
+	if got := info().CaState; got != linux.TCP_CA_Recovery {
+		t.Fatalf("retransmission state = %d, want fast recovery", got)
+	}
+	end := head.Add(seqnum.Size(5 * mss))
+	ack(end, nil)
+	before := info()
+	for deadline := time.Now().Add(time.Second); before.CaState != linux.TCP_CA_Open && time.Now().Before(deadline); {
+		time.Sleep(time.Millisecond)
+		before = info()
+	}
+	if before.CaState != linux.TCP_CA_Open || before.SndCwnd < before.SndSsthresh || before.SndCwnd >= initial.SndCwnd || before.SndSsthresh == 0 {
+		t.Fatalf("not in post-loss congestion avoidance: cwnd=%d threshold=%d state=%d initial=%d", before.SndCwnd, before.SndSsthresh, before.CaState, initial.SndCwnd)
+	}
+	if afterFIN != "" {
+		t.Logf("CLOSE_SELECT from=%s to=%s state=%d initial=%d mss=%d window=%d threshold=%d", algorithm, afterFIN, before.State, initial.SndCwnd, mss, before.SndCwnd, before.SndSsthresh)
+		if before.State != uint8(linux.TCP_CLOSE_WAIT) {
+			t.Fatalf("TCP_INFO state after loss = %d, want CLOSE_WAIT", before.State)
+		}
+		return before.SndSsthresh
+	}
+	selected := algorithm
+	switch change {
+	case "same":
+		set(selected)
+	case "other":
+		if algorithm == "cubic" {
+			selected = "reno"
+		} else {
+			selected = "cubic"
+		}
+		set(selected)
+	}
+	if got := get(); got != selected {
+		t.Fatalf("TCP_CONGESTION = %q, want %q", got, selected)
+	}
+	after := info()
+	t.Logf("CCA_SELECT from=%s mode=%s to=%s mss=%d initial=%d before=%d/%d after=%d/%d state=%d/%d rto=%d/%d rtt=%d/%d", algorithm, change, selected, mss, initial.SndCwnd, before.SndCwnd, before.SndSsthresh, after.SndCwnd, after.SndSsthresh, before.CaState, after.CaState, before.RTO, after.RTO, before.RTT, after.RTT)
+	if before.SndCwnd != after.SndCwnd || before.SndSsthresh != after.SndSsthresh || before.CaState != after.CaState {
+		t.Errorf("TCP_CONGESTION changed the post-loss sender window")
+	}
+	// Ensure the socket remains usable with the selected algorithm.
+	send(end)
+	ack(end.Add(seqnum.Size(mss)), nil)
+	return before.SndSsthresh
 }
 
 const (
@@ -69,6 +215,38 @@ func createSACKConnection(t *testing.T) (testbench.DUT, testbench.TCPIPv4, int32
 	return dut, conn, acceptFd, payloadSize
 }
 
+// TestDSACKBelowCumulativeACK checks that the receiver reports the duplicate
+// bytes in the first SACK block, as described in RFC 2883 section 4.1.
+func TestDSACKBelowCumulativeACK(t *testing.T) {
+	_, conn, _, _ := createSACKConnection(t)
+	if !header.ParseSynOptions(conn.SynAck(t).Options, true /* isAck */).SACKPermitted {
+		t.Fatal("SYN-ACK did not permit SACK")
+	}
+	const data = "abcdef"
+	first := *conn.LocalSeqNum(t)
+	sendAndCheck := func(start, end, ack int, want ...header.SACKBlock) {
+		t.Helper()
+		conn.Send(t, testbench.TCP{
+			SeqNum: testbench.Uint32(uint32(first.Add(seqnum.Size(start)))),
+			Flags:  testbench.TCPFlags(header.TCPFlagAck),
+		}, &testbench.Payload{Bytes: []byte(data[start:end])})
+		reply, err := conn.Expect(t, testbench.TCP{
+			AckNum: testbench.Uint32(uint32(first.Add(seqnum.Size(ack)))),
+			Flags:  testbench.TCPFlags(header.TCPFlagAck),
+		}, time.Second)
+		if err != nil {
+			t.Fatalf("waiting for ACK of %d after sending [%d,%d): %v", ack, start, end, err)
+		}
+		if got := header.ParseTCPOptions(reply.Options).SACKBlocks; !slices.Equal(got, want) {
+			t.Fatalf("SACK blocks after sending [%d,%d) = %v, want %v", start, end, got, want)
+		}
+	}
+	sendAndCheck(0, 4, 4)
+	sendAndCheck(1, 3, 4, header.SACKBlock{Start: first.Add(1), End: first.Add(3)})
+	// Only the first two bytes overlap. The new suffix advances the ACK.
+	sendAndCheck(2, 6, 6, header.SACKBlock{Start: first.Add(2), End: first.Add(4)})
+}
+
 func getRTTAndRTO(t *testing.T, dut testbench.DUT, acceptFd int32) (rtt, rto time.Duration) {
 	info := dut.GetSockOptTCPInfo(t, acceptFd)
 	return time.Duration(info.RTT) * time.Microsecond, time.Duration(info.RTO) * time.Microsecond
@@ -95,6 +273,104 @@ func sendAndReceive(t *testing.T, dut testbench.DUT, conn testbench.TCPIPv4, num
 		}
 	}
 	return lastSent
+}
+
+// ackAndGetTCPInfo sends an ACK that carries one byte of data, and returns
+// TCP_INFO after the DUT has read that byte. The read proves that the DUT
+// processed the ACK before TCP_INFO is sampled.
+func ackAndGetTCPInfo(t *testing.T, dut testbench.DUT, conn testbench.TCPIPv4, fd int32, ack seqnum.Value, options []byte) linux.TCPInfo {
+	t.Helper()
+	conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(ack)), Options: options}, &testbench.Payload{Bytes: []byte{'x'}})
+	if got := dut.Recv(t, fd, 1, 0); string(got) != "x" {
+		t.Fatalf("received %q, want byte carried by ACK", got)
+	}
+	return dut.GetSockOptTCPInfo(t, fd)
+}
+
+// sackOption returns a SACK option that reports the block [start, end).
+func sackOption(start, end seqnum.Value) []byte {
+	opts := make([]byte, 12)
+	n := header.EncodeNOP(opts)
+	n += header.EncodeNOP(opts[n:])
+	n += header.EncodeSACKBlocks([]header.SACKBlock{{Start: start, End: end}}, opts[n:])
+	return opts[:n]
+}
+
+// logTCPInfo logs the TCP_INFO fields that loss recovery changes.
+func logTCPInfo(t *testing.T, when string, info linux.TCPInfo) {
+	t.Helper()
+	t.Logf("%s: state=%d cwnd=%d ssthresh=%d total_retrans=%d lost=%d sacked=%d", when, info.CaState, info.SndCwnd, info.SndSsthresh, info.TotalRetrans, info.Lost, info.Sacked)
+}
+
+// TestRACKTailProbeACK checks when an ACK establishes that a tail loss probe
+// repaired a loss (RFC 8985 section 7.4.2).
+func TestRACKTailProbeACK(t *testing.T) {
+	for _, tc := range []struct {
+		name                                       string
+		sameSequence, repeatAfterByte, dsack, loss bool
+	}{
+		{name: "DuplicateACK", sameSequence: true},
+		{name: "MatchingDSACK", dsack: true, repeatAfterByte: true},
+		{name: "NoDuplicate", loss: true},
+		{name: "UnrelatedDSACK", dsack: true, loss: true},
+		{name: "WindowUpdate", repeatAfterByte: true, loss: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dut, conn, fd, mss := createSACKConnection(t)
+			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte("reno"))
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+
+			// Withhold ACKs for two segments. A retransmission of the second
+			// segment, rather than the first, identifies the tail loss probe.
+			sendAndReceive(t, dut, conn, 2, fd, mss, false /* sendACK */)
+			end := *conn.RemoteSeqNum(t)
+			start := end - seqnum.Value(mss)
+			if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(start))}, &testbench.Payload{Bytes: make([]byte, mss)}, time.Second); err != nil {
+				t.Fatalf("did not receive tail probe: %v", err)
+			}
+			before := dut.GetSockOptTCPInfo(t, fd)
+
+			if tc.sameSequence {
+				// Neither ACK carries data, so their peer sequences, ACKs
+				// and advertised windows are identical.
+				ack := testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(end))}
+				conn.Send(t, ack)
+				conn.Send(t, ack)
+			}
+			atEnd := ackAndGetTCPInfo(t, dut, conn, fd, end, nil)
+			if atEnd.SndSsthresh != before.SndSsthresh {
+				t.Errorf("ACK at probe end cut ssthresh from %d to %d (cwnd %d to %d)", before.SndSsthresh, atEnd.SndSsthresh, before.SndCwnd, atEnd.SndCwnd)
+			}
+
+			var options []byte
+			if tc.dsack {
+				dsackEnd := end
+				if !tc.repeatAfterByte {
+					// A duplicate of the preceding segment says nothing about
+					// whether both copies of the probe segment arrived.
+					dsackEnd = start
+				}
+				options = sackOption(dsackEnd-seqnum.Value(mss), dsackEnd)
+			}
+			if tc.repeatAfterByte {
+				// The byte on the preceding ACK advances the peer sequence.
+				// Without a matching DSACK, this is a window update.
+				conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(end)), Options: options})
+				options = nil
+			}
+			// Leave the second segment outstanding when the ACK for the first
+			// confirms or rules out loss of the probe.
+			sendAndReceive(t, dut, conn, 2, fd, mss, false /* sendACK */)
+			after := ackAndGetTCPInfo(t, dut, conn, fd, end.Add(seqnum.Size(mss)), options)
+			t.Logf("probe cwnd/ssthresh: before=%d/%d end=%d/%d beyond=%d/%d", before.SndCwnd, before.SndSsthresh, atEnd.SndCwnd, atEnd.SndSsthresh, after.SndCwnd, after.SndSsthresh)
+			if got, want := after.CaState, uint8(linux.TCP_CA_Open); tc.loss && got != want {
+				t.Errorf("congestion state after probe repaired the loss = %d, want %d", got, want)
+			}
+			if got := after.SndSsthresh < before.SndSsthresh; got != tc.loss {
+				t.Errorf("ACK beyond probe: ssthresh changed from %d to %d, want reduction=%t", before.SndSsthresh, after.SndSsthresh, tc.loss)
+			}
+		})
+	}
 }
 
 // TestRACKTLPAllPacketsLost tests TLP when an entire flight of data is lost.
@@ -159,6 +435,294 @@ func TestRACKTLPLost(t *testing.T) {
 	diff := time.Now().Sub(lastSent)
 	if diff < pto {
 		t.Fatalf("expected payload was received before the probe timeout, got: %v, want: %v", diff, pto)
+	}
+}
+
+// TestRACKFreshTimeoutRetransmission tests the repair of a flight after a
+// retransmission timeout, when a SACK then shows more losses in the flight.
+// The sender does not retransmit the first segment again, and the slow-start
+// threshold has the same value as after the timeout.
+func TestRACKFreshTimeoutRetransmission(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		t.Run(cc, func(t *testing.T) {
+			dut, conn, fd, mss := createSACKConnection(t)
+			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(cc))
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+			before := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "before the flight", before)
+			first := *conn.RemoteSeqNum(t)
+			sendAndReceive(t, dut, conn, 3, fd, mss, false /* sendACK */)
+			time.Sleep(simulatedRTT / 2)
+			sendAndReceive(t, dut, conn, 4, fd, mss, false /* sendACK */)
+
+			// Withhold all ACKs until the retransmission timeout repairs the first
+			// segment. A tail loss probe may have retransmitted the last one.
+			head := &testbench.TCP{SeqNum: testbench.Uint32(uint32(first))}
+			payload := &testbench.Payload{Bytes: make([]byte, mss)}
+			timeoutRepair, err := conn.ExpectData(t, head, payload, 3*time.Second)
+			if err != nil {
+				t.Fatalf("timeout retransmission: %v", err)
+			}
+			flow := timeoutRepair[2].(*testbench.TCP)
+			info := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "after the timeout", info)
+			if info.CaState != linux.TCP_CA_Loss {
+				t.Fatalf("TCP state after head retransmission = %d, want Loss", info.CaState)
+			}
+			if info.SndSsthresh >= before.SndSsthresh {
+				t.Errorf("slow-start threshold after the timeout = %d, want less than %d", info.SndSsthresh, before.SndSsthresh)
+			}
+			// At the minimum of 2 segments, a second reduction would not show.
+			if info.SndSsthresh <= 2 {
+				t.Errorf("slow-start threshold after the timeout = %d, want more than 2", info.SndSsthresh)
+			}
+			if got, want := info.SndCwnd, uint32(1); got != want {
+				t.Errorf("congestion window after the timeout = %d, want %d", got, want)
+			}
+
+			// Segments 4–6 were sent after segments 2 and 3, but before the repair
+			// of segment 1. They cannot establish that the repair was lost.
+			conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(first)), Options: sackOption(first.Add(seqnum.Size(3*mss)), first.Add(seqnum.Size(6*mss)))})
+			frames, repeatedHead := conn.ListenForFrame(t, testbench.Layers{nil, nil, head, payload}, time.Duration(info.RTO)*time.Microsecond/2)
+			if repeatedHead {
+				t.Fatal("SACK of later segments retransmitted the freshly repaired head")
+			}
+			// The sender need not repair both holes in this half-RTO window. It must
+			// send some data from segments 2–3 without replaying the rest of the
+			// flight.
+			lo := first.Add(seqnum.Size(mss))
+			hi := first.Add(seqnum.Size(3 * mss))
+			var repaired bool
+			for _, frame := range frames {
+				if len(frame) != 4 {
+					continue
+				}
+				tcp, ok := frame[2].(*testbench.TCP)
+				data, hasData := frame[3].(*testbench.Payload)
+				if !ok || !hasData || len(data.Bytes) == 0 || *tcp.SrcPort != *flow.SrcPort || *tcp.DstPort != *flow.DstPort {
+					continue
+				}
+				start := seqnum.Value(*tcp.SeqNum)
+				end := start.Add(seqnum.Size(len(data.Bytes)))
+				t.Logf("post-SACK repair: offset=%d length=%d MSS=%d", start-first, len(data.Bytes), mss)
+				if !start.InRange(lo, hi) || hi.LessThan(end) {
+					t.Fatalf("repair [%d, %d) outside the holes [%d, %d)", start, end, lo, hi)
+				}
+				repaired = true
+			}
+			if !repaired {
+				t.Fatal("no later hole was repaired after the SACK")
+			}
+			// The SACK and the repair of the later holes leave the slow-start
+			// threshold at the value that it has after the timeout.
+			afterSACK := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "after the SACK", afterSACK)
+			if got, want := afterSACK.SndSsthresh, info.SndSsthresh; got != want {
+				t.Errorf("slow-start threshold after the SACK = %d, want %d", got, want)
+			}
+
+			// We have now received the entire flight. The end of recovery does not
+			// change the threshold.
+			end := first.Add(seqnum.Size(7 * mss))
+			afterACK := ackAndGetTCPInfo(t, dut, conn, fd, end, nil)
+			logTCPInfo(t, "after the ACK of the flight", afterACK)
+			if got, want := afterACK.CaState, uint8(linux.TCP_CA_Open); got != want {
+				t.Errorf("congestion state after the ACK of the flight = %d, want %d", got, want)
+			}
+			if got, want := afterACK.SndSsthresh, info.SndSsthresh; got != want {
+				t.Errorf("slow-start threshold after the ACK of the flight = %d, want %d", got, want)
+			}
+
+			// Confirm that the connection delivers new data after recovery.
+			*conn.RemoteSeqNum(t) = end
+			sendAndReceive(t, dut, conn, 1, fd, mss, true /* sendACK */)
+		})
+	}
+}
+
+// TestRACKLossReducesThresholdOnce tests that a loss that RACK detects reduces
+// the slow-start threshold when recovery starts, and that the end of recovery
+// does not change it.
+func TestRACKLossReducesThresholdOnce(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		t.Run(cc, func(t *testing.T) {
+			dut, conn, fd, mss := createSACKConnection(t)
+			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(cc))
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+			before := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "before the flight", before)
+
+			// A sender can derive the threshold from the amount of outstanding data.
+			// 10 segments keep that threshold above the minimum of 2 segments, so a
+			// second reduction would show.
+			const numPkts = 10
+			first := *conn.RemoteSeqNum(t)
+			end := first.Add(seqnum.Size(numPkts * mss))
+			sendAndReceive(t, dut, conn, numPkts, fd, mss, false /* sendACK */)
+
+			// SACK all segments but the first one. The retransmission of the first
+			// segment shows that recovery has started.
+			conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(first)), Options: sackOption(first.Add(seqnum.Size(mss)), end)})
+			if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(first))}, &testbench.Payload{Bytes: make([]byte, mss)}, time.Second); err != nil {
+				t.Fatalf("did not receive retransmission of the lost segment: %v", err)
+			}
+			inRecovery := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "after the SACK", inRecovery)
+			if got, want := inRecovery.CaState, uint8(linux.TCP_CA_Recovery); got != want {
+				t.Errorf("congestion state after the SACK = %d, want %d", got, want)
+			}
+			if inRecovery.SndSsthresh >= before.SndSsthresh {
+				t.Errorf("slow-start threshold after the SACK = %d, want less than %d", inRecovery.SndSsthresh, before.SndSsthresh)
+			}
+			if inRecovery.SndSsthresh <= 2 {
+				t.Errorf("slow-start threshold after the SACK = %d, want more than 2", inRecovery.SndSsthresh)
+			}
+			if inRecovery.SndCwnd >= before.SndCwnd {
+				t.Errorf("congestion window after the SACK = %d, want less than %d", inRecovery.SndCwnd, before.SndCwnd)
+			}
+
+			afterRecovery := ackAndGetTCPInfo(t, dut, conn, fd, end, nil)
+			logTCPInfo(t, "after the ACK of the flight", afterRecovery)
+			if got, want := afterRecovery.CaState, uint8(linux.TCP_CA_Open); got != want {
+				t.Errorf("congestion state after the ACK of the flight = %d, want %d", got, want)
+			}
+			if got, want := afterRecovery.SndSsthresh, inRecovery.SndSsthresh; got != want {
+				t.Errorf("slow-start threshold after the ACK of the flight = %d, want %d", got, want)
+			}
+		})
+	}
+}
+
+// TestTimeoutReducesThresholdOnce tests that a retransmission timeout reduces
+// the slow-start threshold, and that the ACKs of the retransmitted flight do
+// not change it.
+func TestTimeoutReducesThresholdOnce(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		t.Run(cc, func(t *testing.T) {
+			dut, conn, fd, mss := createSACKConnection(t)
+			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(cc))
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+			before := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "before the flight", before)
+
+			// Withhold all ACKs until the retransmission timeout retransmits the
+			// first segment. A sender can derive the threshold from the amount of
+			// outstanding data. 6 segments keep that threshold above the minimum of
+			// 2 segments, so a second reduction would show.
+			const numPkts = 6
+			first := *conn.RemoteSeqNum(t)
+			sendAndReceive(t, dut, conn, numPkts, fd, mss, false /* sendACK */)
+			payload := &testbench.Payload{Bytes: make([]byte, mss)}
+			if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(first))}, payload, 3*time.Second); err != nil {
+				t.Fatalf("did not receive timeout retransmission: %v", err)
+			}
+			afterTimeout := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "after the timeout", afterTimeout)
+			if got, want := afterTimeout.CaState, uint8(linux.TCP_CA_Loss); got != want {
+				t.Fatalf("congestion state after the timeout = %d, want %d", got, want)
+			}
+			if afterTimeout.SndSsthresh >= before.SndSsthresh {
+				t.Errorf("slow-start threshold after the timeout = %d, want less than %d", afterTimeout.SndSsthresh, before.SndSsthresh)
+			}
+			if afterTimeout.SndSsthresh <= 2 {
+				t.Errorf("slow-start threshold after the timeout = %d, want more than 2", afterTimeout.SndSsthresh)
+			}
+			if got, want := afterTimeout.SndCwnd, uint32(1); got != want {
+				t.Errorf("congestion window after the timeout = %d, want %d", got, want)
+			}
+
+			// Acknowledge each segment only after its retransmission, so that no
+			// ACK reports data that the sender did not retransmit.
+			for i := 1; i < numPkts; i++ {
+				next := first.Add(seqnum.Size(i * mss))
+				conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(next))})
+				if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(next))}, payload, time.Second); err != nil {
+					t.Fatalf("did not receive retransmission of segment %d: %v", i+1, err)
+				}
+			}
+			afterACK := ackAndGetTCPInfo(t, dut, conn, fd, first.Add(seqnum.Size(numPkts*mss)), nil)
+			logTCPInfo(t, "after the ACK of the flight", afterACK)
+			if got, want := afterACK.CaState, uint8(linux.TCP_CA_Open); got != want {
+				t.Errorf("congestion state after the ACK of the flight = %d, want %d", got, want)
+			}
+			if got, want := afterACK.SndSsthresh, afterTimeout.SndSsthresh; got != want {
+				t.Errorf("slow-start threshold after the ACK of the flight = %d, want %d", got, want)
+			}
+			if afterACK.SndCwnd <= afterTimeout.SndCwnd {
+				t.Errorf("congestion window after the ACK of the flight = %d, want more than %d", afterACK.SndCwnd, afterTimeout.SndCwnd)
+			}
+		})
+	}
+}
+
+// TestRACKLossAfterTailProbeLoss tests that a tail loss probe that repairs a
+// loss reduces the slow-start threshold, and that a later loss that RACK
+// detects reduces it again. The second loss is in data that was outstanding
+// at the first reduction.
+func TestRACKLossAfterTailProbeLoss(t *testing.T) {
+	for _, cc := range []string{"reno", "cubic"} {
+		t.Run(cc, func(t *testing.T) {
+			dut, conn, fd, mss := createSACKConnection(t)
+			dut.SetSockOpt(t, fd, unix.IPPROTO_TCP, unix.TCP_CONGESTION, []byte(cc))
+			sendAndReceive(t, dut, conn, numPktsForRTT, fd, mss, true /* sendACK */)
+
+			// Withhold ACKs for two segments. The tail loss probe retransmits
+			// the second one.
+			sendAndReceive(t, dut, conn, 2, fd, mss, false /* sendACK */)
+			end := *conn.RemoteSeqNum(t)
+			payload := &testbench.Payload{Bytes: make([]byte, mss)}
+			if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(end - seqnum.Value(mss)))}, payload, time.Second); err != nil {
+				t.Fatalf("did not receive tail probe: %v", err)
+			}
+			// Acknowledge the two segments. This ACK does not show if the
+			// probe repaired a loss.
+			before := ackAndGetTCPInfo(t, dut, conn, fd, end, nil)
+			logTCPInfo(t, "after the ACK of the probe", before)
+
+			// Send 9 more segments and acknowledge the first one with no
+			// DSACK. The probe repaired a loss. With fewer segments, a
+			// threshold that the sender derives from the amount of
+			// outstanding data can be at the minimum of 2 segments, and the
+			// second reduction would not show.
+			const numPkts = 9
+			sendAndReceive(t, dut, conn, numPkts, fd, mss, false /* sendACK */)
+			afterProbeLoss := ackAndGetTCPInfo(t, dut, conn, fd, end.Add(seqnum.Size(mss)), nil)
+			logTCPInfo(t, "after the ACK beyond the probe", afterProbeLoss)
+			if afterProbeLoss.SndSsthresh >= before.SndSsthresh {
+				t.Fatalf("slow-start threshold after the ACK beyond the probe = %d, want less than %d", afterProbeLoss.SndSsthresh, before.SndSsthresh)
+			}
+			if afterProbeLoss.SndCwnd >= before.SndCwnd {
+				t.Errorf("congestion window after the ACK beyond the probe = %d, want less than %d", afterProbeLoss.SndCwnd, before.SndCwnd)
+			}
+
+			// Acknowledge segments 2 to 5 and SACK segments 7 to 9. Segment 6
+			// is lost, and its retransmission shows that recovery has
+			// started. Less data is outstanding now than at the first
+			// reduction, so a threshold that the sender derives from the
+			// amount of outstanding data is also lower.
+			hole := end.Add(seqnum.Size(5 * mss))
+			conn.Send(t, testbench.TCP{Flags: testbench.TCPFlags(header.TCPFlagAck), AckNum: testbench.Uint32(uint32(hole)), Options: sackOption(hole.Add(seqnum.Size(mss)), hole.Add(seqnum.Size(4*mss)))})
+			if _, err := conn.ExpectData(t, &testbench.TCP{SeqNum: testbench.Uint32(uint32(hole))}, payload, time.Second); err != nil {
+				t.Fatalf("did not receive retransmission of the lost segment: %v", err)
+			}
+			inRecovery := dut.GetSockOptTCPInfo(t, fd)
+			logTCPInfo(t, "after the SACK", inRecovery)
+			if got, want := inRecovery.CaState, uint8(linux.TCP_CA_Recovery); got != want {
+				t.Errorf("congestion state after the SACK = %d, want %d", got, want)
+			}
+			if inRecovery.SndSsthresh >= afterProbeLoss.SndSsthresh {
+				t.Errorf("slow-start threshold after the SACK = %d, want less than %d", inRecovery.SndSsthresh, afterProbeLoss.SndSsthresh)
+			}
+
+			afterRecovery := ackAndGetTCPInfo(t, dut, conn, fd, end.Add(seqnum.Size(numPkts*mss)), nil)
+			logTCPInfo(t, "after the ACK of the flight", afterRecovery)
+			if got, want := afterRecovery.CaState, uint8(linux.TCP_CA_Open); got != want {
+				t.Errorf("congestion state after the ACK of the flight = %d, want %d", got, want)
+			}
+			if got, want := afterRecovery.SndSsthresh, inRecovery.SndSsthresh; got != want {
+				t.Errorf("slow-start threshold after the ACK of the flight = %d, want %d", got, want)
+			}
+		})
 	}
 }
 

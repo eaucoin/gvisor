@@ -6,11 +6,13 @@ change for Google-internal and bazel-compatible rules.
 """
 
 load("//tools:arch.bzl", "arch_genrule", "arch_transition_impl")
-load("//tools/bazeldefs:cc.bzl", _cc_binary = "cc_binary", _cc_flags_supplier = "cc_flags_supplier", _cc_grpc_library = "cc_grpc_library", _cc_library = "cc_library", _cc_proto_library = "cc_proto_library", _cc_test = "cc_test", _cc_toolchain = "cc_toolchain", _gbenchmark = "gbenchmark", _gbenchmark_internal = "gbenchmark_internal", _grpcpp = "grpcpp", _gtest = "gtest", _select_gtest = "select_gtest")
-load("//tools/bazeldefs:defs.bzl", _BuildSettingInfo = "BuildSettingInfo", _bool_flag = "bool_flag", _bpf_program = "bpf_program", _build_test = "build_test", _bzl_library = "bzl_library", _coreutil = "coreutil", _default_net_util = "default_net_util", _expand_template = "expand_template", _more_shards = "more_shards", _most_shards = "most_shards", _proto_library = "proto_library", _select_arch = "select_arch", _select_system = "select_system", _short_path = "short_path", _string_flag = "string_flag", _target_emulator = "target_emulator", _version = "version")
-load("//tools/bazeldefs:go.bzl", _cov_available = "cov_available", _gazelle = "gazelle", _go_binary = "go_binary", _go_binary_nogo_dep = "go_binary_nogo_dep", _go_cov = "go_cov", _go_grpc_and_proto_libraries = "go_grpc_and_proto_libraries", _go_imports = "go_imports", _go_library = "go_library", _go_path = "go_path", _go_proto_library = "go_proto_library", _go_reset_target = "go_reset_target", _go_test = "go_test", _gotsan_flag_values = "gotsan_flag_values", _gotsan_values = "gotsan_values", _select_goarch = "select_goarch", _select_goos = "select_goos")
-load("//tools/bazeldefs:pkg.bzl", _pkg_deb = "pkg_deb", _pkg_tar = "pkg_tar")
+load("//tools/bazeldefs:cc.bzl", _cc_binary = "cc_binary", _cc_flags_supplier = "cc_flags_supplier", _cc_grpc_library = "cc_grpc_library", _cc_library = "cc_library", _cc_objcopy = "cc_objcopy", _cc_objdump = "cc_objdump", _cc_proto_library = "cc_proto_library", _cc_readelf = "cc_readelf", _cc_test = "cc_test", _cc_toolchain = "cc_toolchain", _freestanding_executable = "freestanding_executable", _gbenchmark = "gbenchmark", _gbenchmark_internal = "gbenchmark_internal", _grpcpp = "grpcpp", _gtest = "gtest", _kcfi_executable = "kcfi_executable", _linux_headers = "linux_headers", _select_gtest = "select_gtest")
+load("//tools/bazeldefs:defs.bzl", _BuildSettingInfo = "BuildSettingInfo", _COPY_FILE_TOOLCHAINS = "COPY_FILE_TOOLCHAINS", _bool_flag = "bool_flag", _bpf_program = "bpf_program", _build_test = "build_test", _bzl_library = "bzl_library", _copy_file_action = "copy_file_action", _coreutil = "coreutil", _default_net_util = "default_net_util", _expand_template = "expand_template", _more_shards = "more_shards", _most_shards = "most_shards", _proto_library = "proto_library", _select_arch = "select_arch", _select_system = "select_system", _short_path = "short_path", _string_flag = "string_flag", _target_emulator = "target_emulator", _version = "version")
+load("//tools/bazeldefs:exec.bzl", _test_requirements = "test_requirements", _with_test_requirements = "with_test_requirements")
+load("//tools/bazeldefs:go.bzl", _cov_available = "cov_available", _gazelle = "gazelle", _go_binary = "go_binary", _go_binary_nogo_dep = "go_binary_nogo_dep", _go_cov = "go_cov", _go_export = "go_export", _go_grpc_and_proto_libraries = "go_grpc_and_proto_libraries", _go_importpath = "go_importpath", _go_library = "go_library", _go_library_srcs = "go_library_srcs", _go_path = "go_path", _go_proto_library = "go_proto_library", _go_reset_target = "go_reset_target", _go_test = "go_test", _gotsan_flag_values = "gotsan_flag_values", _gotsan_values = "gotsan_values", _select_goarch = "select_goarch", _select_goos = "select_goos")
+load("//tools/bazeldefs:pkg.bzl", _pkg_deb = "pkg_deb", _pkg_tar = "pkg_tar", _tar = "tar")
 load("//tools/bazeldefs:platforms.bzl", _default_platform = "default_platform", _platform_capabilities = "platform_capabilities", _platforms = "platforms", _save_restore_platforms = "save_restore_platforms")
+load("//tools/bazeldefs:py.bzl", _py_test = "py_test")
 load("//tools/bazeldefs:tags.bzl", _go_suffixes = "go_suffixes", _local_test_tags = "local_test_tags")
 load("//tools/go_hostlayout:defs.bzl", "go_host_layout_struct_test")
 load("//tools/go_marshal:defs.bzl", "go_marshal", "marshal_deps", "marshal_test_deps")
@@ -30,6 +32,8 @@ select_system = _select_system
 short_path = _short_path
 target_emulator = _target_emulator
 coreutil = _coreutil
+COPY_FILE_TOOLCHAINS = _COPY_FILE_TOOLCHAINS
+copy_file_action = _copy_file_action
 more_shards = _more_shards
 most_shards = _most_shards
 version = _version
@@ -39,18 +43,26 @@ cc_binary = _cc_binary
 cc_flags_supplier = _cc_flags_supplier
 cc_grpc_library = _cc_grpc_library
 cc_library = _cc_library
+cc_objcopy = _cc_objcopy
+cc_objdump = _cc_objdump
+cc_readelf = _cc_readelf
 cc_test = _cc_test
 cc_toolchain = _cc_toolchain
+freestanding_executable = _freestanding_executable
 gbenchmark = _gbenchmark
 gbenchmark_internal = _gbenchmark_internal
 gtest = _gtest
 grpcpp = _grpcpp
+kcfi_executable = _kcfi_executable
+linux_headers = _linux_headers
 select_gtest = _select_gtest
 
 # Go rules.
 cov_available = _cov_available
 gazelle = _gazelle
+go_library_srcs = _go_library_srcs
 go_path = _go_path
+go_export = _go_export
 go_reset_target = _go_reset_target
 go_cov = _go_cov
 select_goos = _select_goos
@@ -58,7 +70,6 @@ select_goarch = _select_goarch
 go_proto_library = _go_proto_library
 gotsan_values = _gotsan_values
 gotsan_flag_values = _gotsan_flag_values
-go_imports = _go_imports
 
 # BPF rules.
 bpf_program = _bpf_program
@@ -66,6 +77,7 @@ bpf_program = _bpf_program
 # Packaging rules.
 pkg_deb = _pkg_deb
 pkg_tar = _pkg_tar
+tar = _tar
 
 # Platform options.
 default_platform = _default_platform
@@ -76,23 +88,66 @@ save_restore_platforms = _save_restore_platforms
 # Tags.
 local_test_tags = _local_test_tags
 
-def go_binary(name, nogo = True, pure = False, static = False, x_defs = None, **kwargs):
+# Execution requirements.
+test_requirements = _test_requirements
+with_test_requirements = _with_test_requirements
+
+def freestanding_cc_binary(name, out, features = [], libc_headers = False, visibility = None, **kwargs):
+    """Links a C binary without the caller's allocator or sanitizer runtime.
+
+    Args:
+      name: Public target for the linked binary.
+      out: Filename required by the consumer.
+      features: Additional compiler or linker feature settings.
+      libc_headers: Whether the source includes target libc headers.
+      visibility: Visibility of the public target.
+      **kwargs: Other cc_binary arguments, including sources and link options.
+    """
+    freestanding_executable(
+        name = name,
+        out = out,
+        # Freestanding binaries supply their own entry point and runtime.
+        # Do not add either toolchain's hosted libraries or startup code.
+        features = [
+            "-coverage",
+            "-default_link_flags",
+            "-default_linker_libraries",
+            "-heap_partitioning",
+            "-pie",
+            "-static_link_cpp_runtimes",
+            "-static_linking_mode",
+            "-use_header_modules",
+            "-use_pthread",
+        ] + features,
+        libc_headers = libc_headers,
+        linkstatic = True,
+        stamp = 0,
+        visibility = visibility,
+        **kwargs,
+    )
+
+def go_binary(name, nogo = True, pure = None, static = False, x_defs = None, static_gomaxprocs = 0, **kwargs):
     """Wraps the standard go_binary.
 
     Args:
       name: the rule name.
       nogo: enable nogo analysis.
-      pure: build a pure Go (no CGo) binary.
+      pure: disable cgo if True, require cgo if False, or use the default.
       static: build a static binary.
       x_defs: additional linker definitions.
+      static_gomaxprocs: if not zero, the binary starts with this GOMAXPROCS,
+          unless the GOMAXPROCS environment variable is set. The Go runtime
+          skips looking up the cgroup CPU limit either way.
       **kwargs: standard go_binary arguments.
     """
+    if pure != None:
+        kwargs["pure"] = pure
     _go_binary(
         name = name,
-        pure = pure,
         static = static,
         x_defs = x_defs,
-        **kwargs
+        static_gomaxprocs = static_gomaxprocs,
+        **kwargs,
     )
     if nogo:
         nogo_test(
@@ -130,6 +185,34 @@ def calculate_sets(srcs):
         else:
             result[target].append(file)
     return result
+
+def _generate_hostlayout_impl(ctx):
+    args = ctx.actions.args()
+    args.add("-package", ctx.attr.library.label.name)
+    args.add("-importpath", _go_importpath(ctx.attr.library))
+    args.add("-out", ctx.outputs.out)
+    args.add_all(ctx.files.srcs)
+    ctx.actions.run(
+        executable = ctx.executable._generator,
+        arguments = [args],
+        inputs = ctx.files.srcs,
+        outputs = [ctx.outputs.out],
+        mnemonic = "GoHostLayout",
+    )
+
+_generate_hostlayout = rule(
+    implementation = _generate_hostlayout_impl,
+    attrs = {
+        "library": attr.label(mandatory = True),
+        "out": attr.output(mandatory = True),
+        "srcs": attr.label_list(allow_files = [".go"]),
+        "_generator": attr.label(
+            default = "//tools/go_hostlayout:hostlayoutgen",
+            executable = True,
+            cfg = "exec",
+        ),
+    },
+)
 
 def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_state_pkg = False, marshal = False, marshal_debug = False, nogo = True, hostlayout = False, **kwargs):
     """Wraps the standard go_library and does stateification and marshalling.
@@ -180,15 +263,10 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
         state_sets = calculate_sets(srcs)
         for (suffix, src_subset) in state_sets.items():
             go_stateify(
-                name = name + suffix + "_state_autogen_with_imports",
+                name = name + suffix + "_state_autogen",
                 srcs = src_subset,
                 imports = imports,
                 package = full_pkg,
-                out = name + suffix + "_state_autogen_with_imports.go",
-            )
-            go_imports(
-                name = name + suffix + "_state_autogen",
-                src = name + suffix + "_state_autogen_with_imports.go",
                 out = name + suffix + "_state_autogen.go",
             )
         all_srcs = all_srcs + [
@@ -252,10 +330,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
             suffix = "s" if rule_base.endswith("_asm") else "go"
             nogo_facts_render(
                 name = rule_base + "_render",
-                srcs = all_srcs,
-                deps = all_deps,
                 output = rule_base + "_impl." + suffix,
-                format = suffix == "go",
                 template = select_arch(**arch_dict),
             )
             if len(arch_dict) == 1 and "default" in arch_dict:
@@ -278,7 +353,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
         name = name,
         srcs = all_srcs,
         deps = all_deps,
-        **kwargs
+        **kwargs,
     )
     if nogo:
         nogo_test(
@@ -292,6 +367,7 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
     if hostlayout:
         go_host_layout_struct_test(
             go_test_rule_func = _go_test,
+            generate_hostlayout = _generate_hostlayout,
             name = name + "_hostlayout_test",
             srcs = [src for src in srcs if src.endswith(".go")],
             library = ":" + name,
@@ -312,20 +388,24 @@ def go_library(name, srcs, deps = [], imports = [], stateify = True, force_add_s
                 ],
                 library = ":" + name,
                 deps = marshal_test_deps,
-                **kwargs
+                **kwargs,
             )
 
-def go_test(name, nogo = True, **kwargs):
+def go_test(name, nogo = True, privileged = False, **kwargs):
     """Wraps the standard go_test.
 
     Args:
       name: the rule name.
       nogo: enable nogo analysis.
+      privileged: the test runs as root on its own kernel. See
+        with_test_requirements.
       **kwargs: standard go_test arguments.
     """
+    if privileged:
+        kwargs = with_test_requirements(kwargs, privileged = True)
     _go_test(
         name = name,
-        **kwargs
+        **kwargs,
     )
     if nogo:
         nogo_test(
@@ -335,6 +415,22 @@ def go_test(name, nogo = True, **kwargs):
             deps = [":" + name],
             tags = ["nogo"],
         )
+
+def py_test(name, privileged = False, **kwargs):
+    """Wraps the standard py_test.
+
+    Args:
+      name: the rule name.
+      privileged: the test runs as root on its own kernel. See
+        with_test_requirements.
+      **kwargs: standard py_test arguments.
+    """
+    if privileged:
+        kwargs = with_test_requirements(kwargs, privileged = True)
+    _py_test(
+        name = name,
+        **kwargs,
+    )
 
 def proto_library(name, srcs, deps = None, has_services = 0, **kwargs):
     """Wraps the standard proto_library.
@@ -359,29 +455,29 @@ def proto_library(name, srcs, deps = None, has_services = 0, **kwargs):
         srcs = srcs,
         deps = deps,
         has_services = has_services,
-        **kwargs
+        **kwargs,
     )
     if has_services:
         _go_grpc_and_proto_libraries(
             name = name,
             deps = deps,
-            **kwargs
+            **kwargs,
         )
     else:
         _go_proto_library(
             name = name,
             deps = deps,
-            **kwargs
+            **kwargs,
         )
     _cc_proto_library(
         name = name + "_cc_proto",
         deps = [":" + name + "_proto"],
-        **kwargs
+        **kwargs,
     )
     if has_services:
         _cc_grpc_library(
             name = name + "_cc_grpc_proto",
             srcs = [":" + name + "_proto"],
             deps = [":" + name + "_cc_proto"],
-            **kwargs
+            **kwargs,
         )

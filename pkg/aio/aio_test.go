@@ -20,6 +20,7 @@ import (
 	"os"
 	"runtime"
 	"testing"
+	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/bitmap"
@@ -321,6 +322,128 @@ func TestGoQueue(t *testing.T) {
 		q := NewGoQueue(cap)
 		return q, nil
 	})
+}
+
+// TestLimitedGoQueue checks reads and writes by queues that share a limit.
+func TestLimitedGoQueue(t *testing.T) {
+	limit := make(chan struct{}, 2)
+	testQueue(t, func(cap int) (Queue, error) {
+		return NewLimitedGoQueue(cap, limit), nil
+	})
+}
+
+// TestLimitedGoQueueSharedLimit checks that an operation waits for operations
+// of other queues that hold the shared limit.
+func TestLimitedGoQueueSharedLimit(t *testing.T) {
+	limit := make(chan struct{}, 1)
+	q1 := NewLimitedGoQueue(1, limit)
+	defer q1.Destroy()
+	q2 := NewLimitedGoQueue(1, limit)
+	defer q2.Destroy()
+
+	// Block an operation of q1 in a read from an empty pipe. preadv2(2) with
+	// offset -1 reads from a pipe like readv(2).
+	var fds [2]int
+	if err := unix.Pipe2(fds[:], unix.O_CLOEXEC); err != nil {
+		t.Fatalf("pipe2 failed: %v", err)
+	}
+	defer unix.Close(fds[0])
+	// Closing the write end ends the read if the test fails before writing.
+	defer unix.Close(fds[1])
+	buf := make([]byte, 1)
+	Readv(q1, 0, int32(fds[0]), -1, []unix.Iovec{{Base: &buf[0], Len: 1}})
+	for deadline := time.Now().Add(10 * time.Second); len(limit) == 0; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q1's read does not hold the limit")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	f, err := os.CreateTemp(t.TempDir(), "aio_test_limit")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer f.Close()
+	Write(q2, 0, int32(f.Fd()), 0, []byte{1})
+	time.Sleep(100 * time.Millisecond)
+	if cs, err := q2.Wait(nil, 0); err != nil || len(cs) != 0 {
+		t.Fatalf("q2.Wait() = %v, %v while q1 holds the limit, want no completions", cs, err)
+	}
+
+	// A queue whose worker waits for the limit can be destroyed.
+	q3 := NewLimitedGoQueue(1, limit)
+	Write(q3, 0, int32(f.Fd()), 1, []byte{1})
+	for deadline := time.Now().Add(10 * time.Second); len(q3.requests) != 0; {
+		if time.Now().After(deadline) {
+			t.Fatalf("q3's worker does not take its request")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	destroyed := make(chan struct{})
+	go func() {
+		q3.Destroy()
+		close(destroyed)
+	}()
+	select {
+	case <-destroyed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("q3.Destroy() does not return while q1 holds the limit")
+	}
+
+	if _, err := unix.Write(fds[1], []byte{1}); err != nil {
+		t.Fatalf("write to pipe failed: %v", err)
+	}
+	for _, q := range []*GoQueue{q1, q2} {
+		cs, err := q.Wait(nil, 1)
+		if err != nil {
+			t.Fatalf("Wait failed: %v", err)
+		}
+		if len(cs) != 1 || cs[0].Result != 1 {
+			t.Errorf("Wait() = %v, want one completion of 1 byte", cs)
+		}
+	}
+}
+
+// TestLimitedGoQueueConcurrency checks that a queue executes as many
+// operations at a time as its limit allows.
+func TestLimitedGoQueueConcurrency(t *testing.T) {
+	limit := make(chan struct{}, 2)
+	q := NewLimitedGoQueue(2, limit)
+	defer q.Destroy()
+
+	// Block both operations in reads from empty pipes.
+	var pipes [2][2]int
+	bufs := make([]byte, len(pipes))
+	for i := range pipes {
+		if err := unix.Pipe2(pipes[i][:], unix.O_CLOEXEC); err != nil {
+			t.Fatalf("pipe2 failed: %v", err)
+		}
+		defer unix.Close(pipes[i][0])
+		// Closing the write end ends the read if the test fails before writing.
+		defer unix.Close(pipes[i][1])
+		Readv(q, uint64(i), int32(pipes[i][0]), -1, []unix.Iovec{{Base: &bufs[i], Len: 1}})
+	}
+	for deadline := time.Now().Add(10 * time.Second); len(limit) != len(pipes); {
+		if time.Now().After(deadline) {
+			t.Fatalf("%d operations execute, want %d", len(limit), len(pipes))
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	for i := range pipes {
+		if _, err := unix.Write(pipes[i][1], []byte{1}); err != nil {
+			t.Fatalf("write to pipe failed: %v", err)
+		}
+	}
+	cs, err := q.Wait(nil, len(pipes))
+	if err != nil {
+		t.Fatalf("Wait failed: %v", err)
+	}
+	for _, c := range cs {
+		if c.Result != 1 {
+			t.Errorf("operation %d completed with result %d, want 1", c.ID, c.Result)
+		}
+	}
 }
 
 // TestSerialGoQueue checks serial reads and writes with queued operations.

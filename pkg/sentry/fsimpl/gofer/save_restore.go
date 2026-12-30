@@ -27,14 +27,15 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
-	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
+	"gvisor.dev/gvisor/pkg/lisafs"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
 )
@@ -91,7 +92,7 @@ func (fs *filesystem) PrepareSave(ctx context.Context, opts vfs.PrepareSaveOptio
 	// Purge cached dentries, which may not be reopenable after restore due to
 	// permission changes.
 	fs.renameMu.Lock()
-	fs.evictAllCachedDentriesLocked(ctx)
+	fs.evictAllCachedDentriesLocked(ctx, false /* keepRenameMu */)
 	fs.renameMu.Unlock()
 	fs.savedDentryRW = make(map[*dentry]savedDentryRW)
 
@@ -259,6 +260,25 @@ func (d *dentry) prepareSaveRecursive(ctx context.Context, opts vfs.PrepareSaveO
 			write: d.inode.isWriteHandleOk(),
 		}
 	}
+	if hbep, ok := d.inode.endpoint.(transport.HostBoundEndpoint); ok && hbep.HasBoundSocketFD() {
+		if !d.inode.cachedMetadataAuthoritative() {
+			// The host file may have another mode or owner. Need to update.
+			if err := d.inode.updateMetadata(ctx); err != nil {
+				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: cannot stat sandbox-bound host socket file: %w", genericDebugPathname(d.inode.fs, d), err)
+			}
+			if nlink := d.inode.nlink.Load(); nlink > 1 {
+				return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets with %d hard links can't be saved", genericDebugPathname(d.inode.fs, d), nlink)
+			}
+		}
+		// Restore binds one path only.
+		if _, ok := d.inode.fs.savedHostBoundSockets[d.inode]; ok {
+			return fmt.Errorf("gofer.dentry(%q).prepareSaveRecursive: host-bound sockets reachable at several paths can't be saved", genericDebugPathname(d.inode.fs, d))
+		}
+		if d.inode.fs.savedHostBoundSockets == nil {
+			d.inode.fs.savedHostBoundSockets = make(map[*inode]struct{})
+		}
+		d.inode.fs.savedHostBoundSockets[d.inode] = struct{}{}
+	}
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
 	for childName, child := range d.children {
@@ -292,6 +312,7 @@ func (fs *filesystem) BeforeResume(ctx context.Context) {
 	}
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedHostBoundSockets = nil
 }
 
 // afterLoad is invoked by stateify.
@@ -336,6 +357,11 @@ func (d *dentry) loadParent(_ goContext.Context, parent *dentry) {
 // CompleteRestore implements
 // vfs.FilesystemImplSaveRestoreExtension.CompleteRestore.
 func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRestoreOptions) error {
+	fs.renameMu.Lock()
+	defer fs.renameMu.Unlock()
+	if fs.opts.directfs.enabled && procSelfFD < 0 {
+		return fmt.Errorf("directfs requires SetProcSelfFD()")
+	}
 	fdmap := vfs.RestoreFilesystemFDMapFromContext(ctx)
 	if fdmap == nil {
 		return fmt.Errorf("no server FD map available")
@@ -355,7 +381,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	}
 
 	// Restore remaining dentries.
-	if err := fs.restoreDescendants(ctx, &opts); err != nil {
+	if err := fs.restoreDescendants(ctx, &opts); err != nil { // +checklocksforce: fs.renameMu is locked.
 		return err
 	}
 
@@ -363,7 +389,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	filesToDelete := make(map[*dentry]string)
 	dirsToDelete := make(map[*dentry]string)
 	for d := range fs.savedDeletedOpenDentries {
-		if err := d.restoreDeleted(ctx, &opts, filesToDelete, dirsToDelete); err != nil {
+		if err := d.restoreDeleted(ctx, &opts, filesToDelete, dirsToDelete); err != nil { // +checklocksforce: fs.renameMu is locked; d belongs to fs.
 			return err
 		}
 	}
@@ -425,6 +451,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	// Discard state only required during restore.
 	fs.savedDeletedOpenDentries = nil
 	fs.savedDentryRW = nil
+	fs.savedHostBoundSockets = nil
 
 	return nil
 }
@@ -433,12 +460,14 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 // parent, opts.Parallelism at once.
 //
 // Preconditions: fs.root has been restored.
+//
+// +checklocksread:fs.renameMu
 func (fs *filesystem) restoreDescendants(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
 	if opts.Parallelism <= 1 {
-		return fs.root.restoreDescendantsRecursive(ctx, opts)
+		return fs.root.restoreDescendantsRecursive(ctx, opts) // +checklocksforce: fs.root belongs to fs.
 	}
 	return restoreTree(fs.root, opts.Parallelism, (*dentry).restorableChildren, func(d *dentry) error {
-		return d.restoreFile(ctx, opts)
+		return d.restoreFile(ctx, opts) // +checklocksforce: fs.renameMu is locked for the whole restore; d belongs to fs.
 	}, func(d *dentry) string {
 		return genericDebugPathname(fs, d)
 	})
@@ -522,7 +551,118 @@ func restoreTree[N any](root N, parallelism int, children func(N) []N, restore f
 	}).err
 }
 
+// validateRestoredFileType returns an error if the remote file with the given
+// mode and device number cannot be the file that i represented at checkpoint
+// time. The remote filesystem may have changed between checkpoint and restore,
+// so restore must not back i with a file of an unsupported or different type,
+// or with a different device.
+func (i *inode) validateRestoredFileType(mode, rdevMajor, rdevMinor uint32, d *dentry) error {
+	if err := checkSupportedFileType(mode); err != nil {
+		return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: file type validation failed: unsupported file type %#o", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, mode&linux.S_IFMT)}
+	}
+	if got, want := mode&linux.S_IFMT, i.fileType(); got != want {
+		return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: file type validation failed: file type changed from %#o to %#o", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, want, got)}
+	}
+	if i.fileType() == linux.S_IFCHR && (rdevMajor != i.rdevMajor || rdevMinor != i.rdevMinor) {
+		return vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).restoreFile: device number validation failed: device number changed from %d:%d to %d:%d", genericDebugPathname(i.fs, d), i.fs.iopts.UniqueID, i.rdevMajor, i.rdevMinor, rdevMajor, rdevMinor)}
+	}
+	return nil
+}
+
+// rebindHostSocket binds a new host socket at the path of `d` and gives it to
+// the endpoint of `d`.
+// Clobbers this path if there is already a socket here with the UID of `d`,
+// no other hard link and no ACL.
+// `dirFD` is the control FD of the parent of `d`.
+// Returns the inode of the new socket file.
+//
+// Precondition: `d.inode` is in `fs.savedHostBoundSockets`.
+//
+// +checklocksread:d.inode.fs.renameMu
+func (d *dentry) rebindHostSocket(ctx context.Context, dirFD lisafs.ClientFD) (lisafs.Inode, error) {
+	fs := d.inode.fs
+	bep := d.inode.boundEndpoint()
+	ep, isEndpoint := bep.(transport.Endpoint)
+	hbep, isHostBound := bep.(transport.HostBoundEndpoint)
+	if !isEndpoint || !isHostBound || !d.inode.isSocket() {
+		return lisafs.Inode{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: not a host-bound socket", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	}
+	mode := linux.FileMode(d.inode.mode.Load())
+	uid := lisafs.UID(d.inode.uid.Load())
+	gid := lisafs.GID(d.inode.gid.Load())
+	name := d.name
+	// Bind first.
+	// If we get an error other than `EADDRINUSE`, abort restore with the host file unchanged.
+	childInode, boundSocketFD, err := dirFD.BindAt(ctx, ep.Type(), name, mode, uid, gid)
+	if linuxerr.Equals(linuxerr.EADDRINUSE, err) {
+		stat, statErr := d.statReplaceableHostSocket(ctx, dirFD)
+		if statErr != nil {
+			return lisafs.Inode{}, statErr
+		}
+		if !d.inode.cachedMetadataAuthoritative() {
+			mode = linux.FileMode(stat.Mode)
+			gid = lisafs.GID(stat.GID)
+		}
+		log.Infof("Replacing host socket file %q in mount %q", genericDebugPathname(fs, d), fs.iopts.UniqueID)
+		if err := dirFD.UnlinkAt(ctx, name, 0 /* flags */); err != nil && !linuxerr.Equals(linuxerr.ENOENT, err) {
+			return lisafs.Inode{}, fmt.Errorf("cannot unlink host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+		}
+		childInode, boundSocketFD, err = dirFD.BindAt(ctx, ep.Type(), name, mode, uid, gid)
+	}
+	if err != nil {
+		return lisafs.Inode{}, fmt.Errorf("cannot bind host socket %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+	}
+	if err := hbep.RestoreBoundSocketFD(ctx, boundSocketFD); err != nil {
+		fs.client.CloseFD(ctx, childInode.ControlFD, false /* flush */)
+		if err := dirFD.UnlinkAt(ctx, name, 0 /* flags */); err != nil {
+			log.Warningf("cannot unlink new host socket file %q in mount %q: %v", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+		}
+		return lisafs.Inode{}, fmt.Errorf("cannot restore host socket %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, err)
+	}
+	return childInode, nil
+}
+
+// statReplaceableHostSocket returns the stat of the file `d.name` in `dirFD`.
+// Fails unless restore can replace this file with the socket of `d`.
+//
+// +checklocksread:d.inode.fs.renameMu
+func (d *dentry) statReplaceableHostSocket(ctx context.Context, dirFD lisafs.ClientFD) (lisafs.Statx, error) {
+	fs := d.inode.fs
+	uid := lisafs.UID(d.inode.uid.Load())
+	oldInode, walkErr := dirFD.Walk(ctx, d.name)
+	if walkErr != nil {
+		return lisafs.Statx{}, fmt.Errorf("cannot walk to host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, walkErr)
+	}
+	oldFD := fs.client.NewFD(oldInode.ControlFD)
+	defer oldFD.Close(ctx, false /* flush */)
+	stat := oldInode.Stat
+	const statMask = linux.STATX_TYPE | linux.STATX_MODE | linux.STATX_NLINK | linux.STATX_UID | linux.STATX_GID
+	if stat.Mask&statMask != statMask {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: file metadata not available", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	}
+	if err := d.inode.validateRestoredFileType(uint32(stat.Mode), stat.RdevMajor, stat.RdevMinor, d); err != nil {
+		return lisafs.Statx{}, err
+	}
+	if stat.Nlink > 1 {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: host socket file has %d hard links", genericDebugPathname(fs, d), fs.iopts.UniqueID, stat.Nlink)}
+	}
+	// Best-effort UID matching.
+	if hostUID := lisafs.UID(stat.UID); hostUID != uid {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: owner validation failed: UID changed from %d to %d", genericDebugPathname(fs, d), fs.iopts.UniqueID, uid, hostUID)}
+	}
+	// We do not copy ACLs to the new socket file.
+	// `EOPNOTSUPP` means no ACL support only when it comes from the host filesystem.
+	if _, aclErr := oldFD.GetXattr(ctx, linux.XATTR_NAME_POSIX_ACL_ACCESS, 0 /* size */); aclErr == nil {
+		return lisafs.Statx{}, vfs.ErrCorruption{Err: fmt.Errorf("gofer.dentry(%q in mount %q).rebindHostSocket: host socket file has an ACL (remove the ACL)", genericDebugPathname(fs, d), fs.iopts.UniqueID)}
+	} else if !fs.client.IsSupported(lisafs.FGetXattr) || (!linuxerr.Equals(linuxerr.ENODATA, aclErr) && !linuxerr.Equals(linuxerr.EOPNOTSUPP, aclErr)) {
+		return lisafs.Statx{}, fmt.Errorf("cannot read ACL of host socket file %q in mount %q: %w", genericDebugPathname(fs, d), fs.iopts.UniqueID, aclErr)
+	}
+	return stat, nil
+}
+
 // Preconditions: d is not synthetic.
+//
+// +checklocksread:d.inode.fs.renameMu
 func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.CompleteRestoreOptions) error {
 	d.childrenMu.Lock()
 	defer d.childrenMu.Unlock()
@@ -533,10 +673,10 @@ func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.Comp
 		if child.inode.isSynthetic() {
 			continue
 		}
-		if err := child.restoreFile(ctx, opts); err != nil {
+		if err := child.restoreFile(ctx, opts); err != nil { // +checklocksforce: child shares fs.
 			return err
 		}
-		if err := child.restoreDescendantsRecursive(ctx, opts); err != nil {
+		if err := child.restoreDescendantsRecursive(ctx, opts); err != nil { // +checklocksforce: child shares fs.
 			return err
 		}
 	}
@@ -548,11 +688,13 @@ func (d *dentry) restoreDescendantsRecursive(ctx context.Context, opts *vfs.Comp
 // Preconditions:
 //   - d.isRegularFile() || d.isDir()
 //   - d.savedDeletedData != nil iff d.isRegularFile()
+//
+// +checklocks:d.inode.fs.renameMu
 func (d *dentry) restoreDeleted(ctx context.Context, opts *vfs.CompleteRestoreOptions, filesToDelete, dirsToDelete map[*dentry]string) error {
 	parent := d.parent.Load()
 	if _, ok := d.inode.fs.savedDeletedOpenDentries[parent]; ok {
 		// Recursively restore the parent first if the parent is also deleted.
-		if err := parent.restoreDeleted(ctx, opts, filesToDelete, dirsToDelete); err != nil {
+		if err := parent.restoreDeleted(ctx, opts, filesToDelete, dirsToDelete); err != nil { // +checklocksforce: parent shares fs.
 			return err
 		}
 	}
@@ -572,6 +714,7 @@ func randomNameForDeleted(name string) string {
 	return fmt.Sprintf("%s.tmp-gvisor-restore-%s", name, hex.EncodeToString(randBuf[:]))
 }
 
+// +checklocks:d.inode.fs.renameMu
 func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.CompleteRestoreOptions, dirsToDelete map[*dentry]string) error {
 	// Recreate the directory on the host filesystem. This will be deleted later.
 	parent := d.parent.Load()
@@ -579,10 +722,8 @@ func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.Complete
 	if linuxerr.Equals(linuxerr.EEXIST, err) {
 		// Change d.name for the remainder of this function.
 		origName := d.name
-		d.name = randomNameForDeleted(d.name)
-		defer func() {
-			d.name = origName
-		}()
+		genericSetParentAndName(d.inode.fs, d, parent, randomNameForDeleted(origName))
+		defer genericSetParentAndName(d.inode.fs, d, parent, origName)
 		log.Warningf("Deleted directory %q was replaced with a new directory at the same path, using new name %q", genericDebugPathname(d.inode.fs, d), d.name)
 		_, err = parent.mkdir(ctx, d.name, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()), false /* createDentry */)
 	}
@@ -603,6 +744,7 @@ func (d *dentry) restoreDeletedDirectory(ctx context.Context, opts *vfs.Complete
 	return nil
 }
 
+// +checklocks:d.inode.fs.renameMu
 func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.CompleteRestoreOptions, filesToDelete map[*dentry]string) error {
 	// Recreate the file on the host filesystem (this is temporary).
 	parent := d.parent.Load()
@@ -610,10 +752,8 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 	if linuxerr.Equals(linuxerr.EEXIST, err) {
 		// Change d.name for the remainder of this function.
 		origName := d.name
-		d.name = randomNameForDeleted(d.name)
-		defer func() {
-			d.name = origName
-		}()
+		genericSetParentAndName(d.inode.fs, d, parent, randomNameForDeleted(origName))
+		defer genericSetParentAndName(d.inode.fs, d, parent, origName)
 		log.Warningf("Deleted file %q was replaced with a new file at the same path, using new name %q", genericDebugPathname(d.inode.fs, d), d.name)
 		_, h, err = parent.openCreate(ctx, d.name, linux.O_WRONLY, linux.FileMode(d.inode.mode.Load()), auth.KUID(d.inode.uid.Load()), auth.KGID(d.inode.gid.Load()), false /* createDentry */)
 	}
@@ -622,8 +762,9 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 	}
 	defer h.close(ctx)
 	// In case of errors, clean up the recreated file.
+	name := d.name
 	unlinkCU := cleanup.Make(func() {
-		if err := parent.inode.unlink(ctx, d.name, 0 /* flags */); err != nil {
+		if err := parent.inode.unlink(ctx, name, 0 /* flags */); err != nil {
 			log.Warningf("failed to clean up recreated deleted file %q: %v", genericDebugPathname(d.inode.fs, d), err)
 		}
 	})
@@ -646,7 +787,7 @@ func (d *dentry) restoreDeletedRegularFile(ctx context.Context, opts *vfs.Comple
 	}
 	// We will delete the file later.
 	unlinkCU.Release()
-	filesToDelete[d] = d.name
+	filesToDelete[d] = name
 	delete(d.inode.fs.savedDeletedOpenDentries, d)
 	return nil
 }
@@ -660,12 +801,11 @@ func (fd *specialFileFD) completeRestore(ctx context.Context) error {
 	fd.handle = h
 	fd.mmapFile.SetFD(int(h.fd))
 
-	ftype := d.inode.fileType()
-	fd.haveQueue = (ftype == linux.S_IFIFO || ftype == linux.S_IFSOCK) && fd.handle.fd >= 0
-	if fd.haveQueue {
-		if err := fdnotifier.AddFD(fd.handle.fd, &fd.queue); err != nil {
-			return fmt.Errorf("failed to add FD to fdnotified for %q: %w", genericDebugPathname(d.inode.fs, d), err)
-		}
+	if h.fd < 0 && !fd.queue.IsEmpty() {
+		return fmt.Errorf("cannot restore waiters for %q: gofer did not donate a host file descriptor", genericDebugPathname(d.inode.fs, d))
+	}
+	if err := fd.initWaitQueue(d.inode.fileType()); err != nil {
+		return fmt.Errorf("restoring wait queue for %q: %w", genericDebugPathname(d.inode.fs, d), err)
 	}
 
 	return nil

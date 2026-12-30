@@ -16,10 +16,12 @@ package proc
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"math"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -196,6 +198,32 @@ func TestSyntheticMountpointCreation(t *testing.T) {
 	}
 	if err := s.VFS.MkdirAt(s.Ctx, s.Creds, s.PathOpAtRoot("/proc/ordinary"), &vfs.MkdirOptions{Mode: 0755}); !linuxerr.Equals(linuxerr.ENOENT, err) {
 		t.Errorf("MkdirAt(/proc/ordinary): got %v, want ENOENT", err)
+	}
+}
+
+func TestSyntheticTaskMountpointCreation(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	k := kernel.KernelFromContext(s.Ctx)
+	tg := k.NewThreadGroup(k.RootPIDNamespace(), kernel.NewSignalHandlers(), linux.SIGCHLD, k.GlobalInit().Limits())
+	task, err := testutil.CreateTask(s.Ctx, "mountpoint", tg, s.MntNs, s.Root, s.Root)
+	if err != nil {
+		t.Fatalf("CreateTask: %v", err)
+	}
+	pid := k.RootPIDNamespace().IDOfTask(task)
+	withoutOverride := s.Creds.Fork()
+	withoutOverride.EffectiveCaps &^= auth.CapabilitySetOf(linux.CAP_DAC_OVERRIDE)
+	for _, parent := range []string{fmt.Sprintf("/proc/%d", pid), fmt.Sprintf("/proc/%d/task/%d", pid, pid)} {
+		name := parent + "/mountpoint"
+		if err := s.VFS.MakeSyntheticMountpoint(s.Ctx, name, s.Root, withoutOverride); !errors.Is(err, linuxerr.EACCES) {
+			t.Errorf("MakeSyntheticMountpoint(%q) without CAP_DAC_OVERRIDE: got %v, want EACCES", name, err)
+		}
+		if err := s.VFS.MakeSyntheticMountpoint(s.Ctx, name, s.Root, s.Creds); err != nil {
+			t.Fatalf("MakeSyntheticMountpoint(%q): %v", name, err)
+		}
+		d := s.GetDentryOrDie(s.PathOpAtRoot(name))
+		d.DecRef(s.Ctx)
 	}
 }
 
@@ -862,6 +890,35 @@ func TestSysNetIPv4FileModes(t *testing.T) {
 	}
 }
 
+func TestSysFsAIO(t *testing.T) {
+	s := setup(t)
+	defer s.Destroy()
+
+	for _, tc := range []struct {
+		path string
+		want string
+	}{
+		{path: "/proc/sys/fs/aio-max-nr", want: "65536\n"},
+		{path: "/proc/sys/fs/aio-nr", want: "0\n"},
+	} {
+		fd, err := s.VFS.OpenAt(s.Ctx, s.Creds, s.PathOpAtRoot(tc.path), &vfs.OpenOptions{})
+		if err != nil {
+			t.Errorf("OpenAt(%q) failed: %v", tc.path, err)
+			continue
+		}
+		buf := make([]byte, 64)
+		n, err := fd.Read(s.Ctx, usermem.BytesIOSequence(buf), vfs.ReadOptions{})
+		fd.DecRef(s.Ctx)
+		if err != nil && err != io.EOF {
+			t.Errorf("Read(%q) failed: %v", tc.path, err)
+			continue
+		}
+		if got := string(buf[:n]); got != tc.want {
+			t.Errorf("%s = %q, want %q", tc.path, got, tc.want)
+		}
+	}
+}
+
 // TestCPUInfo checks that /proc/cpuinfo is generated from the kernel state and
 // reports the CPU frequency recorded at mount.
 func TestCPUInfo(t *testing.T) {
@@ -888,5 +945,39 @@ func TestCPUInfo(t *testing.T) {
 	}
 	if !strings.Contains(strings.ToLower(out), "bogomips\t: 1234.50\n") {
 		t.Errorf("/proc/cpuinfo does not report the recorded frequency:\n%s", out)
+	}
+}
+
+func TestWriteSentryMeminfo(t *testing.T) {
+	var base runtime.MemStats
+	base.PauseNs[0] = 11111
+	base.PauseNs[255] = 99999
+
+	for _, tc := range []struct {
+		name      string
+		numGC     uint32
+		fraction  float64
+		wantPause uint64
+		wantPPM   uint64
+	}{
+		{"no_gc", 0, 0, 0, 0},
+		{"first_gc", 1, 0.0123456, 11111, 12346},
+		{"ring_end", 256, 0.0123454, 99999, 12345},
+		{"ring_wrap", 257, 0.0123456, 11111, 12346},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := base
+			m.NumGC = tc.numGC
+			m.GCCPUFraction = tc.fraction
+			var buf bytes.Buffer
+			writeSentryMeminfo(&buf, &m)
+			got := buf.String()
+			if want := fmt.Sprintf("LastPauseNs:    %12d ns\n", tc.wantPause); !strings.Contains(got, want) {
+				t.Errorf("writeSentryMeminfo() missing %q in:\n%s", want, got)
+			}
+			if want := fmt.Sprintf("GCCPUPPM:       %12d ppm\n", tc.wantPPM); !strings.Contains(got, want) {
+				t.Errorf("writeSentryMeminfo() missing %q in:\n%s", want, got)
+			}
+		})
 	}
 }

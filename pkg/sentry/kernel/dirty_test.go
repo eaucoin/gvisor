@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -76,13 +77,13 @@ func (s *testDirtySource) Harvest(context.Context) error {
 func dirtyTestKernel(t *testing.T, ctx context.Context, verify bool) (*Kernel, *testDirtySource, memmap.FileRange) {
 	t.Helper()
 	mf := pgalloc.MemoryFileFromContext(ctx)
-	fr, err := mf.Allocate(16*hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	fr, err := mf.Allocate(16*checkpointimage.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
 	t.Cleanup(func() { mf.DecRef(fr) })
 	for i := uint64(0); i < 16; i++ {
-		pwrite(t, mf, fr.Start+i*hostarch.PageSize, byte(i+1))
+		pwrite(t, mf, fr.Start+i*checkpointimage.PageSize, byte(i+1))
 	}
 	k := &Kernel{mf: mf}
 	src := &testDirtySource{mf: mf}
@@ -117,9 +118,9 @@ func save(t *testing.T, ctx context.Context, k *Kernel, saveErr error) (*DirtyEp
 // pages returns the pages of fr in s, as indices into fr.
 func pages(s *pgalloc.DirtySet, fr memmap.FileRange) []uint64 {
 	var ps []uint64
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		if s.Contains(off) {
-			ps = append(ps, (off-fr.Start)/hostarch.PageSize)
+			ps = append(ps, (off-fr.Start)/checkpointimage.PageSize)
 		}
 	}
 	return ps
@@ -132,8 +133,8 @@ func TestDirtyEpoch(t *testing.T) {
 
 	// Sources are harvested before the dirty sets are swapped, so their
 	// writes are in the epoch that ends, and armed after.
-	src.writes = []memmap.FileRange{{fr.Start + 2*hostarch.PageSize, fr.Start + 4*hostarch.PageSize}}
-	k.mf.MarkDirty(memmap.FileRange{fr.Start + 9*hostarch.PageSize, fr.Start + 10*hostarch.PageSize})
+	src.writes = []memmap.FileRange{{fr.Start + 2*checkpointimage.PageSize, fr.Start + 4*checkpointimage.PageSize}}
+	k.mf.MarkDirty(memmap.FileRange{fr.Start + 9*checkpointimage.PageSize, fr.Start + 10*checkpointimage.PageSize})
 	e, err := k.DirtyEpoch(ctx, false /* paused */)
 	if err != nil {
 		t.Fatalf("DirtyEpoch: %v", err)
@@ -147,7 +148,7 @@ func TestDirtyEpoch(t *testing.T) {
 
 	// A failed arming returns the pages to the dirty sets.
 	src.armErr = errors.New("arming failed")
-	k.mf.MarkDirty(memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize})
+	k.mf.MarkDirty(memmap.FileRange{fr.Start, fr.Start + checkpointimage.PageSize})
 	if _, err := k.DirtyEpoch(ctx, false /* paused */); err == nil {
 		t.Fatalf("DirtyEpoch succeeded with a failing source")
 	}
@@ -166,12 +167,12 @@ func TestDirtyEpoch(t *testing.T) {
 func TestDirtySaveFailureKeepsDirtyPages(t *testing.T) {
 	ctx := contexttest.Context(t)
 	k, src, fr := dirtyTestKernel(t, ctx, false)
-	src.writes = []memmap.FileRange{{fr.Start + 5*hostarch.PageSize, fr.Start + 6*hostarch.PageSize}}
+	src.writes = []memmap.FileRange{{fr.Start + 5*checkpointimage.PageSize, fr.Start + 6*checkpointimage.PageSize}}
 	saveErr := errors.New("disk full")
 	if _, err := save(t, ctx, k, saveErr); err != saveErr {
 		t.Fatalf("failed save returned %v, want %v", err, saveErr)
 	}
-	src.writes = []memmap.FileRange{{fr.Start + 7*hostarch.PageSize, fr.Start + 8*hostarch.PageSize}}
+	src.writes = []memmap.FileRange{{fr.Start + 7*checkpointimage.PageSize, fr.Start + 8*checkpointimage.PageSize}}
 	e, err := save(t, ctx, k, nil)
 	if err != nil {
 		t.Fatalf("save: %v", err)
@@ -186,15 +187,15 @@ func TestDirtyVerification(t *testing.T) {
 	k, src, fr := dirtyTestKernel(t, ctx, true)
 
 	// Writes reported by a source are not escapes.
-	pwrite(t, k.mf, fr.Start+3*hostarch.PageSize, 0xff)
-	src.writes = []memmap.FileRange{{fr.Start + 3*hostarch.PageSize, fr.Start + 4*hostarch.PageSize}}
+	pwrite(t, k.mf, fr.Start+3*checkpointimage.PageSize, 0xff)
+	src.writes = []memmap.FileRange{{fr.Start + 3*checkpointimage.PageSize, fr.Start + 4*checkpointimage.PageSize}}
 	if _, err := save(t, ctx, k, nil); err != nil {
 		t.Fatalf("save with every write reported: %v", err)
 	}
 
 	// A write no source reports fails the save, and is counted.
 	escapes := dirtyEscapes.Value()
-	pwrite(t, k.mf, fr.Start+6*hostarch.PageSize, 0xff)
+	pwrite(t, k.mf, fr.Start+6*checkpointimage.PageSize, 0xff)
 	_, err := save(t, ctx, k, nil)
 	if !errors.Is(err, ErrDirtyTrackingEscapes) || !strings.Contains(err.Error(), "1 pages changed without being reported dirty") {
 		t.Fatalf("save with an unreported write: got %v, want an escape", err)
@@ -223,7 +224,7 @@ func TestDirtyVerificationNegativeControls(t *testing.T) {
 			name: "mapinternal",
 			path: pgalloc.DirtyMarkMapInternal,
 			write: func(t *testing.T, mf *pgalloc.MemoryFile, fr memmap.FileRange) {
-				ims, err := mf.MapInternal(memmap.FileRange{fr.Start + 2*hostarch.PageSize, fr.Start + 4*hostarch.PageSize}, hostarch.Write)
+				ims, err := mf.MapInternal(memmap.FileRange{fr.Start + 2*checkpointimage.PageSize, fr.Start + 4*checkpointimage.PageSize}, hostarch.Write)
 				if err != nil {
 					t.Fatalf("MapInternal: %v", err)
 				}
@@ -236,7 +237,7 @@ func TestDirtyVerificationNegativeControls(t *testing.T) {
 			name: "decommit",
 			path: pgalloc.DirtyMarkDecommit,
 			write: func(t *testing.T, mf *pgalloc.MemoryFile, fr memmap.FileRange) {
-				mf.Decommit(memmap.FileRange{fr.Start + 8*hostarch.PageSize, fr.Start + 10*hostarch.PageSize})
+				mf.Decommit(memmap.FileRange{fr.Start + 8*checkpointimage.PageSize, fr.Start + 10*checkpointimage.PageSize})
 			},
 		},
 	} {

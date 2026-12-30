@@ -26,8 +26,10 @@ import (
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
 	"gvisor.dev/gvisor/pkg/refs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // DefaultMountMax is the default maximum number of mounts allowed.
@@ -41,8 +43,9 @@ const (
 	sysFsName       = "sysfs"
 )
 
-// mountLockFlags records which of a Mount's flags a remount may not clear. It
-// is analogous to the MNT_LOCK_* flags in Linux.
+// mountLockFlags records which of a Mount's flags a remount or
+// mount_setattr(2) may not clear. It is analogous to the MNT_LOCK_* flags in
+// Linux.
 //
 // +stateify savable
 type mountLockFlags struct {
@@ -57,6 +60,9 @@ type mountLockFlags struct {
 
 	// noSUID is analogous to MNT_LOCK_NOSUID.
 	noSUID bool
+
+	// atime is analogous to MNT_LOCK_ATIME: the atime mode may not change.
+	atime bool
 }
 
 // A Mount is a replacement of a Dentry (Mount.key.point) from one Filesystem
@@ -116,6 +122,10 @@ type Mount struct {
 	// isShared indicates this mount has the MS_SHARED propagation type.
 	isShared bool
 
+	// isUnbindable indicates this mount has the MS_UNBINDABLE propagation type.
+	// isUnbindable is protected by VirtualFilesystem.mountMu.
+	isUnbindable bool
+
 	// sharedEntry is an entry in a circular list (ring) of mounts in a shared
 	// peer group.
 	sharedEntry mountEntry
@@ -142,8 +152,15 @@ type Mount struct {
 	// namespace. It is analogous to MNT_LOCKED in Linux.
 	locked bool
 
-	// lockedFlags contains the flags that RemountAt may not clear. lockedFlags
-	// is protected by VirtualFilesystem.mountMu.
+	// internal is MountOptions.Internal at creation. internal is immutable.
+	internal bool
+
+	// landlockUnnameable is MountOptions.LandlockUnnameable at creation.
+	// landlockUnnameable is immutable.
+	landlockUnnameable bool
+
+	// lockedFlags contains the flags that RemountAt and SetMountAttrAt may not
+	// clear. lockedFlags is protected by VirtualFilesystem.mountMu.
 	lockedFlags mountLockFlags
 
 	// The lower 63 bits of writers is the number of calls to
@@ -151,6 +168,19 @@ type Mount struct {
 	// Mount.EndWrite(). The MSB of writers is set if MS_RDONLY is in effect.
 	// writers is accessed using atomic memory operations.
 	writers atomicbitops.Int64
+
+	// readOnlySeq prevents a write operation from failing with EROFS when
+	// SetMountAttrAt makes the mount read-only and then undoes that change.
+	//
+	// SetMountAttrAt can make the mount read-only (set the MSB of writers)
+	// before it has checked all the mounts that it changes. It enters a
+	// writer critical section of readOnlySeq before it makes the mount
+	// read-only, and leaves it only after it has kept or undone the change. A
+	// write operation that finds the mount read-only waits until no writer
+	// critical section is in progress, then checks writers again. Write
+	// operations on a writable mount do not use readOnlySeq. Writer critical
+	// sections are serialized by VirtualFilesystem.mountMu.
+	readOnlySeq sync.SeqCount `state:"nosave"`
 }
 
 func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *MountNamespace, opts *MountOptions) *Mount {
@@ -162,8 +192,11 @@ func newMount(vfs *VirtualFilesystem, fs *Filesystem, root *Dentry, mntns *Mount
 		root:     root,
 		ns:       mntns,
 		locked:   opts.Locked,
+		internal: opts.Internal,
 		isShared: false,
 		refs:     atomicbitops.FromInt64(1),
+
+		landlockUnnameable: opts.LandlockUnnameable,
 	}
 	if opts.ReadOnly {
 		mnt.setReadOnlyLocked(true)
@@ -280,6 +313,15 @@ func (vfs *VirtualFilesystem) validInMountNS(ctx context.Context, mnt *Mount) bo
 		return mnt.ns == mntns && !mnt.umounted
 	}
 	return false
+}
+
+// validInMountNSOrAnonRoot returns true if mnt is valid in the current mount
+// namespace or is the root of an anonymous mount namespace, such as one that
+// open_tree(2) or fsmount(2) creates.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) validInMountNSOrAnonRoot(ctx context.Context, mnt *Mount) bool {
+	return vfs.validInMountNS(ctx, mnt) || (!mnt.umounted && mnt.ns != nil && mnt.ns.anon && mnt == mnt.ns.root)
 }
 
 // NewFilesystem creates a new filesystem object not yet associated with any
@@ -415,7 +457,8 @@ func (vfs *VirtualFilesystem) attachTreeLocked(ctx context.Context, mnt *Mount, 
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) lockMountTree(mnt *Mount) {
 	for _, m := range mnt.submountsLocked() {
-		// TODO(b/315839347): Add equivalents for MNT_LOCK_ATIME.
+		// TODO(b/315839347): RemountAt does not check lockedFlags.atime.
+		m.lockedFlags.atime = true
 		m.lockedFlags.readOnly = m.lockedFlags.readOnly || m.ReadOnlyLocked()
 		m.lockedFlags.noExec = m.lockedFlags.noExec || m.flags.NoExec
 		m.lockedFlags.noDev = m.lockedFlags.noDev || m.flags.NoDev
@@ -438,17 +481,36 @@ func (vfs *VirtualFilesystem) mountHasLockedChildren(mnt *Mount, vd VirtualDentr
 	return false
 }
 
+// treeContainsUnbindable returns true if mnt or any of its descendants is
+// unbindable.
+//
+// +checklocks:vfs.mountMu
+func (vfs *VirtualFilesystem) treeContainsUnbindable(mnt *Mount) bool {
+	if mnt.isUnbindable {
+		return true
+	}
+	for c := range mnt.children {
+		if vfs.treeContainsUnbindable(c) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckClonePrivateMount returns a non-nil error if a private mount without
 // submounts cannot be cloned from vd, as Linux's clone_private_mount() checks:
-// vd's mount must be in the caller's mount namespace or be the root of an
-// anonymous mount namespace, creds must hold CAP_SYS_ADMIN in the user
-// namespace owning vd's mount namespace, and no locked mount can be mounted at
-// or below vd.
+// vd's mount must not be unbindable, it must be in the caller's mount
+// namespace or be the root of an anonymous mount namespace, creds must hold
+// CAP_SYS_ADMIN in the user namespace owning vd's mount namespace, and no
+// locked mount can be mounted at or below vd.
 func (vfs *VirtualFilesystem) CheckClonePrivateMount(ctx context.Context, creds *auth.Credentials, vd VirtualDentry) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
 	mnt := vd.mount
-	if !vfs.validInMountNS(ctx, mnt) && (mnt.umounted || mnt.ns == nil || !mnt.ns.anon || mnt != mnt.ns.root) {
+	if mnt.isUnbindable {
+		return linuxerr.EINVAL
+	}
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
 		return linuxerr.EINVAL
 	}
 	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, mnt.ns.Owner) {
@@ -492,15 +554,32 @@ func (vfs *VirtualFilesystem) ConnectMountAt(ctx context.Context, creds *auth.Cr
 // MoveMountAt connects source's mount at the path represented by target, possibly first disconnecting source's mnt.
 // The target's mountpoint may or may not be connected.
 // The path lookups for source and target checks traversal permissions against creds.
+// MoveMountAt looks up target before source, as Linux does, so that an error
+// from target's lookup comes first. If creds has a Landlock domain,
+// MoveMountAt returns EPERM once both paths resolve.
 //
 // Roughly analogous to Linux fs/namespace.c:do_move_mount().
 func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Credentials, taskMountNs *MountNamespace, source *PathOperation, target *PathOperation) error {
+	// Lookup the target path
+	targetVd, err := vfs.GetDentryAt(ctx, creds, target, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	targetCleanup := cleanup.Make(func() {
+		targetVd.DecRef(ctx)
+	})
+	defer targetCleanup.Clean()
+
 	// Lookup the source path
 	sourceVd, err := vfs.GetDentryAt(ctx, creds, source, &GetDentryOptions{})
 	if err != nil {
 		return err
 	}
 	defer sourceVd.DecRef(ctx)
+
+	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+		return err
+	}
 
 	// The source path must be the root of its mount.
 	sourceMnt := sourceVd.mount
@@ -518,16 +597,6 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 	if err != nil {
 		return err
 	}
-
-	// Lookup the target path
-	targetVd, err := vfs.GetDentryAt(ctx, creds, target, &GetDentryOptions{})
-	if err != nil {
-		return err
-	}
-	targetCleanup := cleanup.Make(func() {
-		targetVd.DecRef(ctx)
-	})
-	defer targetCleanup.Clean()
 
 	// Fetch target stat info
 	targetStat, err := vfs.StatAt(ctx, creds, &PathOperation{
@@ -592,6 +661,10 @@ func (vfs *VirtualFilesystem) MoveMountAt(ctx context.Context, creds *auth.Crede
 				return linuxerr.EINVAL
 			}
 		}
+	}
+
+	if mp.mount.isShared && vfs.treeContainsUnbindable(sourceMnt) {
+		return linuxerr.EINVAL
 	}
 
 	// Verify that source is not an ancestor of destination
@@ -673,6 +746,13 @@ func (vfs *VirtualFilesystem) cloneMount(mnt *Mount, root *Dentry, mopts *MountO
 			ReadOnly: mnt.ReadOnlyLocked(),
 		}
 	}
+	if opts.Internal || opts.LandlockUnnameable {
+		// Clones of a mount are never internal or LandlockUnnameable.
+		o := *opts
+		o.Internal = false
+		o.LandlockUnnameable = false
+		opts = &o
+	}
 	clone := vfs.NewDisconnectedMount(mnt.fs, root, opts)
 	if cloneType&(makeFollowerClone|makePrivateClone|sharedToFollowerClone) != 0 {
 		clone.groupID = 0
@@ -686,6 +766,7 @@ func (vfs *VirtualFilesystem) cloneMount(mnt *Mount, root *Dentry, mopts *MountO
 		}
 	}
 	clone.isShared = mnt.isShared
+	clone.isUnbindable = mnt.isUnbindable
 	clone.locked = mnt.locked
 	clone.lockedFlags = mnt.lockedFlags
 	if cloneType&makeFollowerClone != 0 || (cloneType&sharedToFollowerClone != 0 && mnt.isShared) {
@@ -705,6 +786,7 @@ func (vfs *VirtualFilesystem) cloneMount(mnt *Mount, root *Dentry, mopts *MountO
 	}
 	if cloneType&makeSharedClone != 0 {
 		clone.isShared = true
+		clone.isUnbindable = false
 	}
 	return clone, nil
 }
@@ -720,8 +802,29 @@ type cloneTreeNode struct {
 // `cloneFunc` is a callback that is executed for each cloned mount.
 // This method is analogous to fs/namespace.c:copy_tree() in Linux.
 //
+// If cloneType does not have copyMntNSFile, cloneMountTree returns EINVAL if
+// root is a mount namespace file, and does not copy descendants that are
+// mounts of mount namespace files. If cloneType has copyMntNSFile,
+// cloneMountTree returns EINVAL if a descendant is a mount of a mount
+// namespace file that ctx's mount namespace cannot contain.
+//
+// If cloneType does not have copyUnbindable, cloneMountTree returns EINVAL if
+// mnt is unbindable, and does not copy descendants that are unbindable, nor
+// any mounts below them. It returns EPERM if such a descendant is also locked.
+//
 // +checklocks:vfs.mountMu
 func (vfs *VirtualFilesystem) cloneMountTree(ctx context.Context, mnt *Mount, root *Dentry, cloneType int, cloneFunc func(ctx context.Context, oldmnt, newMnt *Mount)) (*Mount, error) {
+	if cloneType&copyUnbindable == 0 && mnt.isUnbindable {
+		return nil, linuxerr.EINVAL
+	}
+	var ctxNS *MountNamespace
+	if cloneType&copyMntNSFile == 0 {
+		if isMountNSFile(VirtualDentry{mount: mnt, dentry: root}) != nil {
+			return nil, linuxerr.EINVAL
+		}
+	} else if ctxNS = MountNamespaceFromContext(ctx); ctxNS != nil {
+		vfs.delayDecRef(ctxNS)
+	}
 	clone, err := vfs.cloneMount(mnt, root, nil, cloneType)
 	if err != nil {
 		return nil, err
@@ -739,6 +842,22 @@ func (vfs *VirtualFilesystem) cloneMountTree(ctx context.Context, mnt *Mount, ro
 			}
 			if mp := c.getKey(); p.prevMount == mnt && !mp.mount.fs.Impl().IsDescendant(VirtualDentry{mnt, root}, mp) {
 				continue
+			}
+			if cloneType&copyUnbindable == 0 && c.isUnbindable {
+				if c.locked {
+					vfs.abortUncommitedMount(ctx, clone)
+					return nil, linuxerr.EPERM
+				}
+				continue
+			}
+			if ns := isMountNSFile(VirtualDentry{mount: c, dentry: c.root}); ns != nil {
+				if cloneType&copyMntNSFile == 0 {
+					continue
+				}
+				if ctxNS != nil && !ctxNS.canMountNSFile(ns) {
+					vfs.abortUncommitedMount(ctx, clone)
+					return nil, linuxerr.EINVAL
+				}
 			}
 			m, err := vfs.cloneMount(c, c.root, nil, cloneType)
 			if err != nil {
@@ -781,6 +900,11 @@ func (vfs *VirtualFilesystem) BindAt(ctx context.Context, creds *auth.Credential
 	}
 	defer targetVd.DecRef(ctx)
 
+	// A mount namespace file can only be bound in an older mount namespace.
+	if mntNSLoop(ctx, sourceVd) {
+		return linuxerr.EINVAL
+	}
+
 	// Linux's graft_tree() (fs/namespace.c) returns ENOTDIR if the source and
 	// target have mismatched types (one is a directory, the other is not).
 	sourceStat, err := vfs.StatAt(ctx, creds, &PathOperation{
@@ -821,10 +945,14 @@ func (vfs *VirtualFilesystem) BindAt(ctx context.Context, creds *auth.Credential
 	if sourceVd.mount.umounted {
 		return linuxerr.EINVAL
 	}
-	// nsfs, cgroupfs, and cgroup2fs are exempt from the requirement that the source
-	// mount must be in a mount namespace, but *only* for non-recursive binds.
+	if sourceVd.mount.isUnbindable {
+		return linuxerr.EINVAL
+	}
+	// The source mount must be in the caller's mount namespace, except for
+	// nsfs and, for non-recursive binds only, cgroupfs and cgroup2fs.
 	fsName := sourceVd.mount.Filesystem().FilesystemType().Name()
-	if !vfs.validInMountNS(ctx, sourceVd.mount) && (recursive || (fsName != nsfsName && fsName != cgroupFsName && fsName != cgroup2FsName)) {
+	sourceInMountNS := vfs.validInMountNS(ctx, sourceVd.mount)
+	if !sourceInMountNS && fsName != nsfsName && (recursive || (fsName != cgroupFsName && fsName != cgroup2FsName)) {
 		return linuxerr.EINVAL
 	}
 	if !vfs.validInMountNS(ctx, mp.mount) {
@@ -832,8 +960,8 @@ func (vfs *VirtualFilesystem) BindAt(ctx context.Context, creds *auth.Credential
 	}
 
 	var clone *Mount
-	if recursive {
-		clone, err = vfs.cloneMountTree(ctx, sourceVd.mount, sourceVd.dentry, 0, nil)
+	if recursive && sourceInMountNS {
+		clone, err = vfs.cloneMountTree(ctx, sourceVd.mount, sourceVd.dentry, copyMntNSFile, nil)
 	} else {
 		if vfs.mountHasLockedChildren(sourceVd.mount, sourceVd) {
 			return linuxerr.EINVAL
@@ -876,6 +1004,96 @@ func (vfs *VirtualFilesystem) RemountAt(ctx context.Context, creds *auth.Credent
 	}
 	if err := mnt.setMountOptions(opts); err != nil {
 		return err
+	}
+	mnt.ns.notify()
+	return nil
+}
+
+// SetMountAttrAt changes the options and the propagation type of the mount at
+// pop, and of all mounts below it if recursive is true. For each mount, the
+// options in clr are turned off, then the options in set are turned on. Only
+// the ReadOnly and Flags fields of set and clr are used. propFlag is 0 or one
+// of MS_SHARED, MS_PRIVATE and MS_SLAVE. If an error occurs, no mount changes.
+//
+// The mount must be in the caller's mount namespace, or be the root of an
+// anonymous mount namespace.
+func (vfs *VirtualFilesystem) SetMountAttrAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, set, clr *MountOptions, propFlag uint32, recursive bool) error {
+	vd, err := vfs.GetDentryAt(ctx, creds, pop, &GetDentryOptions{})
+	if err != nil {
+		return err
+	}
+	defer vd.DecRef(ctx)
+	mnt := vd.mount
+	// The target must be the root of a mount. A file descriptor of a
+	// directory that a mount covers refers to the directory, not to the mount.
+	if vd.dentry != mnt.root {
+		return linuxerr.EINVAL
+	}
+	vfs.lockMounts()
+	defer vfs.unlockMounts(ctx)
+	if !vfs.validInMountNSOrAnonRoot(ctx, mnt) {
+		return linuxerr.EINVAL
+	}
+	mnts := []*Mount{mnt}
+	if recursive {
+		mnts = mnt.submountsLocked()
+	}
+	if propFlag == linux.MS_SHARED {
+		if err := vfs.allocMountGroupIDs(mnt, recursive); err != nil {
+			return err
+		}
+	}
+	// Check the mounts in order, the target first. A mount that must become
+	// read-only does so when it is checked, and the change is undone if a
+	// later check fails. Until then, write operations that find such a mount
+	// read-only wait (see CheckBeginWrite).
+	opts := make([]MountOptions, len(mnts))
+	madeReadOnly := make([]*Mount, 0, len(mnts))
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, m := range madeReadOnly {
+			m.setReadOnlyLocked(false)
+			m.readOnlySeq.EndWrite()
+		}
+		if propFlag == linux.MS_SHARED {
+			vfs.cleanupGroupIDs(mnts)
+		}
+	}()
+	for i, m := range mnts {
+		o := &opts[i]
+		o.ReadOnly = (m.ReadOnlyLocked() && !clr.ReadOnly) || set.ReadOnly
+		o.Flags = MountFlags{
+			NoExec:  (m.flags.NoExec && !clr.Flags.NoExec) || set.Flags.NoExec,
+			NoATime: (m.flags.NoATime && !clr.Flags.NoATime) || set.Flags.NoATime,
+			NoDev:   (m.flags.NoDev && !clr.Flags.NoDev) || set.Flags.NoDev,
+			NoSUID:  (m.flags.NoSUID && !clr.Flags.NoSUID) || set.Flags.NoSUID,
+		}
+		if !m.canChangeLockedFlags(o) || (m.lockedFlags.atime && o.Flags.NoATime != m.flags.NoATime) {
+			return linuxerr.EPERM
+		}
+		if o.ReadOnly && !m.ReadOnlyLocked() {
+			m.readOnlySeq.BeginWrite()
+			if err := m.setReadOnlyLocked(true); err != nil {
+				m.readOnlySeq.EndWrite()
+				return err
+			}
+			madeReadOnly = append(madeReadOnly, m)
+		}
+	}
+	committed = true
+	for _, m := range madeReadOnly {
+		m.readOnlySeq.EndWrite()
+	}
+	for i, m := range mnts {
+		// This cannot fail, because the mounts that must be read-only are
+		// read-only now.
+		m.setMountOptions(&opts[i])
+		if propFlag != 0 {
+			vfs.setPropagation(m, propFlag)
+		}
 	}
 	mnt.ns.notify()
 	return nil
@@ -982,7 +1200,9 @@ func (vfs *VirtualFilesystem) mountHidesContent(mnt *Mount) bool {
 	return false
 }
 
-// UmountAt removes the Mount at the given path.
+// UmountAt removes the Mount at the given path. If creds has a Landlock
+// domain, UmountAt returns EPERM once the path resolves to an unlocked mount
+// point in the caller's mount namespace.
 func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credentials, pop *PathOperation, opts *UmountOptions) error {
 	if opts.Flags&^(linux.MNT_FORCE|linux.MNT_DETACH) != 0 {
 		return linuxerr.EINVAL
@@ -1008,6 +1228,9 @@ func (vfs *VirtualFilesystem) UmountAt(ctx context.Context, creds *auth.Credenti
 	}
 	if !vfs.validInMountNS(ctx, vd.mount) {
 		return linuxerr.EINVAL
+	}
+	if err := LandlockDomainOf(creds).CheckMountChange(); err != nil {
+		return err
 	}
 	if vd.mount == vd.mount.ns.root {
 		return linuxerr.EINVAL
@@ -1440,22 +1663,135 @@ func (vfs *VirtualFilesystem) getMountpoint(ctx context.Context, creds *auth.Cre
 		if mnt := vfs.getMountAt(ctx, vd.mount, vd.dentry); mnt != nil {
 			vd.mount.DecRef(ctx)
 			vd.mount = mnt
+			return vd, nil
 		}
-	} else if vd.dentry != vd.mount.root {
+	}
+	// A dentry that is a mount point only in another mount of the same
+	// filesystem is not a mount point in vd.mount.
+	if vd.dentry != vd.mount.root {
 		vd.DecRef(ctx)
 		return VirtualDentry{}, linuxerr.EINVAL
 	}
 	return vd, nil
 }
 
+// FollowUp returns the mount point of mnt: the dentry that mnt is mounted on,
+// reached through the parent mount. It takes references on the returned
+// VirtualDentry. If mnt has no parent, FollowUp returns (VirtualDentry{},
+// false).
+//
+// FollowUp is analogous to Linux's fs/namei.c:follow_up().
+//
+// Preconditions: The caller holds a reference on mnt.
+func (vfs *VirtualFilesystem) FollowUp(ctx context.Context, mnt *Mount) (VirtualDentry, bool) {
+retry:
+	epoch := vfs.mounts.seq.BeginRead()
+	parent, point := mnt.parent(), mnt.point()
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		goto retry
+	}
+	if parent == nil {
+		return VirtualDentry{}, false
+	}
+	if !parent.tryIncMountedRef() {
+		// Raced with umount.
+		goto retry
+	}
+	if !point.TryIncRef() {
+		// Since Mount holds a reference on Mount.key.point, this can only
+		// happen due to a racing change to Mount.key.
+		parent.DecRef(ctx)
+		goto retry
+	}
+	if !vfs.mounts.seq.ReadOk(epoch) {
+		point.DecRef(ctx)
+		parent.DecRef(ctx)
+		goto retry
+	}
+	return VirtualDentry{mount: parent, dentry: point}, true
+}
+
+// PathPts returns the file named "pts" in the directory that contains the
+// file at vd, reached through vd.Mount(), after following any mounts stacked
+// on it. It takes references on the returned VirtualDentry. It does not follow
+// a symbolic link at "pts". If vd is the root of its mount, or if the
+// directory is not reachable from the root of vd.Mount() (because the file was
+// moved out of a bind mount's subtree), PathPts returns ENOENT.
+//
+// If a filesystem is mounted on "pts", PathPts finds it through the dentry
+// that the directory's filesystem holds for "pts", without looking "pts" up,
+// so it checks no permissions and sends no request to a filesystem server:
+// the caller need not be able to search the directory. Otherwise, PathPts
+// looks "pts" up with creds.
+//
+// PathPts is analogous to Linux's fs/namei.c:path_pts().
+//
+// Preconditions: The caller holds references on vd.
+func (vfs *VirtualFilesystem) PathPts(ctx context.Context, creds *auth.Credentials, vd VirtualDentry) (VirtualDentry, error) {
+	root := vd.mount.root
+	if vd.dentry == root {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	var parent *Dentry
+	reachable := false
+	first := true
+	vd.mount.fs.impl.WalkAncestors(vd.dentry, func(d *Dentry) bool {
+		if first {
+			first = false
+			return true
+		}
+		if parent == nil {
+			if !d.TryIncRef() {
+				return false
+			}
+			parent = d
+		}
+		if d == root {
+			reachable = true
+			return false
+		}
+		return true
+	})
+	if parent == nil {
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	if !reachable {
+		parent.DecRef(ctx)
+		return VirtualDentry{}, linuxerr.ENOENT
+	}
+	vd.mount.IncRef()
+	dir := VirtualDentry{mount: vd.mount, dentry: parent}
+	defer dir.DecRef(ctx)
+	if pts := vd.mount.fs.impl.CachedChild(parent, "pts"); pts != nil {
+		var mnt *Mount
+		if pts.isMounted() {
+			mnt = vfs.getMountAt(ctx, vd.mount, pts)
+		}
+		pts.DecRef(ctx)
+		if mnt != nil {
+			mnt.root.IncRef()
+			return VirtualDentry{mount: mnt, dentry: mnt.root}, nil
+		}
+	}
+	return vfs.GetDentryAt(ctx, creds, &PathOperation{
+		Root:  dir,
+		Start: dir,
+		Path:  fspath.Parse("pts"),
+	}, &GetDentryOptions{})
+}
+
 // getMountpointAt returns the mount point for the stack of Mounts including
 // mnt. It takes a reference on the returned VirtualDentry. If no such mount
 // point exists (i.e. mnt is a root mount), getMountpointAt returns (nil, nil).
 //
+// getMountpointAt drops the references that it takes on intermediate mounts and
+// mount points. If deferred is not nil, getMountpointAt hands them to deferred
+// instead of dropping them.
+//
 // Preconditions:
 //   - References are held on mnt and root.
 //   - vfsroot is not (mnt, mnt.root).
-func (vfs *VirtualFilesystem) getMountpointAt(ctx context.Context, mnt *Mount, vfsroot VirtualDentry) VirtualDentry {
+func (vfs *VirtualFilesystem) getMountpointAt(ctx context.Context, mnt *Mount, vfsroot VirtualDentry, deferred *DeferredDecRefs) VirtualDentry {
 	// The first mount is special-cased:
 	//
 	//	- The caller must have already checked mnt against vfsroot.
@@ -1479,12 +1815,12 @@ retryFirst:
 	if !point.TryIncRef() {
 		// Since Mount holds a reference on Mount.key.point, this can only
 		// happen due to a racing change to Mount.key.
-		parent.DecRef(ctx)
+		deferred.decRef(ctx, parent)
 		goto retryFirst
 	}
 	if !vfs.mounts.seq.ReadOk(epoch) {
-		point.DecRef(ctx)
-		parent.DecRef(ctx)
+		deferred.decRef(ctx, point)
+		deferred.decRef(ctx, parent)
 		goto retryFirst
 	}
 	mnt = parent
@@ -1506,16 +1842,16 @@ retryFirst:
 		if !point.TryIncRef() {
 			// Since Mount holds a reference on Mount.key.point, this can
 			// only happen due to a racing change to Mount.key.
-			parent.DecRef(ctx)
+			deferred.decRef(ctx, parent)
 			goto retryNotFirst
 		}
 		if !vfs.mounts.seq.ReadOk(epoch) {
-			point.DecRef(ctx)
-			parent.DecRef(ctx)
+			deferred.decRef(ctx, point)
+			deferred.decRef(ctx, parent)
 			goto retryNotFirst
 		}
-		d.DecRef(ctx)
-		mnt.DecRef(ctx)
+		deferred.decRef(ctx, d)
+		deferred.decRef(ctx, mnt)
 		mnt = parent
 		d = point
 	}
@@ -1525,8 +1861,20 @@ retryFirst:
 // PivotRoot makes location pointed to by newRootPop the root of the current
 // namespace, and moves the current root to the location pointed to by
 // putOldPop. If the operation is successful, it returns virtual dentries for
-// the new root and the old root with an extra reference taken.
+// the new root and the old root with an extra reference taken. If creds has a
+// Landlock domain, PivotRoot returns EPERM once both paths resolve to
+// directories.
 func (vfs *VirtualFilesystem) PivotRoot(ctx context.Context, creds *auth.Credentials, newRootPop *PathOperation, putOldPop *PathOperation) (newRoot, oldRoot VirtualDentry, err error) {
+	if LandlockDomainOf(creds) != nil {
+		// Resolve both paths as directories, as Linux does with
+		// LOOKUP_DIRECTORY. Unlike the lookups below, this does not check
+		// search permission on the directories themselves.
+		newRootDir, putOldDir := *newRootPop, *putOldPop
+		newRootDir.Path.Dir = true
+		putOldDir.Path.Dir = true
+		err = vfs.CheckLandlockMountChangeAt(ctx, creds, &newRootDir, &putOldDir)
+		return
+	}
 	newRoot, err = vfs.GetDentryAt(ctx, creds, newRootPop, &GetDentryOptions{CheckSearchable: true})
 	if err != nil {
 		return
@@ -1630,22 +1978,60 @@ func (vfs *VirtualFilesystem) SetMountReadOnly(mnt *Mount, ro bool) error {
 
 // CheckBeginWrite increments the counter of in-progress write operations on
 // mnt. If mnt is mounted MS_RDONLY, CheckBeginWrite does nothing and returns
-// EROFS.
+// EROFS. If SetMountAttrAt can still undo a change of mnt to read-only,
+// CheckBeginWrite first waits until the change is kept or undone.
 //
 // If CheckBeginWrite succeeds, EndWrite must be called when the write
 // operation is finished.
 func (mnt *Mount) CheckBeginWrite() error {
 	if mnt.writers.Add(1) < 0 {
-		mnt.writers.Add(-1)
-		return linuxerr.EROFS
+		return mnt.checkBeginWriteReadOnly()
 	}
 	return nil
+}
+
+// checkBeginWriteReadOnly returns nil if mnt is writable, and EROFS if mnt is
+// read-only. If SetMountAttrAt can still undo a change of mnt to read-only,
+// checkBeginWriteReadOnly first waits until the change is kept or undone. If
+// it returns nil, it keeps the increment of mnt.writers for the write
+// operation, and EndWrite must be called when the operation is finished. If
+// it returns EROFS, it undoes the increment.
+//
+// Preconditions:
+//   - mnt.writers was incremented for the write operation.
+//   - The incremented value was negative.
+func (mnt *Mount) checkBeginWriteReadOnly() error {
+	// setReadOnlyLocked fails to make mnt read-only if mnt.writers is not 0.
+	// Thus, while the increment of mnt.writers is held, a writable mnt cannot
+	// become read-only, and only a change that started before the increment
+	// can be undone. One wait for the end of the readOnlySeq writer critical
+	// section of that change is sufficient, and ReadOk is not necessary.
+	mnt.readOnlySeq.BeginRead()
+	if mnt.writers.Load() >= 0 {
+		// mnt is writable now: the change was undone, or another change made
+		// mnt writable. Keep the increment for the write operation.
+		return nil
+	}
+	mnt.writers.Add(-1)
+	return linuxerr.EROFS
 }
 
 // EndWrite indicates that a write operation signaled by a previous successful
 // call to CheckBeginWrite has finished.
 func (mnt *Mount) EndWrite() {
 	mnt.writers.Add(-1)
+}
+
+// checkWritable returns EROFS if mnt is read-only, and nil otherwise. Unlike
+// CheckBeginWrite, it does not keep mnt writable after it returns. A
+// concurrent change of mnt to read-only fails with EBUSY if it observes the
+// check, as it does for any writer.
+func (mnt *Mount) checkWritable() error {
+	if err := mnt.CheckBeginWrite(); err != nil {
+		return err
+	}
+	mnt.EndWrite()
+	return nil
 }
 
 // Preconditions: VirtualFilesystem.mountMu must be locked.
@@ -1713,6 +2099,18 @@ func (mnt *Mount) countSubmountsLocked() uint32 {
 // Dentry.
 func (mnt *Mount) Root() *Dentry {
 	return mnt.root
+}
+
+// LandlockNameable reports whether Landlock rules can name files reached
+// through mnt: mnt was created with neither MountOptions.Internal nor
+// MountOptions.LandlockUnnameable.
+func (mnt *Mount) LandlockNameable() bool {
+	return !mnt.internal && !mnt.landlockUnnameable
+}
+
+// IsInternal reports whether mnt was created with MountOptions.Internal.
+func (mnt *Mount) IsInternal() bool {
+	return mnt.internal
 }
 
 // GenerateProcMounts emits the contents of /proc/[pid]/mounts for vfs to buf.
@@ -1986,7 +2384,6 @@ func superBlockOpts(mountPath string, mnt *Mount) string {
 func (vfs *VirtualFilesystem) generateOptionalTags(ctx context.Context, mnt *Mount, root VirtualDentry) string {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(ctx)
-	// TODO(b/305893463): Support MS_UNBINDABLE propagation type.
 	var optionalSb strings.Builder
 	if mnt.isShared {
 		fmt.Fprintf(&optionalSb, "shared:%d ", mnt.groupID)
@@ -2007,6 +2404,9 @@ func (vfs *VirtualFilesystem) generateOptionalTags(ctx context.Context, mnt *Mou
 		if dominant != nil && dominant != mnt.leader {
 			fmt.Fprintf(&optionalSb, "propagate_from:%d ", dominant.groupID)
 		}
+	}
+	if mnt.isUnbindable {
+		optionalSb.WriteString("unbindable ")
 	}
 	return optionalSb.String()
 }

@@ -38,6 +38,10 @@ import (
 	"gvisor.dev/gvisor/pkg/usermem"
 )
 
+// hugePageSize is the size of the huge pages of a host whose pages are those of
+// a checkpoint image.
+const hugePageSize = 512 * checkpointimage.PageSize
+
 // recordingAddressSpace is a platform.AddressSpace that records the calls
 // made to it, and maps nothing.
 type recordingAddressSpace struct {
@@ -60,7 +64,7 @@ func (as *recordingAddressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr m
 	if as.pages == nil {
 		as.pages = make(map[hostarch.Addr]hostarch.AccessType)
 	}
-	for off := uint64(0); off < fr.Length(); off += hostarch.PageSize {
+	for off := uint64(0); off < fr.Length(); off += checkpointimage.PageSize {
 		as.pages[addr+hostarch.Addr(off)] = at
 	}
 	return nil
@@ -86,6 +90,11 @@ func (*recordingAddressSpace) PreFork() {}
 
 // PostFork implements platform.AddressSpace.PostFork.
 func (*recordingAddressSpace) PostFork() {}
+
+// PrepareForPtrace implements platform.AddressSpace.PrepareForPtrace.
+func (*recordingAddressSpace) PrepareForPtrace(context.Context, platform.MemoryManager) error {
+	return nil
+}
 
 // UserModifiedGS implements platform.AddressSpace.UserModifiedGS.
 func (*recordingAddressSpace) UserModifiedGS(context.Context, platform.MemoryManager) error {
@@ -134,7 +143,7 @@ func loadingMemoryFile(ctx context.Context, t *testing.T, expectHugepages bool) 
 
 	// Save an image of one page.
 	src := newHugeTestMemoryFile(t, false /* expectHugepages */)
-	fr, err := src.Allocate(hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit})
+	fr, err := src.Allocate(checkpointimage.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous, Mode: pgalloc.AllocateAndCommit})
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
@@ -145,7 +154,7 @@ func loadingMemoryFile(ctx context.Context, t *testing.T, expectHugepages bool) 
 	if err != nil {
 		t.Fatalf("MapInternal: %v", err)
 	}
-	if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes.Repeat([]byte{1}, hostarch.PageSize)))); err != nil {
+	if _, err := safemem.CopySeq(ims, safemem.BlockSeqOf(safemem.BlockFromSafeSlice(bytes.Repeat([]byte{1}, checkpointimage.PageSize)))); err != nil {
 		t.Fatalf("writing the page: %v", err)
 	}
 	var meta, pages bytes.Buffer
@@ -218,7 +227,7 @@ func TestMapUnitWhileLoading(t *testing.T) {
 		unit hostarch.Addr
 	}{
 		{name: "small pages", unit: asyncLoadingMapUnit},
-		{name: "huge pages", huge: true, unit: hostarch.HugePageSize},
+		{name: "huge pages", huge: true, unit: hugePageSize},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			ctx := contexttest.Context(t)
@@ -240,7 +249,7 @@ func TestMapUnitWhileLoading(t *testing.T) {
 			mm.as = as
 
 			// Map two huge pages, populated so that they get one pma.
-			const length = 2 * hostarch.HugePageSize
+			const length = 2 * hugePageSize
 			addr, err := mm.MMap(ctx, memmap.MMapOpts{
 				Length:         length,
 				Addr:           1 << 30,
@@ -264,7 +273,7 @@ func TestMapUnitWhileLoading(t *testing.T) {
 				t.Fatalf("pma huge = %t, want %t", huge, test.huge)
 			}
 
-			touch := addr + hostarch.HugePageSize + 5*hostarch.PageSize
+			touch := addr + hugePageSize + 5*checkpointimage.PageSize
 			firstTouch := func() hostarch.AddrRange {
 				t.Helper()
 				as.mapped = nil
@@ -325,7 +334,7 @@ func TestUnmapAddressSpace(t *testing.T) {
 
 	const pages = 4
 	ar := mmap(t, ctx, mm, pages, true /* private */)
-	data := bytes.Repeat([]byte("touched before the save "), pages*hostarch.PageSize/24+1)[:pages*hostarch.PageSize]
+	data := bytes.Repeat([]byte("touched before the save "), pages*checkpointimage.PageSize/24+1)[:pages*checkpointimage.PageSize]
 	if _, err := mm.CopyOut(ctx, ar.Start, data, usermem.IOOpts{}); err != nil {
 		t.Fatalf("CopyOut: %v", err)
 	}
@@ -340,7 +349,7 @@ func TestUnmapAddressSpace(t *testing.T) {
 	if len(as.pages) != 0 {
 		t.Errorf("%d pages mapped after UnmapAddressSpace, want none", len(as.pages))
 	}
-	mf.StartWorkingSetRecording(hostarch.PageSize, time.Hour)
+	mf.StartWorkingSetRecording(checkpointimage.PageSize, time.Hour)
 	fault(t, ctx, mm, page(ar, 2), hostarch.Read)
 	mf.StopWorkingSetRecording()
 	if _, ok := as.pages[page(ar, 2)]; !ok || len(as.pages) != 1 {

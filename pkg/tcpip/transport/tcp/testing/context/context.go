@@ -19,6 +19,7 @@ package context
 import (
 	"bytes"
 	"context"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -55,40 +56,34 @@ const (
 
 var (
 	// StackAddr is the IPv4 address assigned to the stack.
-	StackAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x01"))
+	StackAddr = netip.AddrFrom4([4]byte{10, 0, 0, 1})
 
 	// TestAddr is the source address for packets sent to the stack via the
 	// link layer endpoint.
-	TestAddr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x02"))
+	TestAddr = netip.AddrFrom4([4]byte{10, 0, 0, 2})
 
 	// StackV6Addr is the IPv6 address assigned to the stack.
-	StackV6Addr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01"))
+	StackV6Addr = netip.MustParseAddr("a00::1")
 
 	// TestV6Addr is the source address for packets sent to the stack via
 	// the link layer endpoint.
-	TestV6Addr = tcpip.AddrFromSlice([]byte("\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x02"))
+	TestV6Addr = netip.MustParseAddr("a00::2")
 
 	// StackV4MappedAddr is StackAddr as a mapped v6 address.
-	StackV4MappedAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" + string(StackAddr.AsSlice())))
+	StackV4MappedAddr = netip.AddrFrom16(StackAddr.As16())
 
 	// TestV4MappedAddr is TestAddr as a mapped v6 address.
-	TestV4MappedAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff" + string(TestAddr.AsSlice())))
+	TestV4MappedAddr = netip.AddrFrom16(TestAddr.As16())
 
 	// V4MappedWildcardAddr is the mapped v6 representation of 0.0.0.0.
-	V4MappedWildcardAddr = tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00\x00\x00"))
+	V4MappedWildcardAddr = netip.MustParseAddr("::ffff:0.0.0.0")
 )
 
 // StackAddrWithPrefix is StackAddr with its associated prefix length.
-var StackAddrWithPrefix = tcpip.AddressWithPrefix{
-	Address:   StackAddr,
-	PrefixLen: 24,
-}
+var StackAddrWithPrefix = netip.PrefixFrom(StackAddr, 24)
 
 // StackV6AddrWithPrefix is StackV6Addr with its associated prefix length.
-var StackV6AddrWithPrefix = tcpip.AddressWithPrefix{
-	Address:   StackV6Addr,
-	PrefixLen: header.IIDOffsetInIPv6Address * 8,
-}
+var StackV6AddrWithPrefix = netip.PrefixFrom(StackV6Addr, header.IIDOffsetInIPv6Address*8)
 
 // Headers is used to represent the TCP header fields when building a
 // new packet.
@@ -128,6 +123,15 @@ type Options struct {
 	// MTU indicates the maximum transmission unit on the link layer.
 	MTU uint32
 
+	// RXChecksumOffload indicates that the link layer validates inbound
+	// checksums.
+	RXChecksumOffload bool
+
+	// LinkWriteError, if not nil, is called with each batch of outbound
+	// packets. If it returns an error, the batch is dropped and the error is
+	// returned to the stack.
+	LinkWriteError func(stack.PacketBufferList) tcpip.Error
+
 	// Clock that is used by Stack.
 	Clock tcpip.Clock
 
@@ -137,6 +141,20 @@ type Options struct {
 	// EnableExperimentIPOption indicates whether the NIC is responsible for
 	// passing the experiment IP option.
 	EnableExperimentIPOption bool
+}
+
+// writeErrorEndpoint is a link endpoint that may fail writes.
+type writeErrorEndpoint struct {
+	stack.LinkEndpoint
+	writeError func(stack.PacketBufferList) tcpip.Error
+}
+
+// WritePackets implements stack.LinkEndpoint.WritePackets.
+func (e *writeErrorEndpoint) WritePackets(pkts stack.PacketBufferList) (int, tcpip.Error) {
+	if err := e.writeError(pkts); err != nil {
+		return 0, err
+	}
+	return e.LinkEndpoint.WritePackets(pkts)
 }
 
 // Context provides an initialized Network stack and a link layer endpoint
@@ -248,9 +266,15 @@ func NewWithOpts(t *testing.T, opts Options) *Context {
 	// Some of the congestion control tests send up to 640 packets, we so
 	// set the channel size to 1000.
 	ep := channel.New(1000, opts.MTU, "")
+	if opts.RXChecksumOffload {
+		ep.LinkEPCapabilities |= stack.CapabilityRXChecksumOffload
+	}
 	wep := stack.LinkEndpoint(ep)
 	if testing.Verbose() {
 		wep = sniffer.New(ep)
+	}
+	if opts.LinkWriteError != nil {
+		wep = &writeErrorEndpoint{wep, opts.LinkWriteError}
 	}
 	nicOpts := stack.NICOptions{Name: "nic1", EnableExperimentIPOption: opts.EnableExperimentIPOption}
 	if err := s.CreateNICWithOptions(1, wep, nicOpts); err != nil {
@@ -492,7 +516,7 @@ func (c *Context) BuildSegment(payload []byte, h *Headers) buffer.Buffer {
 
 // BuildSegmentWithAddrs builds a TCP segment based on the given Headers,
 // payload and source and destination IPv4 addresses.
-func (c *Context) BuildSegmentWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) buffer.Buffer {
+func (c *Context) BuildSegmentWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) buffer.Buffer {
 	// Allocate a buffer for data and headers.
 	buf := make([]byte, header.TCPMinimumSize+header.IPv4MinimumSize+len(h.TCPOpts)+len(payload))
 	copy(buf[len(buf)-len(payload):], payload)
@@ -542,6 +566,11 @@ func (c *Context) SendSegment(s buffer.Buffer) {
 	c.linkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
 }
 
+// InjectInbound injects an inbound packet into the link layer endpoint.
+func (c *Context) InjectInbound(protocol tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	c.linkEP.InjectInbound(protocol, pkt)
+}
+
 // SendPacket builds and sends a TCP segment(with the provided payload & TCP
 // headers) in an IPv4 packet via the link layer endpoint.
 func (c *Context) SendPacket(payload []byte, h *Headers) {
@@ -555,7 +584,7 @@ func (c *Context) SendPacket(payload []byte, h *Headers) {
 // SendPacketWithAddrs builds and sends a TCP segment(with the provided payload
 // & TCPheaders) in an IPv4 packet via the link layer endpoint using the
 // provided source and destination IPv4 addresses.
-func (c *Context) SendPacketWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) {
+func (c *Context) SendPacketWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Payload: c.BuildSegmentWithAddrs(payload, h, src, dst),
 	})
@@ -700,7 +729,7 @@ func (c *Context) SendV6Packet(payload []byte, h *Headers) {
 // SendV6PacketWithAddrs builds and sends an IPv6 Packet via the link layer
 // endpoint of the context using the provided source and destination IPv6
 // addresses.
-func (c *Context) SendV6PacketWithAddrs(payload []byte, h *Headers, src, dst tcpip.Address) {
+func (c *Context) SendV6PacketWithAddrs(payload []byte, h *Headers, src, dst netip.Addr) {
 	// Allocate a buffer for data and headers.
 	buf := make([]byte, header.TCPMinimumSize+header.IPv6MinimumSize+len(payload)+len(h.TCPOpts))
 	copy(buf[len(buf)-len(payload):], payload)

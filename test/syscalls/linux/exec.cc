@@ -101,6 +101,8 @@ constexpr char kProcExeWorkload[] =
 constexpr char kAssertClosedWorkload[] =
     "test/syscalls/linux/exec_assert_closed_workload";
 constexpr char kPriorityWorkload[] = "test/syscalls/linux/priority_execve";
+constexpr char kLargeStackWorkload[] =
+    "test/syscalls/linux/exec_large_stack_workload";
 
 constexpr char kExit42[] = "--exec_exit_42";
 constexpr char kExecWithThread[] = "--exec_exec_with_thread";
@@ -426,6 +428,31 @@ TEST(ExecTest, WithSiblingThread) {
 TEST(ExecTest, FromSiblingThread) {
   CheckExec("/proc/self/exe", {"/proc/self/exe", kExecFromThread}, {},
             W_EXITCODE(42, 0), "");
+}
+
+// A process that is started with an unlimited RLIMIT_STACK can use more stack
+// than the default 8 MiB soft limit.
+TEST(ExecTest, UnlimitedStackRlimit) {
+  struct rlimit rl;
+  ASSERT_THAT(getrlimit(RLIMIT_STACK, &rl), SyscallSucceeds());
+  SKIP_IF(rl.rlim_max != RLIM_INFINITY);
+
+  const auto set_unlimited_stack = [] {
+    struct rlimit rl = {RLIM_INFINITY, RLIM_INFINITY};
+    TEST_PCHECK(setrlimit(RLIMIT_STACK, &rl) == 0);
+  };
+
+  pid_t child;
+  int execve_errno;
+  const std::string path = RunfilePath(kLargeStackWorkload);
+  auto kill = ASSERT_NO_ERRNO_AND_VALUE(ForkAndExec(
+      path, {path}, {}, set_unlimited_stack, &child, &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0), SyscallSucceeds());
+  kill.Release();
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0) << status;
 }
 
 TEST(ExecTest, NotFound) {
@@ -963,7 +990,12 @@ TEST(ExecTest, Setpgid) {
   ASSERT_THAT(WSTOPSIG(status), SIGTRAP);
   EXPECT_THAT(setpgid(pid, pid), SyscallFailsWithErrno(EACCES));
   EXPECT_THAT(setpgid(pid, getpid()), SyscallFailsWithErrno(EACCES));
-  EXPECT_THAT(setpgid(getpid(), pid), SyscallSucceeds());
+  // A session leader cannot join another process group.
+  if (getsid(0) == getpid()) {
+    EXPECT_THAT(setpgid(getpid(), pid), SyscallFailsWithErrno(EPERM));
+  } else {
+    EXPECT_THAT(setpgid(getpid(), pid), SyscallSucceeds());
+  }
 }
 
 PosixErrorOr<TempPath> CreateSuidExecutable(std::string path) {
@@ -1348,7 +1380,8 @@ struct FileCapsExecutable {
 // Creates a FileCapsExecutable whose file permitted set is `permitted` and
 // whose file effective bit is set. A fresh tmpfs is used because the gofer
 // does not allow setting security.* xattrs.
-PosixErrorOr<FileCapsExecutable> CreateFileCapsExecutable(uint64_t permitted) {
+PosixErrorOr<FileCapsExecutable> CreateFileCapsExecutable(
+    uint64_t permitted, absl::optional<uint32_t> root_id = absl::nullopt) {
   std::string exec_blob;
   RETURN_IF_ERRNO(GetContents(RunfilePath(kCheckEuidProgram), &exec_blob));
 
@@ -1359,12 +1392,18 @@ PosixErrorOr<FileCapsExecutable> CreateFileCapsExecutable(uint64_t permitted) {
   ASSIGN_OR_RETURN_ERRNO(TempPath file,
                          TempPath::CreateFileWith(dir.path(), exec_blob, 0755));
 
-  struct vfs_cap_data cap_data = {};
+  struct vfs_ns_cap_data cap_data = {};
   cap_data.magic_etc = VFS_CAP_REVISION_2 | VFS_CAP_FLAGS_EFFECTIVE;
   cap_data.data[0].permitted = static_cast<uint32_t>(permitted);
   cap_data.data[1].permitted = static_cast<uint32_t>(permitted >> 32);
-  if (setxattr(file.path().c_str(), "security.capability", &cap_data,
-               sizeof(cap_data), 0) < 0) {
+  size_t size = XATTR_CAPS_SZ_2;
+  if (root_id.has_value()) {
+    cap_data.magic_etc = VFS_CAP_REVISION_3 | VFS_CAP_FLAGS_EFFECTIVE;
+    cap_data.rootid = *root_id;
+    size = XATTR_CAPS_SZ_3;
+  }
+  if (setxattr(file.path().c_str(), "security.capability", &cap_data, size,
+               /*flags=*/0) < 0) {
     return PosixError(errno, "setxattr(security.capability)");
   }
   return FileCapsExecutable{std::move(dir), std::move(mount), std::move(file)};
@@ -1455,6 +1494,126 @@ TEST(ExecTest, FileCapsNotGainedWithNoNewPrivs) {
   CheckFileCapsExec(
       /*caps=*/{}, /*ambient=*/0, /*no_new_privs=*/true,
       /*file_permitted=*/kNetBind, /*want=*/{}, /*want_ambient=*/0);
+}
+
+void CheckFileCapsExecInUserNamespace(uint32_t file_root_id, CapSet want,
+                                      absl::string_view extra_uid_map = "",
+                                      bool nested = false) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETUID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETGID)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SETFCAP)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+  constexpr uint64_t kNetBind = 1ULL << CAP_NET_BIND_SERVICE;
+  FileCapsExecutable exe = ASSERT_NO_ERRNO_AND_VALUE(
+      CreateFileCapsExecutable(kNetBind, file_root_id));
+
+  const ExecveArray argv = {
+      exe.file.path(),
+      /*want_euid=*/"1",
+      /*want_egid=*/"0",
+      /*want_dumpability=*/absl::StrCat(SUID_DUMP_USER),
+      /*want_permitted=*/absl::StrCat(absl::Hex(want.permitted)),
+      /*want_effective=*/absl::StrCat(absl::Hex(want.effective)),
+      /*want_ambient=*/"0"};
+
+  int child_ready[2];
+  int maps_ready[2];
+  ASSERT_THAT(pipe(child_ready), SyscallSucceeds());
+  FileDescriptor child_ready_read(child_ready[0]);
+  FileDescriptor child_ready_write(child_ready[1]);
+  ASSERT_THAT(pipe(maps_ready), SyscallSucceeds());
+  FileDescriptor maps_ready_read(maps_ready[0]);
+  FileDescriptor maps_ready_write(maps_ready[1]);
+  const pid_t child = fork();
+  if (child == 0) {
+    TEST_PCHECK(close(child_ready[0]) == 0);
+    TEST_PCHECK(close(maps_ready[1]) == 0);
+    TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+    char byte = 0;
+    TEST_PCHECK(write(child_ready[1], &byte, sizeof(byte)) == sizeof(byte));
+    TEST_PCHECK(read(maps_ready[0], &byte, sizeof(byte)) == sizeof(byte));
+
+    TEST_PCHECK(syscall(SYS_setresuid, 1, 1, 1) == 0);
+    if (nested) {
+      TEST_PCHECK(prctl(PR_SET_DUMPABLE, 1) == 0);
+      TEST_PCHECK(unshare(CLONE_NEWUSER) == 0);
+      const std::pair<const char*, const char*> kMaps[] = {
+          {"/proc/self/uid_map", "1 1 1"},
+          {"/proc/self/setgroups", "deny"},
+          {"/proc/self/gid_map", "0 0 1"}};
+      for (const auto& [path, contents] : kMaps) {
+        const int fd = open(path, O_WRONLY);
+        TEST_PCHECK(fd >= 0);
+        const ssize_t len = strlen(contents);
+        TEST_PCHECK(write(fd, contents, len) == len);
+        TEST_PCHECK(close(fd) == 0);
+      }
+    }
+    struct __user_cap_header_struct header = {_LINUX_CAPABILITY_VERSION_3, 0};
+    struct __user_cap_data_struct caps[_LINUX_CAPABILITY_U32S_3] = {};
+    caps[0].permitted = kNetBind;
+    caps[0].effective = kNetBind;
+    TEST_PCHECK(syscall(SYS_capset, &header, caps) == 0);
+    execve(argv.get()[0], argv.get(), nullptr);
+    TEST_PCHECK_MSG(false, "execve failed");
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  Cleanup kill_child([child] {
+    kill(child, SIGKILL);
+    RetryEINTR(waitpid)(child, nullptr, 0);
+  });
+  child_ready_write.reset();
+  maps_ready_read.reset();
+  char byte = 0;
+  ASSERT_THAT(read(child_ready_read.get(), &byte, sizeof(byte)),
+              SyscallSucceedsWithValue(sizeof(byte)));
+  const std::string gid_map = absl::StrFormat("0 %d 1", getegid());
+  FileDescriptor gid_map_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrFormat("/proc/%d/gid_map", child), O_WRONLY));
+  ASSERT_THAT(write(gid_map_fd.get(), gid_map.data(), gid_map.size()),
+              SyscallSucceedsWithValue(gid_map.size()));
+  const std::string uid_map = absl::StrCat(
+      absl::StrFormat("0 %d 2\n", kUnprivilegedUid), extra_uid_map);
+  FileDescriptor uid_map_fd = ASSERT_NO_ERRNO_AND_VALUE(
+      Open(absl::StrFormat("/proc/%d/uid_map", child), O_WRONLY));
+  ASSERT_THAT(write(uid_map_fd.get(), uid_map.data(), uid_map.size()),
+              SyscallSucceedsWithValue(uid_map.size()));
+  ASSERT_THAT(write(maps_ready_write.get(), &byte, sizeof(byte)),
+              SyscallSucceedsWithValue(sizeof(byte)));
+
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  kill_child.Release();
+  EXPECT_EQ(status, 0);
+}
+
+TEST(ExecTest, FileCapsRootIDOwnsUserNamespace) {
+  constexpr uint64_t kNetBind = 1ULL << CAP_NET_BIND_SERVICE;
+  CheckFileCapsExecInUserNamespace(
+      /*file_root_id=*/kUnprivilegedUid,
+      /*want=*/{.effective = kNetBind, .permitted = kNetBind});
+}
+
+TEST(ExecTest, FileCapsIgnoredIfRootIDDoesNotOwnUserNamespace) {
+  CheckFileCapsExecInUserNamespace(/*file_root_id=*/kUnprivilegedUid + 2,
+                                   /*want=*/{});
+}
+
+TEST(ExecTest, FileCapsRootIDOwnsAncestorUserNamespace) {
+  constexpr uint64_t kNetBind = 1ULL << CAP_NET_BIND_SERVICE;
+  CheckFileCapsExecInUserNamespace(
+      /*file_root_id=*/kUnprivilegedUid,
+      /*want=*/{.effective = kNetBind, .permitted = kNetBind},
+      /*extra_uid_map=*/"", /*nested=*/true);
+}
+
+TEST(ExecTest, FileCapsIgnoredIfRootIDMapsToNamespaceRootUID) {
+  CheckFileCapsExecInUserNamespace(
+      /*file_root_id=*/kUnprivilegedUid + 2, /*want=*/{},
+      /*extra_uid_map=*/
+      absl::StrFormat("%d %d 1\n", kUnprivilegedUid, kUnprivilegedUid + 2));
 }
 
 TEST(ExecTest, SUIDExecDoesntGainUIDForInterpreterScript) {
@@ -1822,6 +1981,52 @@ TEST(ExecTest, RunningBinaryIsNotWritable) {
   // returns. A leaked denial would leave the file permanently unwritable.
   kill_child.Release()();
   EXPECT_NO_ERRNO(Open(path, O_WRONLY));
+}
+
+TEST(ExecTest, RunningBinaryOnReadOnlyBindMount) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+
+  const std::string blob =
+      ASSERT_NO_ERRNO_AND_VALUE(GetContents(RunfilePath(kEtxtbsyWorkload)));
+  const TempPath dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDirIn(GetAbsoluteTestTmpdir()));
+  const TempPath binary = ASSERT_NO_ERRNO_AND_VALUE(
+      TempPath::CreateFileWith(dir.path(), blob, 0755));
+  const std::string path = binary.path();
+  ASSERT_THAT(
+      mount(dir.path().c_str(), dir.path().c_str(), nullptr, MS_BIND, nullptr),
+      SyscallSucceeds());
+  auto unmount = Cleanup([&] {
+    EXPECT_THAT(umount2(dir.path().c_str(), MNT_DETACH), SyscallSucceeds());
+  });
+  ASSERT_THAT(mount(nullptr, dir.path().c_str(), nullptr,
+                    MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr),
+              SyscallSucceeds());
+
+  int fds[2];
+  ASSERT_THAT(pipe(fds), SyscallSucceeds());
+  FileDescriptor rd(fds[0]);
+  FileDescriptor wr(fds[1]);
+  pid_t child;
+  int execve_errno;
+  const int wfd = wr.get();
+  Cleanup kill_child = ASSERT_NO_ERRNO_AND_VALUE(ForkAndExec(
+      path, {path}, {}, [wfd] { dup2(wfd, STDOUT_FILENO); }, &child,
+      &execve_errno));
+  ASSERT_EQ(execve_errno, 0);
+  wr.reset();
+  char c;
+  ASSERT_THAT(RetryEINTR(read)(rd.get(), &c, 1), SyscallSucceedsWithValue(1));
+
+  EXPECT_THAT(open(path.c_str(), O_WRONLY), SyscallFailsWithErrno(ETXTBSY));
+  EXPECT_THAT(open(path.c_str(), O_RDWR), SyscallFailsWithErrno(ETXTBSY));
+  EXPECT_THAT(open(path.c_str(), O_WRONLY | O_TRUNC),
+              SyscallFailsWithErrno(EROFS));
+  EXPECT_THAT(open(path.c_str(), O_RDONLY | O_TRUNC),
+              SyscallFailsWithErrno(EROFS));
+
+  kill_child.Release()();
+  EXPECT_THAT(open(path.c_str(), O_WRONLY), SyscallFailsWithErrno(EROFS));
 }
 
 }  // namespace

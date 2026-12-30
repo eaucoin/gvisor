@@ -7,14 +7,13 @@ package(
 
 go_library(
     name = "maincli",
-    srcs = [
-        "maincli.go",
-    ],
+    srcs = ["maincli.go"],
     visibility = [
         "//:__pkg__",
         "//runsc:__pkg__",
     ],
     deps = [
+        "//pkg/oomscore",
         "//runsc/cli",
         "//runsc/cmd",
         "//runsc/cmd/alias",
@@ -22,6 +21,7 @@ go_library(
         "//runsc/cmd/profile",
         "//runsc/cmd/trace",
         "//runsc/cmd/util",
+        "//runsc/sandbox",
         "@com_github_google_subcommands//:go_default_library",
     ],
 )

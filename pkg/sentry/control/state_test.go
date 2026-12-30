@@ -59,7 +59,7 @@ func skipUnderRace(t *testing.T) {
 	}
 }
 
-func TestStateSaveGraphEngineOverride(t *testing.T) {
+func TestSaveGraphEngineOverride(t *testing.T) {
 	prevEngine := pkgstate.GraphEngineEnabled()
 	defer pkgstate.EnableGraphEngine(prevEngine)
 
@@ -107,9 +107,20 @@ func TestStateSaveGraphEngineOverride(t *testing.T) {
 				GraphEngine: &override,
 			}
 
-			s := &State{Kernel: k, Watchdog: w}
-			if err := s.Save(opts, &controlapi.SaveReply{}); err != nil {
-				t.Fatalf("State.Save() failed: %v", err)
+			saveOpts, err := ConvertToStateSaveOpts(opts)
+			if err != nil {
+				t.Fatalf("ConvertToStateSaveOpts() failed: %v", err)
+			}
+			defer saveOpts.Close()
+			resume, err := Save(k, w, saveOpts, &opts.ExecOpts)
+			if err != nil {
+				t.Fatalf("Save() failed: %v", err)
+			}
+			if resume == nil {
+				t.Fatal("Save() returned no resume, although it left the sandbox running")
+			}
+			if err := resume(); err != nil {
+				t.Fatalf("resuming after Save() failed: %v", err)
 			}
 
 			if got := pkgstate.GraphEngineEnabled(); got != tc.processDefault {
@@ -217,50 +228,6 @@ func TestAnswerSave(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestEndSave checks that a save RPC whose post-resume work fails after an
-// aborted release kills the sandbox before it fails, and that one whose
-// post-resume work succeeds after an aborted release succeeds, saying so.
-func TestEndSave(t *testing.T) {
-	saveFailed, resumeFailed := errors.New("save failed"), errors.New("resume failed")
-	for _, tc := range []struct {
-		name      string
-		aborted   bool
-		saveErr   error
-		resumeErr error
-		wantErr   error
-		wantKill  bool
-		want      controlapi.SaveReply
-	}{
-		{name: "aborted", aborted: true, want: controlapi.SaveReply{Aborted: true}},
-		{name: "aborted-failed", aborted: true, saveErr: saveFailed, want: controlapi.SaveReply{Aborted: true, AbortedSaveError: saveFailed.Error()}},
-		{name: "aborted-resume-failed", aborted: true, resumeErr: resumeFailed, wantErr: resumeFailed, wantKill: true},
-		{name: "resume-failed", resumeErr: resumeFailed, wantErr: resumeFailed},
-		{name: "failed", saveErr: saveFailed, wantErr: saveFailed},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			var reply controlapi.SaveReply
-			killed := false
-			err := endSave(func() error { return tc.resumeErr }, tc.aborted, tc.saveErr, &reply, func() { killed = true })
-			if (tc.wantErr == nil) != (err == nil) || (tc.wantErr != nil && !errors.Is(err, tc.wantErr)) {
-				t.Errorf("endSave: %v, want %v", err, tc.wantErr)
-			}
-			if killed != tc.wantKill {
-				t.Errorf("endSave killed the sandbox: %t, want %t", killed, tc.wantKill)
-			}
-			if reply.Aborted != tc.want.Aborted || reply.AbortedSaveError != tc.want.AbortedSaveError {
-				t.Errorf("endSave: reply %+v, want %+v", reply, tc.want)
-			}
-		})
-	}
-}
-
-// TestStateServesRPCs checks that State, every exported method of which
-// serves an RPC, registers with a urpc server, as the sandbox's controller
-// registers it as it boots.
-func TestStateServesRPCs(t *testing.T) {
-	urpc.NewServer().Register(&State{})
 }
 
 // fakeLoads is what async page loads are doing, as a test sets it.

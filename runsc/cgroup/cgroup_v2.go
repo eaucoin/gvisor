@@ -228,7 +228,7 @@ func (c *cgroupV2) Uninstall() error {
 	// might get EBUSY, so we retry for a few seconds until it succeeds.
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	b := backoff.WithContext(backoff.NewConstantBackOff(100*time.Millisecond), ctx)
+	b := backoff.WithContext(rmdirBackOff(), ctx)
 
 	// Deletion must occur reverse order, because they may contain ancestors.
 	for i := len(c.Own) - 1; i >= 0; i-- {
@@ -998,6 +998,15 @@ func RangeToBits(str string) ([]byte, error) {
 	if len(ret) == 0 {
 		// do not allow empty values
 		return nil, errors.New("empty value")
+	}
+
+	// systemd's AllowedCPUs/AllowedMemoryNodes properties use little-endian byte
+	// ordering: byte 0 describes IDs 0-7, byte 1 describes IDs 8-15, and so on.
+	// big.Int.Bytes returns a minimal big-endian representation, which shifts
+	// multi-byte masks to the wrong CPU/node IDs. Reverse the bytes so the D-Bus
+	// property matches systemd's expected mask layout.
+	for l, r := 0, len(ret)-1; l < r; l, r = l+1, r-1 {
+		ret[l], ret[r] = ret[r], ret[l]
 	}
 	return ret, nil
 }

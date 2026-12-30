@@ -362,7 +362,7 @@ func (k *Kernel) precopyRounds(ctx context.Context, p *Precopy, parent *checkpoi
 	for _, s := range k.dirty.Sources {
 		if us, ok := s.(*WriteProtectDirtySource); ok {
 			defer us.SetUnit(us.unit)
-			us.SetUnit(hostarch.PageSize)
+			us.SetUnit(uint64(hostarch.PageSize))
 		}
 	}
 	if len(untracked) != 0 {

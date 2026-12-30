@@ -26,6 +26,7 @@ import (
 	"gvisor.dev/gvisor/pkg/fdnotifier"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
+	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -62,6 +63,7 @@ func (dev *uvmToolsDevice) Open(ctx context.Context, mnt *vfs.Mount, vfsd *vfs.D
 		unix.Close(int(fd.hostFD))
 		return nil, err
 	}
+	dev.nvp.capSetsUsed.record(nvconf.CapProfiling)
 	return &fd.vfsfd, nil
 }
 
@@ -133,7 +135,7 @@ func (fd *uvmToolsFD) IsNvidiaDeviceFD() {}
 
 // Ioctl implements vfs.FileDescriptionImpl.Ioctl.
 func (fd *uvmToolsFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args arch.SyscallArguments) (uintptr, error) {
-	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, fd, args)
+	return uvmIoctl(ctx, fd.dev.nvp, fd.hostFD, nil /* fd */, fd, args)
 }
 
 // uvmToolsInitEventTracker handles UVM_TOOLS_INIT_EVENT_TRACKER(_V2). The host

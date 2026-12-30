@@ -21,7 +21,7 @@ import (
 	"os"
 
 	api "github.com/containerd/containerd/api/runtime/sandbox/v1"
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	types "github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/shim"
 	"github.com/containerd/containerd/v2/pkg/shutdown"
@@ -311,7 +311,7 @@ func (s *shimRedirector) Kill(ctx context.Context, r *task.KillRequest) (*types.
 	return resp, errgrpc.ToGRPC(err)
 }
 
-// Pids returns all pids inside the container.
+// Pids returns the host PID of the sandbox process that runs the container.
 //
 // +checklocksexclude:s.mu
 func (s *shimRedirector) Pids(ctx context.Context, r *task.PidsRequest) (*task.PidsResponse, error) {
@@ -405,7 +405,7 @@ func (s *shimRedirector) Restore(ctx context.Context, r *extension.RestoreReques
 }
 
 func (s *shimRedirector) RegisterTTRPC(server *ttrpc.Server) error {
-	task.RegisterTaskService(server, s)
+	task.RegisterTTRPCTaskService(server, s)
 	api.RegisterTTRPCSandboxService(server, s)
 	if s.gvisorTasks != nil {
 		// Checkpoint has no equivalent in the containerd task service, so it

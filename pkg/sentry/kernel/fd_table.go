@@ -17,7 +17,6 @@ package kernel
 import (
 	goContext "context"
 	"fmt"
-	"math"
 	"strings"
 
 	"golang.org/x/sys/unix"
@@ -79,10 +78,12 @@ type FDTable struct {
 
 	k *Kernel
 
-	// mu protects below.
+	// mu serializes descriptorTable writers and protects fdBitmap.
 	mu fdTableMutex `state:"nosave"`
 
 	// fdBitmap shows which fds are already in use.
+	//
+	// +checklocks:mu
 	fdBitmap bitmap.Bitmap `state:"nosave"`
 
 	// descriptorTable holds descriptors.
@@ -103,19 +104,19 @@ func (f *FDTable) saveDescriptorTable() map[int32]descriptor {
 	return m
 }
 
+// loadDescriptorTable restores the saved descriptors before tasks can access f.
 func (f *FDTable) loadDescriptorTable(_ goContext.Context, m map[int32]descriptor) {
 	ctx := context.Background()
 	f.initNoLeakCheck() // Initialize table.
-	f.fdBitmap = bitmap.New(uint32(math.MaxUint16))
 	for fd, d := range m {
 		if fd < 0 {
 			panic(fmt.Sprintf("FD is not supposed to be negative. FD: %d", fd))
 		}
 
-		if df := f.set(fd, d.file, d.flags); df != nil {
+		if df := f.set(fd, d.file, d.flags); df != nil { // +checklocksignore: f is not yet published.
 			panic("file set")
 		}
-		f.fdBitmap.Add(uint32(fd))
+		f.fdBitmap.Add(uint32(fd)) // +checklocksignore: f is not yet published.
 		// Note that we do _not_ need to acquire a extra table reference here. The
 		// table reference will already be accounted for in the file, so we drop the
 		// reference taken by set above.
@@ -155,7 +156,7 @@ func (f *FDTable) DecRef(ctx context.Context) {
 
 // forEachUpTo iterates over all non-nil files upto maxFds (non-inclusive) in sorted order.
 //
-// It is the caller's responsibility to acquire an appropriate lock.
+// +checklocks:f.mu
 func (f *FDTable) forEachUpTo(ctx context.Context, maxFd int32, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
 	// Iterate through the fdBitmap.
 	f.fdBitmap.ForEach(0, uint32(maxFd), func(ufd uint32) bool {
@@ -180,8 +181,6 @@ func (f *FDTable) ForEach(ctx context.Context, fn func(fd int32, file *vfs.FileD
 }
 
 // forEach iterates over all non-nil files upto maxFd in sorted order.
-//
-// It is the caller's responsibility to acquire an appropriate lock.
 //
 // +checklocks:f.mu
 func (f *FDTable) forEach(ctx context.Context, fn func(fd int32, file *vfs.FileDescription, flags FDFlags) bool) {
@@ -376,7 +375,7 @@ func (f *FDTable) SetFlags(ctx context.Context, fd int32, flags FDFlags) error {
 	}
 
 	// Update the flags.
-	if df := f.set(fd, file, flags); df != nil {
+	if df := f.swap(fd, file, flags); df != file {
 		panic("file changed")
 	}
 	return nil
@@ -395,7 +394,7 @@ func (f *FDTable) SetFlagsForRange(ctx context.Context, startFd int32, endFd int
 	for fd, err := f.fdBitmap.FirstOne(uint32(startFd)); err == nil && fd <= uint32(endFd); fd, err = f.fdBitmap.FirstOne(fd + 1) {
 		fdI32 := int32(fd)
 		file, _, _ := f.get(fdI32)
-		if df := f.set(fdI32, file, flags); df != nil {
+		if df := f.swap(fdI32, file, flags); df != file {
 			panic("file changed")
 		}
 	}
@@ -429,9 +428,6 @@ func (f *FDTable) Get(fd int32) (*vfs.FileDescription, FDFlags) {
 }
 
 // GetFDs returns a sorted list of valid fds.
-//
-// Precondition: The caller must be running on the task goroutine, or Task.mu
-// must be locked.
 func (f *FDTable) GetFDs(ctx context.Context) []int32 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -460,12 +456,12 @@ func (f *FDTable) Fork(ctx context.Context, maxFd int32) *FDTable {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.forEachUpTo(ctx, maxFd, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
-		// The set function here will acquire an appropriate table
-		// reference for the clone. We don't need anything else.
-		if df := clone.set(fd, file, flags); df != nil {
+		// clone is private until Fork returns, so its writers need no lock.
+		// set acquires the clone's reference on file.
+		if df := clone.set(fd, file, flags); df != nil { // +checklocksignore
 			panic("file set")
 		}
-		clone.fdBitmap.Add(uint32(fd))
+		clone.fdBitmap.Add(uint32(fd)) // +checklocksignore: clone is still private.
 		return true
 	})
 	return clone
@@ -500,9 +496,10 @@ func (f *FDTable) RemoveIf(ctx context.Context, cond func(*vfs.FileDescription, 
 	f.mu.Lock()
 	f.forEach(ctx, func(fd int32, file *vfs.FileDescription, flags FDFlags) bool {
 		if cond(file, flags) {
-			// Clear from table.
-			if df := f.set(fd, nil, FDFlags{}); df != nil {
-				f.fdBitmap.Remove(uint32(fd))
+			// forEach invokes this callback with f.mu held, but checklocks
+			// cannot propagate the lock through a callback argument.
+			if df := f.set(fd, nil, FDFlags{}); df != nil { // +checklocksignore
+				f.fdBitmap.Remove(uint32(fd)) // +checklocksignore
 				files = append(files, df)
 			}
 		}

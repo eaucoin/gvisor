@@ -15,14 +15,39 @@
 // new and delete that preserves errno in case of success.
 
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 
+#include <new>
+
 namespace {
+// Returns nullptr if the allocation fails and no new handler is set.
 void* errno_safe_malloc(size_t size) {
   int original_errno = errno;
-  void* result = malloc(size);
-  if (result != nullptr) {
-    errno = original_errno;
+  // A successful zero-size allocation must still return a non-null pointer.
+  if (size == 0) {
+    size = 1;
+  }
+  while (true) {
+    if (void* result = malloc(size); result != nullptr) {
+      errno = original_errno;
+      return result;
+    }
+    std::new_handler handler = std::get_new_handler();
+    if (handler == nullptr) {
+      return nullptr;
+    }
+    handler();
+  }
+}
+
+void* errno_safe_new(size_t size) {
+  void* result = errno_safe_malloc(size);
+  if (result == nullptr) {
+    // Abort instead of throwing std::bad_alloc, because this code builds
+    // without C++ exceptions.
+    fputs("errno_safe_allocator: out of memory\n", stderr);
+    abort();
   }
   return result;
 }
@@ -34,7 +59,13 @@ void errno_safe_free(void* p) {
 }
 }  // namespace
 
-void* operator new(size_t size) { return errno_safe_malloc(size); }
-void* operator new[](size_t size) { return errno_safe_malloc(size); }
-void operator delete(void* p) { errno_safe_free(p); }
-void operator delete[](void* p) { errno_safe_free(p); }
+void* operator new(size_t size) { return errno_safe_new(size); }
+void* operator new[](size_t size) { return errno_safe_new(size); }
+void* operator new(size_t size, const std::nothrow_t&) noexcept {
+  return errno_safe_malloc(size);
+}
+void* operator new[](size_t size, const std::nothrow_t&) noexcept {
+  return errno_safe_malloc(size);
+}
+void operator delete(void* p) noexcept { errno_safe_free(p); }
+void operator delete[](void* p) noexcept { errno_safe_free(p); }

@@ -17,23 +17,23 @@ package header_test
 import (
 	"bytes"
 	"crypto/sha256"
+	"net/netip"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 const linkAddr = tcpip.LinkAddress("\x02\x02\x03\x04\x05\x06")
 
 var (
-	linkLocalAddr          = testutil.MustParse6("fe80::1")
-	linkLocalMulticastAddr = testutil.MustParse6("ff02::1")
-	uniqueLocalAddr1       = testutil.MustParse6("fc00::1")
-	uniqueLocalAddr2       = testutil.MustParse6("fd00::2")
-	globalAddr             = testutil.MustParse6("a000::1")
+	linkLocalAddr          = netip.MustParseAddr("fe80::1")
+	linkLocalMulticastAddr = netip.MustParseAddr("ff02::1")
+	uniqueLocalAddr1       = netip.MustParseAddr("fc00::1")
+	uniqueLocalAddr2       = netip.MustParseAddr("fd00::2")
+	globalAddr             = netip.MustParseAddr("a000::1")
 )
 
 func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
@@ -51,7 +51,7 @@ func TestEthernetAdddressToModifiedEUI64(t *testing.T) {
 }
 
 func TestLinkLocalAddr(t *testing.T) {
-	if got, want := header.LinkLocalAddr(linkAddr), testutil.MustParse6("fe80::2:3ff:fe04:506"); got != want {
+	if got, want := header.LinkLocalAddr(linkAddr), netip.MustParseAddr("fe80::2:3ff:fe04:506"); got != want {
 		t.Errorf("got LinkLocalAddr(%s) = %s, want = %s", linkAddr, got, want)
 	}
 }
@@ -66,26 +66,26 @@ func TestAppendOpaqueInterfaceIdentifier(t *testing.T) {
 
 	tests := []struct {
 		name       string
-		prefix     tcpip.Subnet
+		prefix     netip.Prefix
 		nicName    string
 		dadCounter uint8
 		secretKey  []byte
 	}{
 		{
 			name:       "SecretKey of minimum size",
-			prefix:     header.IPv6LinkLocalPrefix.Subnet(),
+			prefix:     header.IPv6LinkLocalPrefix.Masked(),
 			nicName:    "eth0",
 			dadCounter: 0,
 			secretKey:  secretKeyBuf[:header.OpaqueIIDSecretKeyMinBytes],
 		},
 		{
 			name: "SecretKey of less than minimum size",
-			prefix: func() tcpip.Subnet {
-				addrWithPrefix := tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFrom16Slice([]byte("\x01\x02\x03\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")),
-					PrefixLen: header.IIDOffsetInIPv6Address * 8,
-				}
-				return addrWithPrefix.Subnet()
+			prefix: func() netip.Prefix {
+				addrWithPrefix := netip.PrefixFrom(
+					netip.MustParseAddr("102:303::"),
+					header.IIDOffsetInIPv6Address*8)
+
+				return addrWithPrefix.Masked()
 			}(),
 			nicName:    "eth10",
 			dadCounter: 1,
@@ -93,12 +93,12 @@ func TestAppendOpaqueInterfaceIdentifier(t *testing.T) {
 		},
 		{
 			name: "SecretKey of more than minimum size",
-			prefix: func() tcpip.Subnet {
-				addrWithPrefix := tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFrom16Slice([]byte("\x01\x02\x03\x04\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")),
-					PrefixLen: header.IIDOffsetInIPv6Address * 8,
-				}
-				return addrWithPrefix.Subnet()
+			prefix: func() netip.Prefix {
+				addrWithPrefix := netip.PrefixFrom(
+					netip.MustParseAddr("102:304::"),
+					header.IIDOffsetInIPv6Address*8)
+
+				return addrWithPrefix.Masked()
 			}(),
 			nicName:    "eth11",
 			dadCounter: 2,
@@ -106,12 +106,12 @@ func TestAppendOpaqueInterfaceIdentifier(t *testing.T) {
 		},
 		{
 			name: "Nil SecretKey and empty nicName",
-			prefix: func() tcpip.Subnet {
-				addrWithPrefix := tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFrom16Slice([]byte("\x01\x02\x03\x05\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")),
-					PrefixLen: header.IIDOffsetInIPv6Address * 8,
-				}
-				return addrWithPrefix.Subnet()
+			prefix: func() netip.Prefix {
+				addrWithPrefix := netip.PrefixFrom(
+					netip.MustParseAddr("102:305::"),
+					header.IIDOffsetInIPv6Address*8)
+
+				return addrWithPrefix.Masked()
 			}(),
 			nicName:    "",
 			dadCounter: 3,
@@ -122,7 +122,7 @@ func TestAppendOpaqueInterfaceIdentifier(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			h := sha256.New()
-			prefixID := test.prefix.ID()
+			prefixID := test.prefix.Addr()
 			h.Write(prefixID.AsSlice()[:header.IIDOffsetInIPv6Address])
 			h.Write([]byte(test.nicName))
 			h.Write([]byte{test.dadCounter})
@@ -160,11 +160,11 @@ func TestLinkLocalAddrWithOpaqueIID(t *testing.T) {
 		t.Fatalf("expected rand.Read to read %d bytes, read %d bytes", want, n)
 	}
 
-	prefix := header.IPv6LinkLocalPrefix.Subnet()
+	prefix := header.IPv6LinkLocalPrefix.Masked()
 
 	tests := []struct {
 		name       string
-		prefix     tcpip.Subnet
+		prefix     netip.Prefix
 		nicName    string
 		dadCounter uint8
 		secretKey  []byte
@@ -202,13 +202,13 @@ func TestLinkLocalAddrWithOpaqueIID(t *testing.T) {
 				1: 0x80,
 			}
 
-			want := tcpip.AddrFromSlice(header.AppendOpaqueInterfaceIdentifier(
+			want := netip.AddrFrom16([16]byte(header.AppendOpaqueInterfaceIdentifier(
 				addrBytes[:header.IIDOffsetInIPv6Address],
 				prefix,
 				test.nicName,
 				test.dadCounter,
 				test.secretKey,
-			))
+			)))
 
 			if got := header.LinkLocalAddrWithOpaqueIID(test.nicName, test.dadCounter, test.secretKey); got != want {
 				t.Errorf("got LinkLocalAddrWithOpaqueIID(%s, %d, %x) = %s, want = %s", test.nicName, test.dadCounter, test.secretKey, got, want)
@@ -243,11 +243,20 @@ func TestIsV6LinkLocalMulticastAddress(t *testing.T) {
 			addr:     "\xe0\x00\x00\x01",
 			expected: false,
 		},
+		{
+			name:     "IPv4-mapped Multicast",
+			addr:     string(netip.MustParseAddr("::ffff:224.0.0.1").AsSlice()),
+			expected: false,
+		},
 	}
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			if got := header.IsV6LinkLocalMulticastAddress(tcpip.AddrFromSlice([]byte(test.addr))); got != test.expected {
+			addr, ok := netip.AddrFromSlice([]byte(test.addr))
+			if !ok {
+				t.Fatalf("invalid test address length: %d", len(test.addr))
+			}
+			if got := header.IsV6LinkLocalMulticastAddress(addr); got != test.expected {
 				t.Errorf("got header.IsV6LinkLocalMulticastAddress(%s) = %t, want = %t", test.addr, got, test.expected)
 			}
 		})
@@ -257,7 +266,7 @@ func TestIsV6LinkLocalMulticastAddress(t *testing.T) {
 func TestIsV6LinkLocalUnicastAddress(t *testing.T) {
 	tests := []struct {
 		name     string
-		addr     tcpip.Address
+		addr     netip.Addr
 		expected bool
 	}{
 		{
@@ -282,7 +291,12 @@ func TestIsV6LinkLocalUnicastAddress(t *testing.T) {
 		},
 		{
 			name:     "IPv4 Link Local",
-			addr:     tcpip.AddrFrom4Slice([]byte("\xa9\xfe\x00\x01")),
+			addr:     netip.AddrFrom4([4]byte{169, 254, 0, 1}),
+			expected: false,
+		},
+		{
+			name:     "IPv4-mapped Link Local",
+			addr:     netip.MustParseAddr("::ffff:169.254.0.1"),
 			expected: false,
 		},
 	}
@@ -299,7 +313,7 @@ func TestIsV6LinkLocalUnicastAddress(t *testing.T) {
 func TestScopeForIPv6Address(t *testing.T) {
 	tests := []struct {
 		name  string
-		addr  tcpip.Address
+		addr  netip.Addr
 		scope header.IPv6AddressScope
 		err   tcpip.Error
 	}{
@@ -329,7 +343,7 @@ func TestScopeForIPv6Address(t *testing.T) {
 		},
 		{
 			name:  "IPv4",
-			addr:  tcpip.AddrFrom4Slice([]byte("\x01\x02\x03\x04")),
+			addr:  netip.AddrFrom4([4]byte{1, 2, 3, 4}),
 			scope: header.GlobalScope,
 			err:   &tcpip.ErrBadAddress{},
 		},
@@ -369,7 +383,7 @@ func TestSolicitedNodeAddr(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.addr, func(t *testing.T) {
-			if got := header.SolicitedNodeAddr(tcpip.AddrFrom16Slice([]byte(test.addr))); got != tcpip.AddrFrom16Slice([]byte(test.want)) {
+			if got := header.SolicitedNodeAddr(netip.AddrFrom16([16]byte([]byte(test.addr)))); got != netip.AddrFrom16([16]byte([]byte(test.want))) {
 				t.Fatalf("got header.SolicitedNodeAddr(%s) = %s, want = %s", test.addr, got, test.want)
 			}
 		})
@@ -449,7 +463,7 @@ func TestV6MulticastScope(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.addr, func(t *testing.T) {
-			if got := header.V6MulticastScope(tcpip.AddrFrom16Slice([]byte(test.addr))); got != test.want {
+			if got := header.V6MulticastScope(netip.AddrFrom16([16]byte([]byte(test.addr)))); got != test.want {
 				t.Fatalf("got header.V6MulticastScope(%s) = %d, want = %d", test.addr, got, test.want)
 			}
 		})
@@ -586,6 +600,88 @@ func TestTryParseTransportProtocol(t *testing.T) {
 			}(),
 			wantProto:   header.TCPProtocolNumber,
 			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenTruncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6DestinationOptionsExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 255 // (255+1)*8 = 2048 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenOneShort",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6DestinationOptionsExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "DstHdrMaxLenTCP",
+			buf: func() []byte {
+				const extLen = (255 + 1) * 8
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6DestinationOptionsExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
+		},
+		{
+			name: "AuthHdrLen254Truncated",
+			buf: func() []byte {
+				b := make([]byte, header.IPv6MinimumSize+2)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.IPv6AuthenticationExtHdrIdentifier)
+				b[header.IPv6MinimumSize+1] = 254 // (254+2)*4 = 1024 bytes.
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255Truncated",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen-1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   tcpip.TransportProtocolNumber(header.IPv6AuthenticationExtHdrIdentifier),
+			wantSuccess: false,
+		},
+		{
+			name: "AuthHdrLen255TCP",
+			buf: func() []byte {
+				const extLen = (255 + 2) * 4
+				b := make([]byte, header.IPv6MinimumSize+extLen+1)
+				h := header.IPv6(b)
+				h.SetNextHeader(uint8(header.IPv6AuthenticationExtHdrIdentifier))
+				b[header.IPv6MinimumSize] = uint8(header.TCPProtocolNumber)
+				b[header.IPv6MinimumSize+1] = 255
+				return b
+			}(),
+			wantProto:   header.TCPProtocolNumber,
+			wantSuccess: true,
 		},
 	}
 

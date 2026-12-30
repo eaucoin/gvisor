@@ -22,7 +22,6 @@ import (
 	"sync/atomic"
 
 	"github.com/cespare/xxhash/v2"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
@@ -30,7 +29,7 @@ import (
 )
 
 // zeroPageXXH64 is the page hash (XXH64) of a zero-filled page.
-var zeroPageXXH64 = xxhash.Sum64(make([]byte, hostarch.PageSize))
+var zeroPageXXH64 = xxhash.Sum64(make([]byte, checkpointimage.PageSize))
 
 // imageSaver builds the extents and page hashes of a MemoryFile saved to a
 // pages file (checkpointimage.MemoryFileImage).
@@ -186,9 +185,9 @@ func (s *imageSaver) emit(fr memmap.FileRange) {
 			s.emitWrite(memmap.FileRange{Start: runStart, End: end}, run)
 		}
 		run = run[:0]
-		runStart = end + hostarch.PageSize
+		runStart = end + checkpointimage.PageSize
 	}
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		var (
 			e         checkpointimage.Extent
 			hasExtent bool
@@ -203,8 +202,8 @@ func (s *imageSaver) emit(fr memmap.FileRange) {
 			if s.precopy != nil {
 				if pagesOff, h, hasCopy, _ := s.precopy.lookup(off); hasCopy {
 					s.appendHash(h)
-					s.appendExtent(memmap.FileRange{Start: off, End: off + hostarch.PageSize}, 0, pagesOff)
-					s.precopyBytes += hostarch.PageSize
+					s.appendExtent(memmap.FileRange{Start: off, End: off + checkpointimage.PageSize}, 0, pagesOff)
+					s.precopyBytes += checkpointimage.PageSize
 					continue
 				}
 			}
@@ -215,9 +214,9 @@ func (s *imageSaver) emit(fr memmap.FileRange) {
 			s.appendHash(hash)
 			if hasExtent {
 				s.emitBase(e, off)
-				s.baseBytes += hostarch.PageSize
+				s.baseBytes += checkpointimage.PageSize
 			} else {
-				s.zeroBytes += hostarch.PageSize
+				s.zeroBytes += checkpointimage.PageSize
 			}
 			continue
 		}
@@ -229,11 +228,11 @@ func (s *imageSaver) emit(fr memmap.FileRange) {
 			flushRun(off)
 			s.appendHash(h)
 			s.emitBase(e, off)
-			s.refinedBytes += hostarch.PageSize
+			s.refinedBytes += checkpointimage.PageSize
 		case h == zeroPageXXH64 && bytes.Equal(pg, zeroPageBytes[:]):
 			flushRun(off)
 			s.appendHash(h)
-			s.zeroBytes += hostarch.PageSize
+			s.zeroBytes += checkpointimage.PageSize
 		default:
 			run = binary.LittleEndian.AppendUint64(run, h)
 		}
@@ -254,14 +253,14 @@ func (s *imageSaver) emitWrite(fr memmap.FileRange, hashes []byte) {
 		s.hashes = append(s.hashes, hashes...)
 	} else {
 		s.hashLater = append(s.hashLater, hashRange{fr, uint64(len(s.hashes)) / 8})
-		s.hashes = append(s.hashes, make([]byte, fr.Length()/hostarch.PageSize*8)...)
+		s.hashes = append(s.hashes, make([]byte, fr.Length()/checkpointimage.PageSize*8)...)
 	}
 }
 
 // emitBase emits the page at off as referring to its data in base, which is
 // in the extent e.
 func (s *imageSaver) emitBase(e checkpointimage.Extent, off uint64) {
-	s.appendExtent(memmap.FileRange{Start: off, End: off + hostarch.PageSize}, s.baseLayers[e.Layer], e.OffsetOf(off))
+	s.appendExtent(memmap.FileRange{Start: off, End: off + checkpointimage.PageSize}, s.baseLayers[e.Layer], e.OffsetOf(off))
 }
 
 func (s *imageSaver) appendExtent(fr memmap.FileRange, layer uint32, off uint64) {
@@ -300,7 +299,7 @@ func (s *imageSaver) finish(pb *pgallocpb.MemoryFileMetadataProto) {
 			end := min(start+hashChunkSize, hr.End)
 			chunks = append(chunks, hashRange{
 				FileRange: memmap.FileRange{Start: start, End: end},
-				index:     hr.index + (start-hr.Start)/hostarch.PageSize,
+				index:     hr.index + (start-hr.Start)/checkpointimage.PageSize,
 			})
 		}
 	}
@@ -322,8 +321,8 @@ func (s *imageSaver) finish(pb *pgallocpb.MemoryFileMetadataProto) {
 				index := c.index
 				s.f.forEachMappingSlice(c.FileRange, func(bs []byte) {
 					for len(bs) != 0 {
-						binary.LittleEndian.PutUint64(s.hashes[index*8:], xxhash.Sum64(bs[:hostarch.PageSize]))
-						bs = bs[hostarch.PageSize:]
+						binary.LittleEndian.PutUint64(s.hashes[index*8:], xxhash.Sum64(bs[:checkpointimage.PageSize]))
+						bs = bs[checkpointimage.PageSize:]
 						index++
 					}
 				})
@@ -338,11 +337,11 @@ func (s *imageSaver) finish(pb *pgallocpb.MemoryFileMetadataProto) {
 // pageSlice returns the page at off.
 func (f *MemoryFile) pageSlice(off uint64) []byte {
 	var pg []byte
-	f.forEachMappingSlice(memmap.FileRange{Start: off, End: off + hostarch.PageSize}, func(bs []byte) {
+	f.forEachMappingSlice(memmap.FileRange{Start: off, End: off + checkpointimage.PageSize}, func(bs []byte) {
 		pg = bs
 	})
 	return pg
 }
 
 // zeroPageBytes is a zero-filled page.
-var zeroPageBytes [hostarch.PageSize]byte
+var zeroPageBytes [checkpointimage.PageSize]byte

@@ -31,6 +31,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -86,7 +87,7 @@ func recordingTestMM(t testing.TB, ctx context.Context) (*MemoryManager, *record
 func mmap(t testing.TB, ctx context.Context, mm *MemoryManager, n uint64, private bool) hostarch.AddrRange {
 	t.Helper()
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   n * hostarch.PageSize,
+		Length:   n * checkpointimage.PageSize,
 		Private:  private,
 		Perms:    hostarch.ReadWrite,
 		MaxPerms: hostarch.AnyAccess,
@@ -94,7 +95,7 @@ func mmap(t testing.TB, ctx context.Context, mm *MemoryManager, n uint64, privat
 	if err != nil {
 		t.Fatalf("MMap: %v", err)
 	}
-	return hostarch.AddrRange{addr, addr + hostarch.Addr(n*hostarch.PageSize)}
+	return hostarch.AddrRange{addr, addr + hostarch.Addr(n*checkpointimage.PageSize)}
 }
 
 // fault simulates an application access of type at to addr.
@@ -126,13 +127,13 @@ func dirtyPagesOf(mm *MemoryManager, s *pgalloc.DirtySet, ar hostarch.AddrRange)
 	var pages []uint64
 	mm.activeMu.RLock()
 	defer mm.activeMu.RUnlock()
-	for addr := ar.Start; addr < ar.End; addr += hostarch.PageSize {
+	for addr := ar.Start; addr < ar.End; addr += checkpointimage.PageSize {
 		pseg := mm.pmas.FindSegment(addr)
 		if !pseg.Ok() {
 			continue
 		}
-		if s.Contains(pseg.fileRangeOf(hostarch.AddrRange{addr, addr + hostarch.PageSize}).Start) {
-			pages = append(pages, uint64(addr-ar.Start)/hostarch.PageSize)
+		if s.Contains(pseg.fileRangeOf(hostarch.AddrRange{addr, addr + checkpointimage.PageSize}).Start) {
+			pages = append(pages, uint64(addr-ar.Start)/checkpointimage.PageSize)
 		}
 	}
 	return pages
@@ -141,18 +142,18 @@ func dirtyPagesOf(mm *MemoryManager, s *pgalloc.DirtySet, ar hostarch.AddrRange)
 // pageRange returns the pages [first, first+n) of ar.
 func pageRange(ar hostarch.AddrRange, first, n uint64) []uint64 {
 	var pages []uint64
-	for i := first; i < first+n && ar.Start+hostarch.Addr(i*hostarch.PageSize) < ar.End; i++ {
+	for i := first; i < first+n && ar.Start+hostarch.Addr(i*checkpointimage.PageSize) < ar.End; i++ {
 		pages = append(pages, i)
 	}
 	return pages
 }
 
 func page(ar hostarch.AddrRange, i uint64) hostarch.Addr {
-	return ar.Start + hostarch.Addr(i*hostarch.PageSize)
+	return ar.Start + hostarch.Addr(i*checkpointimage.PageSize)
 }
 
 func TestDirtyTrackingApplicationWrites(t *testing.T) {
-	for _, unit := range []uint64{hostarch.PageSize, 64 << 10} {
+	for _, unit := range []uint64{checkpointimage.PageSize, 64 << 10} {
 		t.Run(fmt.Sprintf("unit=%d", unit), func(t *testing.T) {
 			ctx := contexttest.Context(t)
 			mm, as := dirtyTestMM(t, ctx)
@@ -176,7 +177,7 @@ func TestDirtyTrackingApplicationWrites(t *testing.T) {
 			// The first write disarms its unit, which becomes writable and
 			// dirty.
 			fault(t, ctx, mm, page(ar, 20), hostarch.Write)
-			unitPages := unit / hostarch.PageSize
+			unitPages := unit / checkpointimage.PageSize
 			first := 20 / unitPages * unitPages
 			want := pageRange(ar, first, unitPages)
 			for _, p := range want {
@@ -205,9 +206,9 @@ func TestDirtyTrackingSentryWrites(t *testing.T) {
 	copyOut(t, ctx, mm, ar.Start, int(ar.Length()))
 	mm.mf.SwapDirty(true)
 
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	// CopyOut through cached internal mappings must not bypass tracking.
-	copyOut(t, ctx, mm, page(ar, 5)+100, 2*hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 5)+100, 2*checkpointimage.PageSize)
 	if got, want := dirtyPagesOf(mm, mm.mf.SwapDirty(false /* paused */), ar), []uint64{5, 6, 7}; !slices.Equal(got, want) {
 		t.Errorf("dirty pages after CopyOut: got %v, want %v", got, want)
 	}
@@ -216,7 +217,7 @@ func TestDirtyTrackingSentryWrites(t *testing.T) {
 	// again in the next epoch, as MapInternal's writers do when the dirty
 	// set is swapped while writers run.
 	fresh := mmap(t, ctx, mm, 4, true /* private */)
-	copyOut(t, ctx, mm, page(fresh, 1), hostarch.PageSize)
+	copyOut(t, ctx, mm, page(fresh, 1), checkpointimage.PageSize)
 	if got, want := dirtyPagesOf(mm, mm.mf.SwapDirty(false /* paused */), fresh), []uint64{1}; !slices.Equal(got, want) {
 		t.Errorf("dirty pages after CopyOut to new memory: got %v, want %v", got, want)
 	}
@@ -245,7 +246,7 @@ func TestDirtyTrackingArmInSteps(t *testing.T) {
 		}
 		ars = append(ars, ar)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	for _, ar := range ars {
 		for i := uint64(0); i < 32; i += 2 {
 			fault(t, ctx, mm, page(ar, i), hostarch.Write)
@@ -255,7 +256,7 @@ func TestDirtyTrackingArmInSteps(t *testing.T) {
 
 	// Steps of 8 pages arm the 48 written pages in 6 steps or more, and the
 	// result is that of one arm.
-	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 8*hostarch.PageSize)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(checkpointimage.PageSize, 8*checkpointimage.PageSize)
 	if steps < 6 {
 		t.Errorf("armed in %d steps, want at least 6", steps)
 	}
@@ -279,7 +280,7 @@ func TestDirtyTrackingArmInSteps(t *testing.T) {
 		}
 	}
 	// A full arm merges what the steps left apart: one pma per vma.
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.activeMu.RLock()
 	npmas := 0
 	for pseg := mm.pmas.FirstSegment(); pseg.Ok(); pseg = pseg.NextSegment() {
@@ -314,8 +315,8 @@ func TestDirtyTrackingArmInStepsSplitsLargePMAs(t *testing.T) {
 
 	// Steps of a huge page arm the mapping a huge page at a time, however
 	// large its pmas: each step leaves its own pma.
-	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
-	if want := length / hostarch.HugePageSize; steps < want {
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(checkpointimage.PageSize, hugePageSize)
+	if want := length / hugePageSize; steps < want {
 		t.Errorf("armed in %d steps, want at least %d", steps, want)
 	}
 	mm.activeMu.RLock()
@@ -323,7 +324,7 @@ func TestDirtyTrackingArmInStepsSplitsLargePMAs(t *testing.T) {
 		if !pseg.ValuePtr().dirtyArmed {
 			t.Errorf("pma %v not armed", pseg.Range())
 		}
-		if pseg.Range().Length() > hostarch.HugePageSize {
+		if pseg.Range().Length() > hugePageSize {
 			t.Errorf("pma %v armed in one step, longer than a huge page", pseg.Range())
 		}
 	}
@@ -347,8 +348,8 @@ func TestDirtyTrackingArmInStepsBoundsVisits(t *testing.T) {
 	const nvmas = 3 * dirtyArmStepPMAs
 	for v := 0; v < nvmas; v++ {
 		addr, err := mm.MMap(ctx, memmap.MMapOpts{
-			Length:   hostarch.PageSize,
-			Addr:     hostarch.Addr(64<<30 + v*16*hostarch.PageSize),
+			Length:   checkpointimage.PageSize,
+			Addr:     hostarch.Addr(64<<30 + v*16*checkpointimage.PageSize),
 			Fixed:    true,
 			Private:  true,
 			Perms:    hostarch.ReadWrite,
@@ -359,8 +360,8 @@ func TestDirtyTrackingArmInStepsBoundsVisits(t *testing.T) {
 		}
 		fault(t, ctx, mm, addr, hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
-	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(checkpointimage.PageSize, hugePageSize)
 	if want := nvmas / dirtyArmStepPMAs; steps < want {
 		t.Errorf("armed %d armed pmas in %d steps, want at least %d: a step visits at most %d", nvmas, steps, want, dirtyArmStepPMAs)
 	}
@@ -375,8 +376,8 @@ func TestDirtyTrackingArmInStepsBoundsHold(t *testing.T) {
 	const nvmas = 32
 	for v := 0; v < nvmas; v++ {
 		addr, err := mm.MMap(ctx, memmap.MMapOpts{
-			Length:   hostarch.PageSize,
-			Addr:     hostarch.Addr(64<<30 + v*16*hostarch.PageSize),
+			Length:   checkpointimage.PageSize,
+			Addr:     hostarch.Addr(64<<30 + v*16*checkpointimage.PageSize),
 			Fixed:    true,
 			Private:  true,
 			Perms:    hostarch.ReadWrite,
@@ -395,7 +396,7 @@ func TestDirtyTrackingArmInStepsBoundsHold(t *testing.T) {
 	defer func() { dirtyArmClock = time.Now }()
 	// Neither the step's bytes nor its visits bound it: its time does, at
 	// about four pmas a step.
-	steps, _, _ := mm.ArmDirtyTrackingInSteps(hostarch.PageSize, 1<<30)
+	steps, _, _ := mm.ArmDirtyTrackingInSteps(checkpointimage.PageSize, 1<<30)
 	if want := nvmas / 4; steps < want {
 		t.Errorf("armed %d pmas in %d steps, want at least %d: a step holds the locks for at most %v", nvmas, steps, want, dirtyArmStepHold)
 	}
@@ -416,7 +417,7 @@ func TestDirtyTrackingArmInStepsSplitsAtHugePages(t *testing.T) {
 	hint := hostarch.Addr(64 << 30)
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
 		Length:         length,
-		Addr:           hint + hostarch.PageSize,
+		Addr:           hint + checkpointimage.PageSize,
 		Fixed:          true,
 		Private:        true,
 		Perms:          hostarch.ReadWrite,
@@ -430,7 +431,7 @@ func TestDirtyTrackingArmInStepsSplitsAtHugePages(t *testing.T) {
 	copyOut(t, ctx, mm, ar.Start, length)
 	mm.mf.EnableDirtyTracking()
 	mm.mf.SwapDirty(true)
-	mm.ArmDirtyTrackingInSteps(hostarch.PageSize, hostarch.HugePageSize)
+	mm.ArmDirtyTrackingInSteps(checkpointimage.PageSize, hugePageSize)
 	mm.activeMu.RLock()
 	defer mm.activeMu.RUnlock()
 	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
@@ -450,16 +451,16 @@ func TestDirtyTrackingArmUnmapsTogether(t *testing.T) {
 	// no access.
 	const nvmas = 8
 	addr, err := mm.MMap(ctx, memmap.MMapOpts{
-		Length:   2 * nvmas * hostarch.PageSize,
+		Length:   2 * nvmas * checkpointimage.PageSize,
 		Private:  true,
 		MaxPerms: hostarch.AnyAccess,
 	})
 	if err != nil {
 		t.Fatalf("MMap: %v", err)
 	}
-	ar := hostarch.AddrRange{addr, addr + 2*nvmas*hostarch.PageSize}
+	ar := hostarch.AddrRange{addr, addr + 2*nvmas*checkpointimage.PageSize}
 	for i := uint64(0); i < nvmas; i++ {
-		if err := mm.MProtect(page(ar, 2*i), hostarch.PageSize, hostarch.ReadWrite, false /* growsDown */); err != nil {
+		if err := mm.MProtect(page(ar, 2*i), checkpointimage.PageSize, hostarch.ReadWrite, false /* growsDown */); err != nil {
 			t.Fatalf("MProtect: %v", err)
 		}
 	}
@@ -469,7 +470,7 @@ func TestDirtyTrackingArmUnmapsTogether(t *testing.T) {
 			fault(t, ctx, mm, page(ar, 2*i), hostarch.Write)
 		}
 		before := as.unmaps
-		mm.ArmDirtyTracking(hostarch.PageSize)
+		mm.ArmDirtyTracking(checkpointimage.PageSize)
 		if got := as.unmaps - before; got != want {
 			t.Errorf("armed with %d unmaps, want %d", got, want)
 		}
@@ -483,11 +484,11 @@ func TestDirtyTrackingArmUnmapsTogether(t *testing.T) {
 
 	// A page only read, in a mapping between two of them, stays mapped.
 	middle := page(ar, nvmas+1)
-	if err := mm.MProtect(middle, hostarch.PageSize, hostarch.Read, false /* growsDown */); err != nil {
+	if err := mm.MProtect(middle, checkpointimage.PageSize, hostarch.Read, false /* growsDown */); err != nil {
 		t.Fatalf("MProtect: %v", err)
 	}
 	fault(t, ctx, mm, middle, hostarch.Read)
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	fault(t, ctx, mm, middle, hostarch.Read)
 	arm(2)
 	if _, ok := as.pages[middle]; !ok {
@@ -502,7 +503,7 @@ func TestDirtyTrackingRearm(t *testing.T) {
 	for i := uint64(0); i < 64; i++ {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	for _, i := range []uint64{1, 3, 5, 7, 40} {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
@@ -511,7 +512,7 @@ func TestDirtyTrackingRearm(t *testing.T) {
 	// Re-arming makes the written units write-protected again, with one unmap
 	// for the vma however many units were written, and merges the pmas.
 	unmaps := as.unmaps
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	if got := as.unmaps - unmaps; got != 1 {
 		t.Errorf("re-arming unmapped %d times, want once", got)
 	}
@@ -537,7 +538,7 @@ func TestDirtyTrackingMProtect(t *testing.T) {
 	for i := uint64(0); i < 8; i++ {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 	// Making the memory read-only and then writable again must not make it
 	// writable without tracking.
@@ -567,7 +568,7 @@ func TestDirtyTrackingForkCopyOnWrite(t *testing.T) {
 	for i := uint64(0); i < 8; i++ {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 
 	child, err := mm.Fork(ctx)
@@ -593,7 +594,7 @@ func TestDirtyTrackingForkCopyOnWrite(t *testing.T) {
 	if !s.Contains(written.Start) {
 		t.Errorf("the parent's write after the child exited is not dirty")
 	}
-	if s.Bytes() < 2*hostarch.PageSize {
+	if s.Bytes() < 2*checkpointimage.PageSize {
 		t.Errorf("dirty set has %d bytes, want at least the child's copy and the parent's write", s.Bytes())
 	}
 }
@@ -605,7 +606,7 @@ func TestDirtyTrackingSharedMemory(t *testing.T) {
 	for i := uint64(0); i < 8; i++ {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 	fault(t, ctx, mm, page(ar, 4), hostarch.Write)
 	if got, want := dirtyPages(t, mm, ar), []uint64{4}; !slices.Equal(got, want) {
@@ -616,7 +617,7 @@ func TestDirtyTrackingSharedMemory(t *testing.T) {
 func TestDirtyTrackingNewPMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, _ := dirtyTestMM(t, ctx)
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	// Memory first touched after arming is tracked from its first write.
 	ar := mmap(t, ctx, mm, 16, true /* private */)
 	fault(t, ctx, mm, page(ar, 0), hostarch.Read)
@@ -633,7 +634,7 @@ func TestDirtyTrackingMRemap(t *testing.T) {
 	for i := uint64(0); i < 8; i++ {
 		fault(t, ctx, mm, page(ar, i), hostarch.Write)
 	}
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 	newAddr, err := mm.MRemap(ctx, ar.Start, uint64(ar.Length()), 2*uint64(ar.Length()), MRemapOpts{Move: MRemapMayMove})
 	if err != nil {
@@ -650,7 +651,7 @@ func TestDirtyTrackingMRemap(t *testing.T) {
 func TestDirtyTrackingHugePMAs(t *testing.T) {
 	ctx := contexttest.Context(t)
 	mm, _ := dirtyTestMM(t, ctx)
-	ar := mmap(t, ctx, mm, 2*hostarch.HugePageSize/hostarch.PageSize, true /* private */)
+	ar := mmap(t, ctx, mm, 2*hugePageSize/checkpointimage.PageSize, true /* private */)
 	fault(t, ctx, mm, ar.Start, hostarch.Write)
 	mm.activeMu.Lock()
 	for pseg := mm.pmas.LowerBoundSegment(ar.Start); pseg.Ok() && pseg.Start() < ar.End; pseg = pseg.NextSegment() {
@@ -658,11 +659,11 @@ func TestDirtyTrackingHugePMAs(t *testing.T) {
 		pseg.ValuePtr().huge = true
 	}
 	mm.activeMu.Unlock()
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 	fault(t, ctx, mm, page(ar, 3), hostarch.Write)
 	// Huge pmas disarm whole huge pages.
-	if got := uint64(len(dirtyPages(t, mm, ar))); got != hostarch.HugePageSize/hostarch.PageSize {
+	if got := uint64(len(dirtyPages(t, mm, ar))); got != hugePageSize/checkpointimage.PageSize {
 		t.Errorf("%d dirty pages after a write to a huge pma, want a huge page", got)
 	}
 }
@@ -677,7 +678,7 @@ func TestDirtyTrackingSaveRestore(t *testing.T) {
 	mm, as := dirtyTestMM(t, ctx)
 	ar := mmap(t, ctx, mm, 4, true)
 	copyOut(t, ctx, mm, ar.Start, int(ar.Length()))
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	mm.mf.SwapDirty(true)
 
 	// Save and load mm's pmas, as a save and restore of mm do.
@@ -701,7 +702,7 @@ func TestDirtyTrackingSaveRestore(t *testing.T) {
 	if at := as.pages[page(ar, 1)]; !at.Write {
 		t.Errorf("page 1 mapped %v after a write fault, want writable", at)
 	}
-	copyOut(t, ctx, mm, page(ar, 2), hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 2), checkpointimage.PageSize)
 	if got, want := dirtyPages(t, mm, ar), []uint64{1, 2}; !slices.Equal(got, want) {
 		t.Errorf("dirty pages after restore: got %v, want %v", got, want)
 	}
@@ -741,7 +742,7 @@ func TestDirtyTrackingNegativeControls(t *testing.T) {
 					pgalloc.TestOnlyDisableDirtyMarkPath(tc.path)
 					t.Cleanup(func() { pgalloc.TestOnlyDisableDirtyMarkPath(pgalloc.DirtyMarkNone) })
 				}
-				mm.ArmDirtyTracking(hostarch.PageSize)
+				mm.ArmDirtyTracking(checkpointimage.PageSize)
 				for _, i := range []uint64{3, 9} {
 					if _, err := mm.CopyOut(ctx, page(ar, i), []byte{2}, usermem.IOOpts{}); err != nil {
 						t.Fatalf("CopyOut: %v", err)
@@ -774,13 +775,13 @@ func TestDirtyLimiter(t *testing.T) {
 	mm, _ := dirtyTestMM(t, ctx)
 	ar := mmap(t, ctx, mm, 16, true)
 	copyOut(t, ctx, mm, ar.Start, int(ar.Length()))
-	mm.ArmDirtyTracking(hostarch.PageSize)
+	mm.ArmDirtyTracking(checkpointimage.PageSize)
 	other, _ := dirtyTestMM(t, ctx)
 	otherAR := mmap(t, ctx, other, 16, true)
 	copyOut(t, ctx, other, otherAR.Start, int(otherAR.Length()))
-	other.ArmDirtyTracking(hostarch.PageSize)
+	other.ArmDirtyTracking(checkpointimage.PageSize)
 	const (
-		limit = 40 * hostarch.PageSize // bytes per second; 4 pages of burst
+		limit = 40 * checkpointimage.PageSize // bytes per second; 4 pages of burst
 		ms    = int64(time.Millisecond)
 	)
 	var l DirtyLimiter
@@ -790,17 +791,17 @@ func TestDirtyLimiter(t *testing.T) {
 
 	// A MemoryManager's first call of a session charges nothing dirtied
 	// before it.
-	copyOut(t, ctx, mm, page(ar, 0), hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 0), checkpointimage.PageSize)
 	if d := delay(mm, 1, 0); d != 0 {
 		t.Errorf("first delay of a session: got %v, want 0", d)
 	}
 	// Within the burst, no delay.
-	copyOut(t, ctx, mm, page(ar, 1), 3*hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 1), 3*checkpointimage.PageSize)
 	if d := delay(mm, 1, 0); d != 0 {
 		t.Errorf("delay within the burst: got %v, want 0", d)
 	}
 	// 6 pages more: 5 over the limit, which takes 125 ms to make up.
-	copyOut(t, ctx, mm, page(ar, 4), 6*hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 4), 6*checkpointimage.PageSize)
 	if d, want := delay(mm, 1, 0), 125*time.Millisecond; d != want {
 		t.Errorf("delay over the limit: got %v, want %v", d, want)
 	}
@@ -809,7 +810,7 @@ func TestDirtyLimiter(t *testing.T) {
 		t.Errorf("delay after making up the deficit: got %v, want 0", d)
 	}
 	// Writes to disarmed units are not charged.
-	copyOut(t, ctx, mm, page(ar, 4), 6*hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 4), 6*checkpointimage.PageSize)
 	if d := delay(mm, 1, 125*ms); d != 0 {
 		t.Errorf("delay after rewriting dirty units: got %v, want 0", d)
 	}
@@ -817,20 +818,20 @@ func TestDirtyLimiter(t *testing.T) {
 	// either; then its tasks dirty against the same limit: 4 pages of each
 	// use the refilled burst, and the delay goes to the one that charges
 	// past it.
-	copyOut(t, ctx, other, page(otherAR, 0), 2*hostarch.PageSize)
+	copyOut(t, ctx, other, page(otherAR, 0), 2*checkpointimage.PageSize)
 	if d := delay(other, 1, 125*ms); d != 0 {
 		t.Errorf("first delay of another MemoryManager in the session: got %v, want 0", d)
 	}
-	copyOut(t, ctx, mm, page(ar, 10), 4*hostarch.PageSize)
+	copyOut(t, ctx, mm, page(ar, 10), 4*checkpointimage.PageSize)
 	if d := delay(mm, 1, 225*ms); d != 0 {
 		t.Errorf("delay within the shared burst: got %v, want 0", d)
 	}
-	copyOut(t, ctx, other, page(otherAR, 2), 4*hostarch.PageSize)
+	copyOut(t, ctx, other, page(otherAR, 2), 4*checkpointimage.PageSize)
 	if d, want := delay(other, 1, 225*ms), 100*time.Millisecond; d != want {
 		t.Errorf("delay of another MemoryManager over the shared limit: got %v, want %v", d, want)
 	}
 	// A new session starts with full credit.
-	copyOut(t, ctx, other, page(otherAR, 6), 6*hostarch.PageSize)
+	copyOut(t, ctx, other, page(otherAR, 6), 6*checkpointimage.PageSize)
 	if d := delay(other, 2, 225*ms); d != 0 {
 		t.Errorf("first delay of a new session: got %v, want 0", d)
 	}
@@ -843,12 +844,12 @@ func TestDirtyLimiter(t *testing.T) {
 // AddressSpace only records mappings, so the fault is the Sentry's part of it.
 func BenchmarkFirstWrite(b *testing.B) {
 	const size = 64 << 20
-	for _, unit := range []uint64{DefaultDirtyTrackingUnit, hostarch.HugePageSize} {
+	for _, unit := range []uint64{DefaultDirtyTrackingUnit, hugePageSize} {
 		for _, cow := range []bool{false, true} {
 			b.Run(fmt.Sprintf("unit=%dK/cow=%v", unit>>10, cow), func(b *testing.B) {
 				ctx := contexttest.Context(b)
 				mm, _ := dirtyTestMM(b, ctx)
-				ar := mmap(b, ctx, mm, size/hostarch.PageSize, true /* private */)
+				ar := mmap(b, ctx, mm, size/checkpointimage.PageSize, true /* private */)
 				if _, err := mm.CopyOut(ctx, ar.Start, bytes.Repeat([]byte{1}, size), usermem.IOOpts{}); err != nil {
 					b.Fatalf("CopyOut: %v", err)
 				}
@@ -890,7 +891,7 @@ func BenchmarkFirstWrite(b *testing.B) {
 					}
 				}
 				b.StopTimer()
-				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(unit/hostarch.PageSize), "ns/page")
+				b.ReportMetric(float64(b.Elapsed().Nanoseconds())/float64(b.N)/float64(unit/checkpointimage.PageSize), "ns/page")
 			})
 		}
 	}
@@ -899,7 +900,7 @@ func BenchmarkFirstWrite(b *testing.B) {
 // BenchmarkUnitCopy measures the copy of a unit of memory into a new buffer,
 // the part of a copy-on-write save's capture that its size decides.
 func BenchmarkUnitCopy(b *testing.B) {
-	for _, unit := range []int{DefaultDirtyTrackingUnit, hostarch.HugePageSize} {
+	for _, unit := range []int{DefaultDirtyTrackingUnit, hugePageSize} {
 		b.Run(fmt.Sprintf("unit=%dK", unit>>10), func(b *testing.B) {
 			src := bytes.Repeat([]byte{1}, 64<<20)
 			units := len(src) / unit

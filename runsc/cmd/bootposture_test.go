@@ -28,11 +28,13 @@ import (
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/container"
 	"gvisor.dev/gvisor/runsc/gvisorbinaries"
 	"gvisor.dev/gvisor/runsc/sandbox"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // This test checks the security posture of the Sentry (`boot`) process.
@@ -42,10 +44,11 @@ import (
 const postureFDLimit = 4096
 
 type postureCase struct {
-	name           string
-	directfs       bool
-	network        config.NetworkType
-	extraFDClasses []string
+	name             string
+	directfs         bool
+	suppressDirectFS bool
+	network          config.NetworkType
+	extraFDClasses   []string
 
 	// platform overrides the gVisor platform; leave empty to use the default.
 	platform string
@@ -68,6 +71,7 @@ func TestBootPosture(t *testing.T) {
 	for _, tc := range []postureCase{
 		{name: "default", directfs: true, network: config.NetworkSandbox},
 		{name: "hostinet", directfs: true, network: config.NetworkHost},
+		{name: "directfs_suppressed", directfs: true, suppressDirectFS: true, network: config.NetworkSandbox},
 		{name: "no_directfs", directfs: false, network: config.NetworkSandbox},
 		{name: "no_directfs_hostinet", directfs: false, network: config.NetworkHost},
 		{name: "kvm", directfs: true, network: config.NetworkSandbox, platform: "kvm", extraFDClasses: sandboxposture.KVMFDClasses()},
@@ -114,6 +118,8 @@ func testBootPosture(t *testing.T, tc postureCase) {
 		conf.FDLimit = tc.fdLimit
 	}
 	conf.EnableCoreTags = tc.coreTags
+	// The Sentry must not hold the error log after it starts the container.
+	conf.LogFilename = filepath.Join(t.TempDir(), "error.log")
 	// testutil.TestConfig sets this so that tests can run without privileges.
 	// Undo it here since we do want to test the non-test case.
 	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = false
@@ -153,6 +159,26 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	defer stop()
 
 	spec := testutil.NewSpecWithArgs("/bin/sleep", "10000")
+	if tc.suppressDirectFS {
+		spec.Annotations[sentryapi.RootfsPrefix+"source"] = spec.Root.Path
+		spec.Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
+		spec.Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
+		for i, m := range spec.Mounts {
+			if !specutils.IsGoferMount(m) {
+				continue
+			}
+			source, err := filepath.EvalSymlinks(m.Source)
+			if err != nil {
+				t.Fatalf("Resolving mount source %q: %v", m.Source, err)
+			}
+			spec.Mounts[i].Source = source
+			prefix := fmt.Sprintf("%smount%d.", sentryapi.MountPrefix, i)
+			spec.Annotations[prefix+"source"] = source
+			spec.Annotations[prefix+"type"] = "bind"
+			spec.Annotations[prefix+"share"] = "shared"
+			spec.Annotations[prefix+"directfs"] = "off"
+		}
+	}
 	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
 	if err != nil {
 		t.Fatalf("Error setting up container: %v", err)
@@ -175,6 +201,7 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	}
 	opts := sandboxposture.ExpectedOpts{
 		DirectFS:             tc.directfs,
+		NoDirectFSMounts:     tc.suppressDirectFS,
 		NetworkMode:          tc.network.String(),
 		EnableRaw:            conf.EnableRaw,
 		RequiresCapSysPtrace: sandboxposture.PlatformCapSysPtrace[conf.Platform],
@@ -198,6 +225,17 @@ func testBootPosture(t *testing.T, tc postureCase) {
 	}
 
 	pid := c.Sandbox.Getpid()
+	// Wait for the control server to be responsive.
+	if _, err := c.Sandbox.Stacks(); err != nil {
+		t.Fatalf("Error getting the stacks of the created sandbox: %v", err)
+	}
+	created, err := sandboxposture.Collect(sandboxposture.Opts{PID: pid, RefPID: os.Getpid()})
+	if err != nil {
+		t.Fatalf("Error collecting posture of created sandbox %d: %v", pid, err)
+	}
+	if created.FDs.Counts[sandboxposture.FDErrorLog] == 0 {
+		t.Errorf("Created sandbox %d does not hold the error log %q", pid, conf.LogFilename)
+	}
 	if err := c.Start(conf); err != nil {
 		t.Fatalf("Error starting container: %v", err)
 	}
@@ -224,6 +262,17 @@ func testBootPosture(t *testing.T, tc postureCase) {
 
 func checkGoferPosture(t *testing.T, pid int) {
 	t.Helper()
+	var statfs unix.Statfs_t
+	path := fmt.Sprintf("/proc/%d/root/..", pid)
+	if err := unix.Statfs(path, &statfs); err != nil {
+		t.Fatalf("Statfs(%q): %v", path, err)
+	}
+	if statfs.Type != unix.TMPFS_MAGIC {
+		t.Errorf("Parent of gofer root: filesystem type = %#x, want %#x (tmpfs)", statfs.Type, unix.TMPFS_MAGIC)
+	}
+	if want := int64(unix.ST_RDONLY | unix.ST_NOSUID | unix.ST_NODEV | unix.ST_NOEXEC); statfs.Flags&want != want {
+		t.Errorf("Parent of gofer root: mount flags = %#x, want all of %#x", statfs.Flags, want)
+	}
 	rawEnv, err := os.ReadFile(fmt.Sprintf("/proc/%d/environ", pid))
 	if err != nil {
 		t.Fatalf("Reading gofer environ: %v", err)

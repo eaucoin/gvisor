@@ -45,6 +45,6 @@ go_test(
         "collector_test.go",
         "prepare_test.go",
     ],
-    library = ":state",
+    embed = [":state"],
     deps = ["//pkg/state"],
 )

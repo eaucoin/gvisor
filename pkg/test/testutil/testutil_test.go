@@ -15,10 +15,15 @@
 package testutil
 
 import (
+	"fmt"
 	"io"
+	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"gvisor.dev/gvisor/runsc/config"
 )
 
 func TestWaitUntilRead(t *testing.T) {
@@ -76,5 +81,101 @@ func TestReadUntilCanceled(t *testing.T) {
 			for range result {
 			}
 		})
+	}
+}
+
+func TestTestIndicesForShard(t *testing.T) {
+	const (
+		partitions  = 3
+		bazelShards = 2
+	)
+	defer func(p, tp int) { *partition, *totalPartitions = p, tp }(*partition, *totalPartitions)
+	*totalPartitions = partitions
+	t.Setenv("TEST_TOTAL_SHARDS", strconv.Itoa(bazelShards))
+
+	// Shards that ran the first test of some target.
+	firstTestShards := make(map[int]struct{})
+	for target := 0; target < 20; target++ {
+		t.Setenv("TEST_TARGET", fmt.Sprintf("//test:target_%d", target))
+		for numTests := 0; numTests < 10; numTests++ {
+			runs := make([]int, numTests)
+			for p := 1; p <= partitions; p++ {
+				*partition = p
+				for s := 0; s < bazelShards; s++ {
+					t.Setenv("TEST_SHARD_INDEX", strconv.Itoa(s))
+					indices, err := TestIndicesForShard(numTests)
+					if err != nil {
+						t.Fatalf("TestIndicesForShard(%d) failed: %v", numTests, err)
+					}
+					for _, i := range indices {
+						runs[i]++
+						if i == 0 {
+							firstTestShards[(p-1)*bazelShards+s] = struct{}{}
+						}
+					}
+				}
+			}
+			for i, n := range runs {
+				if n != 1 {
+					t.Errorf("target %d with %d tests: test %d ran %d times, want 1", target, numTests, i, n)
+				}
+			}
+		}
+	}
+	if len(firstTestShards) == 1 {
+		t.Errorf("the first test of every target ran on the same shard")
+	}
+}
+
+func TestConfigForBenchmarkExplicitlySet(t *testing.T) {
+	var conf *config.Config
+	res := testing.Benchmark(func(b *testing.B) {
+		if conf == nil {
+			conf = ConfigForBenchmark(b)
+		}
+	})
+	if res.N == 0 || conf == nil {
+		t.Fatalf("ConfigForBenchmark failed inside testing.Benchmark (N=%d)", res.N)
+	}
+	wantFlags := map[string]string{
+		"allow-packet-socket-write": "true",
+		"allow-suid":                "true",
+		"debug":                     "false",
+		"host-settings":             config.HostSettingsEnforce.String(),
+		"log-packets":               "false",
+		"net-raw":                   "true",
+		"network":                   config.NetworkNone.String(),
+		"oci-seccomp":               "true",
+		"strace":                    "false",
+		"systemd-cgroup":            strconv.FormatBool(isCgroupV2()),
+		"TESTONLY-unsafe-nonroot":   "true",
+		"watchdog-action":           "panic",
+	}
+	gotFlags := conf.ToFlags()
+	for name, val := range wantFlags {
+		if !conf.IsFlagExplicitlySet(name) {
+			t.Errorf("IsFlagExplicitlySet(%q) = false, want true", name)
+		}
+		wantArg := fmt.Sprintf("--%s=%s", name, val)
+		if !slices.Contains(gotFlags, wantArg) {
+			t.Errorf("ToFlags() missing %q; got %v", wantArg, gotFlags)
+		}
+	}
+	for _, arg := range gotFlags {
+		kv, hasPrefix := strings.CutPrefix(arg, "--")
+		name, _, hasEq := strings.Cut(kv, "=")
+		if !hasPrefix || !hasEq {
+			t.Errorf("unexpected ToFlags() entry %q", arg)
+			continue
+		}
+		if name == "root" {
+			continue // Populated by config.NewFromFlags via DefaultRootDir().
+		}
+		if !conf.IsFlagExplicitlySet(name) {
+			t.Errorf("ToFlags() emitted non-explicit flag %q (set via FlagSet.Set instead)", arg)
+		}
+		if _, ok := wantFlags[name]; !ok {
+			t.Errorf("ToFlags() emitted unexpected flag %q; update wantFlags", arg)
+		}
 	}
 }

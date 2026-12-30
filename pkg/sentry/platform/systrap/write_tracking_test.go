@@ -15,14 +15,12 @@
 package systrap
 
 import (
-	"fmt"
 	"os"
 	"slices"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/bpf"
 	pkgcontext "gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
@@ -36,6 +34,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/platform"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/stubfilter"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/testutil"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -71,7 +70,7 @@ func newWriteTrackingTest(t *testing.T, pages uint64) *writeTrackingTest {
 		t.Fatalf("NewMemoryFile: %v", err)
 	}
 	t.Cleanup(mf.Destroy)
-	fr, err := mf.Allocate(pages*hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
+	fr, err := mf.Allocate(pages*checkpointimage.PageSize, pgalloc.AllocOpts{Kind: usage.Anonymous})
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
@@ -98,7 +97,7 @@ func (wt *writeTrackingTest) switchOnce(ac *arch.Context64) {
 // store makes the program store to page i of the mapping at dataAddr.
 func (wt *writeTrackingTest) store(i uint64) {
 	wt.t.Helper()
-	wt.ac.SetReturn(uintptr(dataAddr) + uintptr(i*hostarch.PageSize))
+	wt.ac.SetReturn(uintptr(dataAddr) + uintptr(i*checkpointimage.PageSize))
 	wt.switchOnce(wt.ac)
 }
 
@@ -121,9 +120,9 @@ func (wt *writeTrackingTest) dirty(harvest bool) []uint64 {
 	}
 	s := wt.mf.SwapDirty(true /* paused */)
 	var pages []uint64
-	for off := wt.fr.Start; off < wt.fr.End; off += hostarch.PageSize {
+	for off := wt.fr.Start; off < wt.fr.End; off += checkpointimage.PageSize {
 		if s.Contains(off) {
-			pages = append(pages, (off-wt.fr.Start)/hostarch.PageSize)
+			pages = append(pages, (off-wt.fr.Start)/checkpointimage.PageSize)
 		}
 	}
 	return pages
@@ -153,7 +152,7 @@ func TestWriteTracking(t *testing.T) {
 	// Unmapping or replacing a mapping harvests it first: its write-protection
 	// state is lost with it.
 	wt.store(7)
-	wt.as.Unmap(dataAddr+7*hostarch.PageSize, hostarch.PageSize)
+	wt.as.Unmap(dataAddr+7*checkpointimage.PageSize, checkpointimage.PageSize)
 	wt.checkDirty("after unmapping a stored page", false, 7)
 	wt.store(9)
 	wt.mapPages()
@@ -167,7 +166,7 @@ func TestWriteTracking(t *testing.T) {
 	pgalloc.TestOnlyDisableDirtyMarkPath(pgalloc.DirtyMarkUffdUnmap)
 	defer pgalloc.TestOnlyDisableDirtyMarkPath(pgalloc.DirtyMarkNone)
 	wt.store(3)
-	wt.as.Unmap(dataAddr+3*hostarch.PageSize, hostarch.PageSize)
+	wt.as.Unmap(dataAddr+3*checkpointimage.PageSize, checkpointimage.PageSize)
 	wt.checkDirty("after unmapping a stored page with DirtyMarkUffdUnmap disabled", true)
 }
 
@@ -201,57 +200,48 @@ func TestWriteTrackingDeadStub(t *testing.T) {
 
 // TestStubSeccompFilterWriteTracking checks the system calls that the stubs'
 // seccomp filter allows for write tracking: userfaultfd with exactly the flags
-// of hostmm.UserfaultfdFlags, and mprotect to PROT_NONE or to a protection
-// with PROT_WRITE; and that it allows neither without write tracking.
+// of hostmm.UserfaultfdFlags, and mprotect of guest mappings to PROT_NONE or to
+// a protection with PROT_WRITE, both from the stub's init code only; and that
+// it allows neither without write tracking.
 func TestStubSeccompFilterWriteTracking(t *testing.T) {
+	guest := uint64(dataAddr)
+	userfaultfd := func(flags uint64) [6]uint64 { return [6]uint64{flags} }
+	mprotect := func(prot uint64) [6]uint64 { return [6]uint64{guest, uint64(checkpointimage.PageSize), prot} }
+	f := compileStubFilters(t, testLayout(testMaxUserAddr, testStubStart))
 	for _, tc := range []struct {
+		name  string
 		sysno uintptr
-		arg   uintptr // the first argument of userfaultfd, the third of mprotect
-		allow bool    // with write tracking
+		ip    uint64
+		args  [6]uint64
+		allow bool // with write tracking
 	}{
-		{unix.SYS_USERFAULTFD, hostmm.UserfaultfdFlags, true},
-		{unix.SYS_USERFAULTFD, unix.O_CLOEXEC | unix.O_NONBLOCK, false},
-		{unix.SYS_USERFAULTFD, unix.O_CLOEXEC | linux.UFFD_USER_MODE_ONLY, false},
-		{unix.SYS_USERFAULTFD, 0, false},
-		{unix.SYS_MPROTECT, unix.PROT_NONE, true},
-		{unix.SYS_MPROTECT, unix.PROT_WRITE, true},
-		{unix.SYS_MPROTECT, unix.PROT_READ | unix.PROT_WRITE, true},
-		{unix.SYS_MPROTECT, unix.PROT_WRITE | unix.PROT_EXEC, true},
-		{unix.SYS_MPROTECT, unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC, true},
-		{unix.SYS_MPROTECT, unix.PROT_READ, false},
-		{unix.SYS_MPROTECT, unix.PROT_EXEC, false},
-		{unix.SYS_MPROTECT, unix.PROT_READ | unix.PROT_EXEC, false},
-		{unix.SYS_MPROTECT, unix.PROT_READ | unix.PROT_WRITE | unix.PROT_GROWSDOWN, false},
+		{"userfaultfd", unix.SYS_USERFAULTFD, testInitIP, userfaultfd(hostmm.UserfaultfdFlags), true},
+		{"userfaultfd_sysmsg", unix.SYS_USERFAULTFD, testSysmsgIP, userfaultfd(hostmm.UserfaultfdFlags), false},
+		{"userfaultfd_guest", unix.SYS_USERFAULTFD, testGuestIP, userfaultfd(hostmm.UserfaultfdFlags), false},
+		{"userfaultfd_kernel_mode", unix.SYS_USERFAULTFD, testInitIP, userfaultfd(unix.O_CLOEXEC | unix.O_NONBLOCK), false},
+		{"userfaultfd_blocking", unix.SYS_USERFAULTFD, testInitIP, userfaultfd(unix.O_CLOEXEC | linux.UFFD_USER_MODE_ONLY), false},
+		{"userfaultfd_no_flags", unix.SYS_USERFAULTFD, testInitIP, userfaultfd(0), false},
+		{"mprotect_none", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_NONE), true},
+		{"mprotect_w", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_WRITE), true},
+		{"mprotect_rw", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_READ | unix.PROT_WRITE), true},
+		{"mprotect_wx", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_WRITE | unix.PROT_EXEC), true},
+		{"mprotect_rwx", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_EXEC), true},
+		{"mprotect_r", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_READ), false},
+		{"mprotect_x", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_EXEC), false},
+		{"mprotect_rx", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_READ | unix.PROT_EXEC), false},
+		{"mprotect_growsdown", unix.SYS_MPROTECT, testInitIP, mprotect(unix.PROT_READ | unix.PROT_WRITE | unix.PROT_GROWSDOWN), false},
+		{"mprotect_sysmsg", unix.SYS_MPROTECT, testSysmsgIP, mprotect(unix.PROT_READ | unix.PROT_WRITE), false},
+		{"mprotect_guest", unix.SYS_MPROTECT, testGuestIP, mprotect(unix.PROT_READ | unix.PROT_WRITE), false},
+		{"mprotect_stub", unix.SYS_MPROTECT, testInitIP, [6]uint64{testStubStart, uint64(checkpointimage.PageSize), unix.PROT_READ | unix.PROT_WRITE}, false},
+		{"mprotect_past_guest", unix.SYS_MPROTECT, testInitIP, [6]uint64{testMaxUserAddr, uint64(checkpointimage.PageSize), unix.PROT_READ | unix.PROT_WRITE}, false},
 	} {
-		for _, trackWrites := range []bool{false, true} {
-			t.Run(fmt.Sprintf("sysno=%d/arg=%#x/trackWrites=%t", tc.sysno, tc.arg, trackWrites), func(t *testing.T) {
-				name := stubfilter.StubProcessName
-				if trackWrites {
-					name = stubfilter.StubProcessWriteTrackingName
+		for _, prog := range []string{progStub, stubfilter.WriteTrackingName(progStub)} {
+			t.Run(tc.name+"/"+prog, func(t *testing.T) {
+				want := trap
+				if tc.allow && prog != progStub {
+					want = allow
 				}
-				instrs := renderStubFilter(name, stubfilter.StubProcessVars(uint64(stubStart), uint64(stubROMapEnd-stubStart)))
-				p, err := bpf.Compile(instrs, true /* optimize */)
-				if err != nil {
-					t.Fatalf("bpf.Compile: %v", err)
-				}
-				data := linux.SeccompData{
-					Nr:   int32(tc.sysno),
-					Arch: seccomp.LINUX_AUDIT_ARCH,
-				}
-				if tc.sysno == unix.SYS_MPROTECT {
-					data.Args = [6]uint64{uint64(dataAddr), hostarch.PageSize, uint64(tc.arg)}
-				} else {
-					data.Args[0] = uint64(tc.arg)
-				}
-				got, err := bpf.Exec[bpf.NativeEndian](p, seccomp.DataAsBPFInput(&data, make([]byte, data.SizeBytes())))
-				if err != nil {
-					t.Fatalf("bpf.Exec: %v", err)
-				}
-				want := uint32(linux.SECCOMP_RET_TRAP)
-				if tc.allow && trackWrites {
-					want = uint32(linux.SECCOMP_RET_ALLOW)
-				}
-				if got != want {
+				if got := f.run(t, prog, seccomp.LINUX_AUDIT_ARCH, tc.sysno, tc.ip, tc.args); got != want {
 					t.Errorf("filter returned %#x, want %#x", got, want)
 				}
 			})

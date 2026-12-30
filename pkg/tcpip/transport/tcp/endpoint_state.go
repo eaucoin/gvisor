@@ -17,6 +17,7 @@ package tcp
 import (
 	"context"
 	"fmt"
+	"net/netip"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/log"
@@ -179,15 +180,16 @@ func (e *Endpoint) closeEndpointAtRestore() {
 //
 // +checklocksexclude:e.segmentQueue.mu
 // +checklocksexclude:e.pendingProcessingMu
-func (e *Endpoint) Restore(s *stack.Stack) {
+func (e *Endpoint) Restore(_ *stack.Stack) {
 	if !e.EndpointState().closed() {
-		e.keepalive.timer.init(s.Clock(), timerHandler(e, e.keepaliveTimerExpired))
+		e.keepalive.timer.init(e, e.keepaliveTimerExpired)
 	}
 	if snd := e.snd; snd != nil {
-		snd.resendTimer.init(s.Clock(), timerHandler(e, e.snd.retransmitTimerExpired))
-		snd.reorderTimer.init(s.Clock(), timerHandler(e, e.snd.rc.reorderTimerExpired))
-		snd.probeTimer.init(s.Clock(), timerHandler(e, e.snd.probeTimerExpired))
-		snd.corkTimer.init(s.Clock(), timerHandler(e, e.snd.corkTimerExpired))
+		snd.resendTimer.init(e, e.snd.retransmitTimerExpired)
+		snd.reorderTimer.init(e, e.snd.rc.reorderTimerExpired)
+		snd.probeTimer.init(e, e.snd.probeTimerExpired)
+		snd.corkTimer.init(e, e.snd.corkTimerExpired)
+		snd.ackTimer.init(e, e.snd.ackTimerExpired)
 	}
 	e.ops.InitHandler(e, e.stack, GetTCPSendBufferLimits, GetTCPReceiveBufferLimits)
 	e.segmentQueue.thaw()
@@ -217,7 +219,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		if e.stack.AllowLiveTCPMigration() {
 			// Handle dual stack addresses.
 			netProto := e.NetProto
-			switch e.TransportEndpointInfo.ID.LocalAddress.BitLen() {
+			switch e.TransportEndpointInfo.ID.Local.Addr().BitLen() {
 			case header.IPv4AddressSizeBits:
 				netProto = header.IPv4ProtocolNumber
 			case header.IPv6AddressSizeBits:
@@ -226,7 +228,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			// Get the new local NIC for source IP and do a FindRoute here to
 			// identify if the network config is same. Then only attempt restore,
 			// else close the connection on our end.
-			r, err := e.stack.FindRoute(0, e.TransportEndpointInfo.ID.LocalAddress, e.TransportEndpointInfo.ID.RemoteAddress, netProto, false /* multicastLoop */)
+			r, err := e.stack.FindRoute(0, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), netProto, false /* multicastLoop */)
 			if err != nil {
 				e.closeEndpointAtRestore()
 				log.Infof("Cannot find the route %+v", e.TransportEndpointInfo.ID)
@@ -236,17 +238,14 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			r.Release()
 		}
 		bind()
-		if e.connectingAddress.BitLen() == 0 {
-			e.connectingAddress = e.TransportEndpointInfo.ID.RemoteAddress
+		if !e.connectingAddress.IsValid() {
+			e.connectingAddress = e.TransportEndpointInfo.ID.Remote.Addr()
 			// This endpoint is accepted by netstack but not yet by
 			// the app. If the endpoint is IPv6 but the remote
 			// address is IPv4, we need to connect as IPv6 so that
 			// dual-stack mode can be properly activated.
-			if e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.RemoteAddress.BitLen() != header.IPv6AddressSizeBits {
-				e.connectingAddress = tcpip.AddrFrom16Slice(append(
-					[]byte{0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff},
-					e.TransportEndpointInfo.ID.RemoteAddress.AsSlice()...,
-				))
+			if e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.Remote.Addr().BitLen() != header.IPv6AddressSizeBits {
+				e.connectingAddress = netip.AddrFrom16(e.TransportEndpointInfo.ID.Remote.Addr().As16())
 			}
 		}
 		// Reset the scoreboard to reinitialize the sack information as
@@ -255,7 +254,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// Unregister the endpoint before registering again during Connect.
 		e.stack.UnregisterTransportEndpoint(e.effectiveNetProtos, header.TCPProtocolNumber, e.TransportEndpointInfo.ID, e, e.boundPortFlags, e.boundBindToDevice)
 		e.mu.Lock()
-		err := e.connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.RemotePort}, false /* handshake */)
+		err := e.connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.Remote.Port()}, false /* handshake */)
 		if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 			log.Warningf("TCP endpoint connect failed for connected endpoint with ID: %+v err: %v", id, err)
 			e.mu.Unlock()
@@ -269,7 +268,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 		// that the socket is closed correctly.
 		switch epState {
 		case StateFinWait2:
-			e.finWait2Timer = e.stack.Clock().AfterFunc(e.tcpLingerTimeout, e.finWait2TimerExpired)
+			e.maybeStartFinWait2TimerLocked()
 		case StateTimeWait:
 			e.timeWaitTimer = e.stack.Clock().AfterFunc(e.getTimeWaitDuration(), e.timeWaitTimerExpired)
 		}
@@ -278,6 +277,30 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			// Rearm the timer if TCP_CORK is enabled which will
 			// drain all the segments in the queue after restore.
 			e.snd.corkTimer.enable(MinRTO)
+		}
+		// Rearm the retransmission timer, which also drives zero-window
+		// probing and stands in for any RACK timer that was pending at save.
+		if e.snd.writeNext != nil && e.snd.SndWnd == 0 {
+			e.snd.enableZeroWindowProbing()
+		} else if e.snd.SndUna != e.snd.SndNxt {
+			e.snd.resendTimer.enable(e.snd.RTO)
+		}
+		if e.snd.resendTimer.enabled() {
+			// The sender waits on the peer's ACKs, and ACKs that arrived
+			// after save are lost. A probe makes the peer reply with its
+			// current ACK and window, so the sender does not wait for the
+			// timer, which would resend data that the peer may already
+			// have and reset the congestion window. A peer in this stack
+			// drops segments until its own restore, so the probe is sent
+			// once all endpoints are restored.
+			e.protocol.mu.Lock()
+			e.protocol.restoreProbes = append(e.protocol.restoreProbes, e)
+			e.protocol.mu.Unlock()
+		}
+		e.rcv.delayedACK = e.protocol.delayedACKEnabled()
+		if e.rcv.RcvNxt != e.snd.MaxSentAck {
+			// Rearm the timer for an ACK that was delayed at save.
+			e.snd.ackTimer.enable(delayedAckTimeout)
 		}
 		e.mu.Unlock()
 		e.requeueOnRestore()
@@ -292,7 +315,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			e.setEndpointState(StateListen)
 			// Initialize the listening context.
 			rcvWnd := seqnum.Size(e.receiveBufferAvailable())
-			e.listenCtx = newListenContext(e.stack, e.protocol, e, rcvWnd, e.ops.GetV6Only(), e.NetProto)
+			e.listenCtx = newListenContext(e.stack, e.protocol, rcvWnd, e.ops.GetV6Only(), e.NetProto)
 			e.UnlockUser()
 			e.requeueOnRestore()
 			listenLoading.Done()
@@ -305,7 +328,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			connectedLoading.Wait()
 			listenLoading.Wait()
 			bind()
-			err := e.Connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.RemotePort})
+			err := e.Connect(tcpip.FullAddress{NIC: e.boundNICID, Addr: e.connectingAddress, Port: e.TransportEndpointInfo.ID.Remote.Port()})
 			if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
 				log.Warningf("TCP endpoint connect failed for connecting endpoint with ID: %+v err: %v", id, err)
 				e.Close()
@@ -324,7 +347,7 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			bind()
 			e.mu.Lock()
 			e.setEndpointState(epState)
-			r, err := e.stack.FindRoute(e.boundNICID, e.TransportEndpointInfo.ID.LocalAddress, e.TransportEndpointInfo.ID.RemoteAddress, e.effectiveNetProtos[0], false /* multicastLoop */)
+			r, err := e.stack.FindRoute(e.boundNICID, e.TransportEndpointInfo.ID.Local.Addr(), e.TransportEndpointInfo.ID.Remote.Addr(), e.effectiveNetProtos[0], false /* multicastLoop */)
 			if err != nil {
 				e.mu.Unlock()
 				log.Warningf("FindRoute failed when restoring endpoint w/ ID: %+v err: %v", id, err)
@@ -354,8 +377,10 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 			tcpip.AsyncLoading.Done()
 		}()
 	case epState == StateClose:
+		e.mu.Lock()
 		e.isPortReserved = false
 		e.state.Store(uint32(StateClose))
+		e.mu.Unlock()
 		e.stack.CompleteTransportEndpointCleanup(e)
 		tcpip.DeleteDanglingEndpoint(e)
 	case epState == StateError:
@@ -370,6 +395,19 @@ func (e *Endpoint) Restore(s *stack.Stack) {
 // +checklocksexclude:e.segmentQueue.mu
 func (e *Endpoint) Resume() {
 	e.segmentQueue.thaw()
+}
+
+// sendRestoreProbe sends an ACK probe to the peer if the endpoint is still
+// connected, has a route, and still waits on its peer. The retransmission timer
+// covers a probe that fails to send.
+//
+// +checklocksexclude:e.mu
+func (e *Endpoint) sendRestoreProbe() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.EndpointState().connected() && e.route != nil && e.snd.resendTimer.enabled() {
+		e.snd.sendAckProbe()
+	}
 }
 
 // requeueOnRestore re-adds the endpoint to its processor's run-queue if it has

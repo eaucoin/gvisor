@@ -44,7 +44,7 @@ import (
 // LINT.IfChange
 
 const (
-	openFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC
+	openFlags = unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NOCTTY
 
 	// UNIX_PATH_MAX as defined in include/uapi/linux/un.h.
 	unixPathMax = 108
@@ -54,6 +54,9 @@ const (
 
 // Config holds configuration options for the fsgofer server.
 type Config struct {
+	// DeviceGofer indicates whether this gofer serves /dev for the sentry's device proxies.
+	DeviceGofer bool
+
 	// HostUDS signals whether the gofer can connect to host unix domain sockets.
 	HostUDS config.HostUDS
 
@@ -92,6 +95,12 @@ type Config struct {
 	// unix sockets are open, the gofer was permitted to drop its own
 	// supplementary groups.
 	CanSetGroups bool
+
+	// RejectDirOrSymlinkRoot rejects mounting a directory or symlink root.
+	// Set when the gofer's seccomp filter was narrowed on the assumption that
+	// this connection's mount root is neither a directory nor a symlink, to
+	// guard against the path changing type before Mount opens it.
+	RejectDirOrSymlinkRoot bool
 }
 
 var procSelfFD *rwfd.FD
@@ -105,6 +114,15 @@ func OpenProcSelfFD(path string) error {
 	}
 	procSelfFD = rwfd.New(d)
 	return nil
+}
+
+// ProcSelfFD returns the open /proc/self/fd directory FD, or -1 if it has not
+// been opened.
+func ProcSelfFD() int {
+	if procSelfFD == nil {
+		return -1
+	}
+	return procSelfFD.FD()
 }
 
 // ConnectionOpts returns the lisafs.ConnectionOpts for fsgofer.
@@ -135,6 +153,7 @@ var _ lisafs.ConnectionImpl = (*connectionImpl)(nil)
 //
 // +checklocksread:c.server.renameMu
 // +checklocksexclude:c.fdsMu
+// +checklocksexclude:mountNode.controlFDsMu
 func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*lisafs.ControlFD, lisafs.Statx, int, error) {
 	mountPath := mountNode.FilePath()
 	rootHostFD, err := tryOpen(func(flags int) (int, error) {
@@ -156,6 +175,14 @@ func (i *connectionImpl) Mount(c *lisafs.Connection, mountNode *lisafs.Node) (*l
 	if err := checkSupportedFileType(uint32(stat.Mode)); err != nil {
 		log.Warningf("Mount: checkSupportedFileType() failed for file %q with mode %#o: %v", mountPath, stat.Mode, err)
 		return nil, lisafs.Statx{}, -1, err
+	}
+
+	if i.config.RejectDirOrSymlinkRoot {
+		switch uint32(stat.Mode) & unix.S_IFMT {
+		case unix.S_IFDIR, unix.S_IFLNK:
+			log.Warningf("Mount: rejecting directory or symlink root %q with mode %#o", mountPath, stat.Mode)
+			return nil, lisafs.Statx{}, -1, unix.EPERM
+		}
 	}
 
 	clientHostFD := -1
@@ -248,6 +275,7 @@ var _ lisafs.ControlFDImpl = (*controlFDLisa)(nil)
 //
 // +checklocksread:parent.ControlFD.conn.server.renameMu
 // +checklocksexclude:parent.ControlFD.conn.fdsMu
+// +checklocksexclude:parent.ControlFD.node.childrenMu
 func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux.FileMode) *controlFDLisa {
 	var (
 		childFD    *controlFDLisa
@@ -255,7 +283,9 @@ func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux
 		parentNode = parent.Node()
 	)
 	parentNode.WithChildrenMu(func() {
-		childNode = parentNode.LookupChildLocked(name)
+		// TODO(gvisor.dev/issue/16868): Propagate WithChildrenMu's acquired lock
+		// into this callback.
+		childNode = parentNode.LookupChildLocked(name) // +checklocksignore
 		if childNode == nil {
 			// Common case. Performance hack which is used to allocate the node and
 			// its control FD together in the heap. For a well-behaving client, there
@@ -268,7 +298,7 @@ func newControlFDLisa(hostFD int, parent *controlFDLisa, name string, mode linux
 			}{}
 			childFD = &temp.fd
 			childNode = &temp.node
-			childNode.InitLocked(name, parentNode)
+			childNode.InitLocked(name, parentNode) // +checklocksignore
 		} else {
 			childNode.IncRef()
 			childFD = &controlFDLisa{}
@@ -310,8 +340,11 @@ func (fd *controlFDLisa) getParentFD() (int, string, error) {
 	}
 	// As a defense-in-depth measure, do not follow symlinks in the parent's path
 	// to prevent attackers from redirecting the parent to a different location.
+	// Unlike openat(2), openat2(2) fails with EINVAL when O_PATH is combined
+	// with flags other than O_CLOEXEC, O_DIRECTORY and O_NOFOLLOW, so
+	// openFlags (which has O_NOCTTY) can't be used here.
 	parent, err := unix.Openat2(unix.AT_FDCWD, path.Dir(filePath), &unix.OpenHow{
-		Flags:   uint64(openFlags | unix.O_PATH),
+		Flags:   unix.O_PATH | unix.O_CLOEXEC | unix.O_NOFOLLOW,
 		Resolve: unix.RESOLVE_NO_SYMLINKS,
 	})
 	return parent, path.Base(filePath), err
@@ -454,14 +487,25 @@ func (fd *controlFDLisa) SetStat(stat lisafs.SetStatReq) (failureMask uint32, fa
 	return
 }
 
+// walkHostFD obtains a control FD without opening a device for I/O on the
+// device gofer. An exclusive device such as a VFIO group must remain
+// available for the client's subsequent open.
+func (fd *controlFDLisa) walkHostFD(name string) (int, error) {
+	if fd.Conn().Impl().(*connectionImpl).config.DeviceGofer {
+		return unix.Openat(fd.hostFD, name, openFlags|unix.O_PATH, 0)
+	}
+	return tryOpen(func(flags int) (int, error) {
+		return unix.Openat(fd.hostFD, name, flags, 0)
+	})
+}
+
 // Walk implements lisafs.ControlFDImpl.Walk.
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) Walk(name string) (*lisafs.ControlFD, lisafs.Statx, error) {
-	childHostFD, err := tryOpen(func(flags int) (int, error) {
-		return unix.Openat(fd.hostFD, name, flags, 0)
-	})
+	childHostFD, err := fd.walkHostFD(name)
 	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
@@ -567,6 +611,9 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 			})
 			return nil, -1, unix.EPERM
 		}
+		// Open must never wait in open(2) for a peer, whatever flags the
+		// client sends: the Sentry emulates blocking opens of named pipes.
+		flags |= unix.O_NONBLOCK
 	case unix.S_IFSOCK:
 		if !impl.config.HostUDS.AllowOpen() {
 			logRejectedUdsOpenOnce.Do(func() {
@@ -597,6 +644,8 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 	if err != nil {
 		return nil, -1, err
 	}
+	cu := cleanup.Make(func() { unix.Close(openHostFD) })
+	defer cu.Clean()
 
 	hostFDToDonate := -1
 	switch {
@@ -622,6 +671,7 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 	}
 
 	openFD := fd.newOpenFDLisa(openHostFD, flags)
+	cu.Release()
 	return openFD.FD(), hostFDToDonate, nil
 }
 
@@ -629,6 +679,7 @@ func (fd *controlFDLisa) Open(flags uint32) (*lisafs.OpenFD, int, error) {
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lisafs.GID, name string, flags uint32) (*lisafs.ControlFD, lisafs.Statx, *lisafs.OpenFD, int, error) {
 	createFlags := unix.O_CREAT | unix.O_EXCL | unix.O_RDONLY | unix.O_NONBLOCK | openFlags
 	childHostFD, err := unix.Openat(fd.hostFD, name, createFlags, uint32(mode&^linux.FileTypeMask))
@@ -683,6 +734,7 @@ func (fd *controlFDLisa) OpenCreate(mode linux.FileMode, uid lisafs.UID, gid lis
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) Mkdir(mode linux.FileMode, uid lisafs.UID, gid lisafs.GID, name string) (*lisafs.ControlFD, lisafs.Statx, error) {
 	if err := unix.Mkdirat(fd.hostFD, name, uint32(mode&^linux.FileTypeMask)); err != nil {
 		return nil, lisafs.Statx{}, err
@@ -722,6 +774,7 @@ func (fd *controlFDLisa) Mkdir(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) Mknod(mode linux.FileMode, uid lisafs.UID, gid lisafs.GID, name string, minor uint32, major uint32) (*lisafs.ControlFD, lisafs.Statx, error) {
 	// Only allow creating regular files or overlayfs whiteouts. Linux's
 	// vfs_mknod() exempts whiteouts from the CAP_MKNOD check, so we do not need
@@ -778,6 +831,7 @@ func (fd *controlFDLisa) Mknod(mode linux.FileMode, uid lisafs.UID, gid lisafs.G
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) Symlink(name string, target string, uid lisafs.UID, gid lisafs.GID) (*lisafs.ControlFD, lisafs.Statx, error) {
 	if err := unix.Symlinkat(target, fd.hostFD, name); err != nil {
 		return nil, lisafs.Statx{}, err
@@ -811,6 +865,9 @@ func (fd *controlFDLisa) Symlink(name string, target string, uid lisafs.UID, gid
 
 // Link implements lisafs.ControlFDImpl.Link.
 //
+// The destination node's childrenMu must not be held. The destination is
+// supplied through an interface, so checklocks cannot name its node owner.
+//
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
 func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.ControlFD, lisafs.Statx, error) {
@@ -824,7 +881,9 @@ func (fd *controlFDLisa) Link(dir lisafs.ControlFDImpl, name string) (*lisafs.Co
 		return nil, lisafs.Statx{}, err
 	}
 	dirFD := dir.(*controlFDLisa)
-	if err := unix.Linkat(oldDirFD, oldName, dirFD.hostFD, name, 0); err != nil {
+	err = unix.Linkat(oldDirFD, oldName, dirFD.hostFD, name, 0)
+	_ = unix.Close(oldDirFD)
+	if err != nil {
 		return nil, lisafs.Statx{}, err
 	}
 	cu := cleanup.Make(func() {
@@ -1089,6 +1148,7 @@ func groupsAlreadySet(want, have []int) bool {
 //
 // +checklocksread:fd.ControlFD.conn.server.renameMu
 // +checklocksexclude:fd.ControlFD.conn.fdsMu
+// +checklocksexclude:fd.ControlFD.node.childrenMu
 func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMode, uid lisafs.UID, gid lisafs.GID) (*lisafs.ControlFD, lisafs.Statx, *lisafs.BoundSocketFD, int, error) {
 	if !fd.Conn().Impl().(*connectionImpl).config.HostUDS.AllowCreate() {
 		logRejectedUdsCreateOnce.Do(func() {
@@ -1136,7 +1196,7 @@ func (fd *controlFDLisa) BindAt(name string, sockType uint32, mode linux.FileMod
 		return nil, lisafs.Statx{}, nil, -1, err
 	}
 	cu.Add(func() {
-		_ = unix.Unlink(socketPath)
+		_ = unix.Unlinkat(fd.hostFD, name, 0)
 	})
 
 	sockFileFD, err := tryOpen(func(flags int) (int, error) {
@@ -1393,13 +1453,13 @@ func (fd *openFDLisa) Getdent64(count uint32, seek0 bool, recordDirent func(lisa
 			if virtualInos {
 				// The client also wants the device ID, which incurs an
 				// additional syscall per dirent.
-				stat, err := fsutil.StatAt(fd.hostFD, name)
-				if err != nil {
+				var stat unix.Statx_t
+				if err := unix.Statx(fd.hostFD, name, unix.AT_SYMLINK_NOFOLLOW|unix.AT_NO_AUTOMOUNT, unix.STATX_INO, &stat); err != nil {
 					log.Warningf("Getdent64: skipping file %q with failed stat, err: %v", path.Join(fd.ControlFD().FD().Node().FilePath(), name), err)
 					return
 				}
-				dirent.DevMinor = primitive.Uint32(unix.Minor(stat.Dev))
-				dirent.DevMajor = primitive.Uint32(unix.Major(stat.Dev))
+				dirent.DevMinor = primitive.Uint32(stat.Dev_minor)
+				dirent.DevMajor = primitive.Uint32(stat.Dev_major)
 			}
 			recordDirent(dirent)
 			bytesRead += int(reclen)

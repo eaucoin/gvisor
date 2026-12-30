@@ -15,15 +15,16 @@
 package istio_test
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"strconv"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
-	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -34,7 +35,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/link/sniffer"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 )
 
@@ -105,10 +105,10 @@ const (
 )
 
 var (
-	localIPv4Addr1   = testutil.MustParse4("10.0.0.1")
-	localIPv4Addr2   = testutil.MustParse4("10.0.0.2")
-	loopbackIPv4Addr = testutil.MustParse4("127.0.0.1")
-	remoteIPv4Addr1  = testutil.MustParse4("10.0.0.3")
+	localIPv4Addr1   = netip.AddrFrom4([4]byte{10, 0, 0, 1})
+	localIPv4Addr2   = netip.AddrFrom4([4]byte{10, 0, 0, 2})
+	loopbackIPv4Addr = netip.AddrFrom4([4]byte{127, 0, 0, 1})
+	remoteIPv4Addr1  = netip.AddrFrom4([4]byte{10, 0, 0, 3})
 )
 
 func newTestContext(t *testing.T) *testContext {
@@ -135,7 +135,7 @@ func newTestContext(t *testing.T) *testContext {
 	}
 	loopbackAddr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: loopbackIPv4Addr.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(loopbackIPv4Addr),
 	}
 	if err := localStack.AddProtocolAddress(loopbackNICID, loopbackAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("localStack.AddProtocolAddress(%d, %+v, {}): %s", loopbackNICID, loopbackAddr, err)
@@ -151,10 +151,10 @@ func newTestContext(t *testing.T) *testContext {
 		t.Fatalf("remoteStack.CreateNIC(%d, _): %s", remoteNICID, err)
 	}
 
-	for _, addr := range []tcpip.Address{localIPv4Addr1, localIPv4Addr2} {
+	for _, addr := range []netip.Addr{localIPv4Addr1, localIPv4Addr2} {
 		localProtocolAddr := tcpip.ProtocolAddress{
 			Protocol:          header.IPv4ProtocolNumber,
-			AddressWithPrefix: addr.WithPrefix(),
+			AddressWithPrefix: tcpip.FullPrefix(addr),
 		}
 		if err := localStack.AddProtocolAddress(localNICID, localProtocolAddr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("localStack.AddProtocolAddress(%d, %+v, {}): %s", localNICID, localProtocolAddr, err)
@@ -163,7 +163,7 @@ func newTestContext(t *testing.T) *testContext {
 
 	remoteProtocolAddr := tcpip.ProtocolAddress{
 		Protocol:          header.IPv4ProtocolNumber,
-		AddressWithPrefix: remoteIPv4Addr1.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(remoteIPv4Addr1),
 	}
 	if err := remoteStack.AddProtocolAddress(remoteNICID, remoteProtocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("remoteStack.AddProtocolAddress(%d, %+v, {}): %s", remoteNICID, remoteProtocolAddr, err)
@@ -306,7 +306,7 @@ func TestOutboundNATRedirect(t *testing.T) {
 		Protocol:      tcp.ProtocolNumber,
 		CheckProtocol: true,
 		Src:           localIPv4Addr1,
-		SrcMask:       tcpip.AddrFromSlice([]byte("\xff\xff\xff\xff")),
+		SrcMask:       netip.AddrFrom4([4]byte{255, 255, 255, 255}),
 	}
 	tbl.Rules[ruleIdx].Target = &stack.RedirectTarget{
 		Port:            localServerPort,
@@ -315,35 +315,45 @@ func TestOutboundNATRedirect(t *testing.T) {
 	tbl.Rules[ruleIdx+1].Target = &stack.AcceptTarget{}
 	ipt.ReplaceTable(stack.NATID, tbl, false /* ipv6 */)
 
-	dialFunc := func(protocol, address string) (net.Conn, error) {
+	dialFunc := func(dialCtx context.Context, protocol, address string) (net.Conn, error) {
 		host, port, err := net.SplitHostPort(address)
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse address: %s, err: %s", address, err)
 		}
 
-		remoteServerIP := net.ParseIP(host)
+		remoteServerIP, err := netip.ParseAddr(host)
+		if err != nil {
+			return nil, err
+		}
+		if remoteServerIP.Zone() != "" {
+			return nil, fmt.Errorf("unexpected IPv6 zone in %q", host)
+		}
+		remoteServerIP = remoteServerIP.Unmap()
+		if !remoteServerIP.Is4() {
+			return nil, fmt.Errorf("expected IPv4 address, got %s", remoteServerIP)
+		}
 		remoteServerPort, err := strconv.Atoi(port)
 		if err != nil {
 			return nil, fmt.Errorf("unable to parse port from string %s, err: %s", port, err)
 		}
 		remoteAddress := tcpip.FullAddress{
-			Addr: tcpip.AddrFrom4Slice(remoteServerIP.To4()),
+			Addr: remoteServerIP,
 			Port: uint16(remoteServerPort),
 		}
 
 		// Dial with an explicit source address bound so that the redirect rule will
 		// be able to correctly redirect these packets.
 		localAddr := tcpip.FullAddress{Addr: localIPv4Addr1}
-		return gonet.DialTCPWithBind(context.Background(), ctx.localStack, localAddr, remoteAddress, ipv4.ProtocolNumber)
+		return gonet.DialTCPWithBind(dialCtx, ctx.localStack, localAddr, remoteAddress, ipv4.ProtocolNumber)
 	}
 
 	httpClient := &http.Client{
 		Transport: &http.Transport{
-			Dial: dialFunc,
+			DialContext: dialFunc,
 		},
 	}
 
-	serverURL := fmt.Sprintf("http://%s/", net.JoinHostPort(net.IP(remoteIPv4Addr1.AsSlice()).String(), strconv.Itoa(remoteServerPort)))
+	serverURL := fmt.Sprintf("http://%s/", net.JoinHostPort(remoteIPv4Addr1.String(), strconv.Itoa(remoteServerPort)))
 	response, err := httpClient.Get(serverURL)
 	if err != nil {
 		t.Fatalf("httpClient.Get(\"/\") failed: %s", err)

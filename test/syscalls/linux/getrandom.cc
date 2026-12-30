@@ -27,6 +27,8 @@ namespace testing {
 
 namespace {
 
+using ::testing::AnyOf;
+
 #ifndef SYS_getrandom
 #if defined(__x86_64__)
 #define SYS_getrandom 318
@@ -38,6 +40,16 @@ namespace {
 #error "Unknown architecture"
 #endif
 #endif  // SYS_getrandom
+
+#ifndef GRND_NONBLOCK
+#define GRND_NONBLOCK 0x1
+#endif
+#ifndef GRND_RANDOM
+#define GRND_RANDOM 0x2
+#endif
+#ifndef GRND_INSECURE
+#define GRND_INSECURE 0x4
+#endif
 
 bool SomeByteIsNonZero(char* random_bytes, int length) {
   for (int i = 0; i < length; i++) {
@@ -58,6 +70,45 @@ TEST(GetrandomTest, IsRandom) {
   EXPECT_THAT(n, SyscallSucceeds());
   EXPECT_GT(n, 0);  // Some bytes should be returned.
   EXPECT_TRUE(SomeByteIsNonZero(random_bytes, n));
+}
+
+// GRND_RANDOM and GRND_INSECURE cannot be used together, with or without
+// GRND_NONBLOCK. getrandom checks the flags before it uses the buffer.
+TEST(GetrandomTest, RandomAndInsecure) {
+  constexpr unsigned int kFlags = GRND_RANDOM | GRND_INSECURE;
+  char random_bytes[64] = {};
+  EXPECT_THAT(
+      syscall(SYS_getrandom, random_bytes, sizeof(random_bytes), kFlags),
+      SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_getrandom, random_bytes, sizeof(random_bytes),
+                      kFlags | GRND_NONBLOCK),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_getrandom, random_bytes, 0, kFlags),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_getrandom, nullptr, sizeof(random_bytes), kFlags),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// GRND_RANDOM and GRND_INSECURE are each valid on their own.
+TEST(GetrandomTest, RandomOrInsecure) {
+  char random_bytes[64] = {};
+  // This read blocks, so it asks for 1 byte: older kernels may have little
+  // entropy for GRND_RANDOM.
+  EXPECT_THAT(syscall(SYS_getrandom, random_bytes, 1, GRND_RANDOM),
+              SyscallSucceedsWithValue(1));
+  // GRND_RANDOM | GRND_NONBLOCK may fail with EAGAIN if no bytes are ready.
+  EXPECT_THAT(syscall(SYS_getrandom, random_bytes, sizeof(random_bytes),
+                      GRND_RANDOM | GRND_NONBLOCK),
+              AnyOf(SyscallSucceeds(), SyscallFailsWithErrno(EAGAIN)));
+
+  int n =
+      syscall(SYS_getrandom, random_bytes, sizeof(random_bytes), GRND_INSECURE);
+  // Older kernels do not know GRND_INSECURE.
+  SKIP_IF(!IsRunningOnGvisor() && n < 0 && errno == EINVAL);
+  EXPECT_THAT(n, SyscallSucceeds());
+  EXPECT_THAT(syscall(SYS_getrandom, random_bytes, sizeof(random_bytes),
+                      GRND_INSECURE | GRND_NONBLOCK),
+              SyscallSucceeds());
 }
 
 }  // namespace

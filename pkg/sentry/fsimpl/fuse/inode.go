@@ -59,6 +59,11 @@ type inode struct {
 	nodeID     uint64
 	generation uint64
 
+	// landlock locates the Landlock object of this inode in fs.landlock by
+	// (nodeID, generation), so that the object outlives the inode. landlock
+	// is immutable after init.
+	landlock vfs.LandlockKeySlot
+
 	// entryTime is the time at which the entry must be revalidated. Reading
 	// entryTime requires either using entryTimeSeq and SeqAtomicLoadTime, or
 	// that attrMu is locked. Writing entryTime requires that attrMu is locked
@@ -114,6 +119,12 @@ type inode struct {
 
 	// +checklocks:attrMu
 	blockSize atomicbitops.Uint32 // 0 if unknown.
+
+	// rdev is the device number of a device file, as encoded by
+	// linux.MakeDeviceID.
+	//
+	// +checklocks:attrMu
+	rdev atomicbitops.Uint32
 }
 
 func (i *inode) Mode() linux.FileMode {
@@ -139,6 +150,16 @@ func (i *inode) filemode() linux.FileMode {
 	return linux.FileMode(i.mode.Load())
 }
 
+var _ kernfs.InodeLandlockFileTyper = (*inode)(nil)
+
+// LandlockFileType implements kernfs.InodeLandlockFileTyper.LandlockFileType.
+func (i *inode) LandlockFileType() linux.FileMode {
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	major, minor := linux.DecodeDeviceID(i.rdev.Load())
+	return vfs.LandlockFileType(i.filemode(), uint32(major), minor)
+}
+
 // touchCMTime updates the ctime and mtime attributes to be the current time.
 //
 // +checklocks:i.attrMu
@@ -159,6 +180,7 @@ func (i *inode) touchAtime() {
 // +checklocks:i.attrMu
 func (i *inode) init(creds *auth.Credentials, devMajor, devMinor uint32, nodeid uint64, mode linux.FileMode, nlink uint32) {
 	i.nodeID = nodeid
+	i.landlock = i.fs.landlock.Slot(landlockKey{nodeID: nodeid, generation: i.generation})
 	i.ino.Store(nodeid)
 	i.mode.Store(uint32(mode))
 	i.uid.Store(uint32(creds.FilesystemKUID))
@@ -170,6 +192,21 @@ func (i *inode) init(creds *auth.Credentials, devMajor, devMinor uint32, nodeid 
 	i.atime.Store(now)
 	i.mtime.Store(now)
 	i.ctime.Store(now)
+}
+
+// landlockKey identifies a FUSE file to Landlock in filesystem.landlock. A
+// node ID that the server reuses after forgetting the node comes with a new
+// generation, and so is a different file.
+//
+// +stateify savable
+type landlockKey struct {
+	nodeID     uint64
+	generation uint64
+}
+
+// LandlockSlot implements kernfs.Inode.LandlockSlot.
+func (i *inode) LandlockSlot() vfs.LandlockSlot {
+	return &i.landlock
 }
 
 // DecRef implements kernfs.Inode.DecRef.
@@ -237,7 +274,16 @@ func (i *inode) newEntry(ctx context.Context, name string, fileType linux.FileMo
 	if err != nil {
 		return nil, err
 	}
-	if opcode != linux.FUSE_LOOKUP && ((out.Attr.Mode&linux.S_IFMT)^uint32(fileType) != 0 || out.NodeID == 0 || out.NodeID == linux.FUSE_ROOT_ID) {
+	if out.NodeID == 0 {
+		if opcode == linux.FUSE_LOOKUP {
+			return nil, linuxerr.ENOENT
+		}
+		return nil, linuxerr.EIO
+	}
+	if out.NodeID == linux.FUSE_ROOT_ID {
+		return nil, linuxerr.EIO
+	}
+	if opcode != linux.FUSE_LOOKUP && (out.Attr.Mode&linux.S_IFMT)^uint32(fileType) != 0 {
 		return nil, linuxerr.EIO
 	}
 	child, err := i.fs.newInode(ctx, out.FUSEEntryOut)
@@ -278,6 +324,7 @@ func (i *inode) getFUSEAttr() linux.FUSEAttr {
 		MtimeNsec: uint32(i.mtime.Load() % ns),
 		CtimeNsec: uint32(i.ctime.Load() % ns),
 		Nlink:     i.nlink.Load(),
+		Rdev:      i.rdev.Load(),
 	}
 }
 
@@ -452,6 +499,7 @@ func (i *inode) updateAttrs(attr linux.FUSEAttr, validSec, validNSec int64) {
 	i.size.Store(attr.Size)
 	i.blocks.Store(attr.Blocks)
 	i.nlink.Store(attr.Nlink)
+	i.rdev.Store(attr.Rdev)
 
 	if !i.fs.opts.defaultPermissions {
 		i.mode.Store(i.mode.Load() & ^uint32(linux.S_ISVTX))
@@ -504,6 +552,20 @@ func (i *inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, a
 		return err
 	}
 	return nil
+}
+
+var _ kernfs.InodeCachedPermissionChecker = (*inode)(nil)
+
+// CheckCachedPermissions implements
+// kernfs.InodeCachedPermissionChecker.CheckCachedPermissions. It makes the
+// same checks as SetStat.
+func (i *inode) CheckCachedPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if !i.allowCredentials(creds) {
+		return linuxerr.EACCES
+	}
+	i.attrMu.Lock()
+	defer i.attrMu.Unlock()
+	return vfs.GenericCheckPermissions(creds, ats, i.filemode(), nil, auth.KUID(i.uid.Load()), auth.KGID(i.gid.Load()))
 }
 
 // Open implements kernfs.Inode.Open.
@@ -692,7 +754,7 @@ func (*inode) IterDirents(ctx context.Context, mnt *vfs.Mount, callback vfs.Iter
 func (i *inode) NewFile(ctx context.Context, name string, opts vfs.OpenOptions) (kernfs.Inode, error) {
 	opts.Flags &= linux.O_ACCMODE | linux.O_CREAT | linux.O_EXCL | linux.O_TRUNC |
 		linux.O_DIRECTORY | linux.O_NOFOLLOW | linux.O_NONBLOCK | linux.O_NOCTTY
-	if !i.fs.conn.noCreate {
+	if !i.fs.conn.noCreate.Load() {
 		in := linux.FUSECreateIn{
 			CreateMeta: linux.FUSECreateMeta{
 				Flags: opts.Flags,
@@ -705,7 +767,7 @@ func (i *inode) NewFile(ctx context.Context, name string, opts vfs.OpenOptions) 
 		if err == nil || !linuxerr.Equals(linuxerr.ENOSYS, err) {
 			return child, err
 		}
-		i.fs.conn.noCreate = true
+		i.fs.conn.noCreate.Store(true)
 	}
 	// The MKNOD reply carries no file handle, so Open() will issue a FUSE_OPEN.
 	in := linux.FUSEMknodIn{

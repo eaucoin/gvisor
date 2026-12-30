@@ -68,10 +68,13 @@ var (
 	containersPerCPU   = flag.Float64("cuda_containers_per_cpu", defaultContainersPerCPU, "number of parallel execution containers to spawn per CPU (floating point values allowed)")
 )
 
-// InitFlags parses the flags and sets the test.parallel flag to the desired
-// parallelism.
+// InitFlags parses the flags, sets the test.parallel flag to the desired
+// parallelism, and disables the dockerutil sharding by test name.
 func InitFlags() {
 	flag.Parse()
+	// RunCudaTests divides the samples between the shards with
+	// testutil.TestIndicesForShard, so each shard must run the top-level test.
+	dockerutil.DisableNameSharding()
 	// The Go testing library won't run more than GOMAXPROCS parallel tests by
 	// default, and the value of GOMAXPROCS is taken at program initialization
 	// time, so by the time we get here, it is already stuck at GOMAXPROCS.
@@ -351,13 +354,28 @@ func (r *requiresFeatures) WillFail(ctx context.Context, env *TestEnvironment) s
 	return ""
 }
 
+// graphicsUnavailableLogs are log messages of tests that require GL or Vulkan
+// (both are covered by FeatureGL) and fail instead of waiving when it is not
+// available.
+var graphicsUnavailableLogs = []string{
+	// GL tests such as `5_Domain_Specific/postProcessGL` incorrectly detect
+	// that GL is supported, then fail to register a GL buffer.
+	`code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(`,
+	// Vulkan tests such as `5_Domain_Specific/simpleVulkan` and
+	// `5_Domain_Specific/vulkanImageCUDA` fail when they find no Vulkan
+	// device.
+	"No suitable device found!",
+	"failed to find a suitable GPU!",
+}
+
 // IsExpectedFailure implements `Compatibility.IsExpectedFailure`.
 func (r *requiresFeatures) IsExpectedFailure(ctx context.Context, env *TestEnvironment, logs string, exitCode int) error {
-	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] && strings.Contains(logs, `code=999(cudaErrorUnknown) "cudaGraphicsGLRegisterBuffer(&cuda_vbo_resource, vbo, cudaGraphicsMapFlagsNone)"`) {
-		// Some GL-requiring tests such as `5_Domain_Specific/postProcessGL`
-		// and `5_Domain_Specific/fluidsGL` will incorrectly detect that GL
-		// is supported, and fail with this error message rather than waiving.
-		return nil
+	if slices.Contains(r.features, FeatureGL) && !env.Features[FeatureGL] {
+		for _, graphicsLog := range graphicsUnavailableLogs {
+			if strings.Contains(logs, graphicsLog) {
+				return nil
+			}
+		}
 	}
 	if exitCode != exitCodeWaived {
 		return fmt.Errorf("exit code %d, expected EXIT_WAIVED (%d)", exitCode, exitCodeWaived)

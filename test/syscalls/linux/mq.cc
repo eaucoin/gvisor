@@ -14,11 +14,16 @@
 
 #include <fcntl.h>
 #include <linux/capability.h>
+#include <linux/magic.h>
 #include <mqueue.h>
 #include <sched.h>
+#include <sys/mount.h>
 #include <sys/poll.h>
 #include <sys/stat.h>
+#include <sys/statfs.h>
 #include <sys/syscall.h>
+#include <sys/types.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <cerrno>
@@ -36,6 +41,7 @@
 #include "test/util/file_descriptor.h"
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
 #include "test/util/mount_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/temp_path.h"
@@ -43,6 +49,23 @@
 #include "test/util/thread_util.h"
 
 #define NAME_MAX 255
+
+#ifndef MQUEUE_MAGIC
+#define MQUEUE_MAGIC 0x19800202
+#endif
+
+#ifndef SYS_fsopen
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_fsopen 430
+#define SYS_fsconfig 431
+#else
+#error "Unknown architecture"
+#endif
+#endif
+
+#ifndef FSCONFIG_CMD_CREATE
+#define FSCONFIG_CMD_CREATE 0x6
+#endif
 
 ABSL_FLAG(int32_t, scratch_uid, 65534, "scratch UID");
 
@@ -425,6 +448,88 @@ TEST(MqTest, PollEmpty) {
 
   ASSERT_THAT(poll(&pfd, 1, -1), SyscallSucceeds());
   ASSERT_EQ(pfd.revents, POLLOUT | POLLWRNORM);
+}
+
+TEST(MqTest, MountFromUnprivilegedUserNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mntpoint = dir.path();
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "mqueue", 0, nullptr),
+                     EPERM);
+    const int fs_fd = syscall(SYS_fsopen, "mqueue", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+    _exit(0);
+  }
+  ASSERT_GT(pid, 0);
+
+  int status;
+  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+TEST(MqTest, MountFromOwnedIPCNamespace) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(CanCreateUserNamespace()));
+
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath nested_dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string mntpoint = dir.path();
+  const std::string nested_mntpoint = nested_dir.path();
+  const std::string uid_map = absl::StrFormat("0 %u 1", geteuid());
+  const std::string gid_map = absl::StrFormat("0 %u 1", getegid());
+
+  const pid_t pid = fork();
+  if (pid == 0) {
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWIPC) == 0);
+    const auto write_file = [](const char* path, const std::string& data) {
+      const int fd = open(path, O_WRONLY);
+      TEST_PCHECK(fd >= 0);
+      TEST_PCHECK(write(fd, data.data(), data.size()) ==
+                  static_cast<ssize_t>(data.size()));
+      TEST_PCHECK(close(fd) == 0);
+    };
+    write_file("/proc/self/uid_map", uid_map);
+    const int setgroups_fd = open("/proc/self/setgroups", O_WRONLY);
+    if (setgroups_fd >= 0) {
+      TEST_PCHECK(write(setgroups_fd, "deny", 4) == 4);
+      TEST_PCHECK(close(setgroups_fd) == 0);
+    }
+    write_file("/proc/self/gid_map", gid_map);
+
+    TEST_CHECK_SUCCESS(mount("none", mntpoint.c_str(), "mqueue", 0, nullptr));
+    struct statfs st;
+    TEST_PCHECK(statfs(mntpoint.c_str(), &st) == 0);
+    TEST_CHECK(st.f_type == MQUEUE_MAGIC);
+    const int fs_fd = syscall(SYS_fsopen, "mqueue", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                                 nullptr, nullptr, 0));
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+
+    // A nested user namespace without a new IPC namespace lacks capability
+    // over the IPC namespace.
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    TEST_CHECK_ERRNO(
+        mount("none", nested_mntpoint.c_str(), "mqueue", 0, nullptr), EPERM);
+    _exit(0);
+  }
+  ASSERT_GT(pid, 0);
+
+  int status;
+  ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
 }  // namespace

@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -29,13 +27,14 @@ import (
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/safemem"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/sync"
 )
 
 // pageRange returns the range of n pages starting at page i of fr.
 func pageRange(fr memmap.FileRange, i, n uint64) memmap.FileRange {
-	return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+n)*hostarch.PageSize}
+	return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+n)*checkpointimage.PageSize}
 }
 
 // dirtyRanges returns the ranges of s within fr.
@@ -58,7 +57,7 @@ func checkDirty(t *testing.T, what string, s *DirtySet, fr memmap.FileRange, wan
 
 func TestDirtySet(t *testing.T) {
 	const pages = 3 * 64
-	page := func(i uint64) uint64 { return i * hostarch.PageSize }
+	page := func(i uint64) uint64 { return i * checkpointimage.PageSize }
 	for _, tc := range []struct {
 		name  string
 		marks []memmap.FileRange
@@ -78,7 +77,7 @@ func TestDirtySet(t *testing.T) {
 			want := make(map[uint64]bool)
 			for _, fr := range tc.marks {
 				b.mark(fr)
-				for p := fr.Start / hostarch.PageSize; p*hostarch.PageSize < fr.End; p++ {
+				for p := fr.Start / checkpointimage.PageSize; p*checkpointimage.PageSize < fr.End; p++ {
 					want[p] = true
 				}
 			}
@@ -86,7 +85,7 @@ func TestDirtySet(t *testing.T) {
 			for i := range s.words {
 				s.words[i] = b.load()[0][i].Load()
 			}
-			if got, want := s.Bytes(), uint64(len(want))*hostarch.PageSize; got != want {
+			if got, want := s.Bytes(), uint64(len(want))*checkpointimage.PageSize; got != want {
 				t.Errorf("Bytes() = %d, want %d", got, want)
 			}
 			for p := uint64(0); p < pages; p++ {
@@ -122,7 +121,7 @@ func TestDirtySet(t *testing.T) {
 func newTrackedMemoryFile(t *testing.T) (*MemoryFile, memmap.FileRange) {
 	t.Helper()
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	fr := allocate(t, f, 64*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	fr := allocate(t, f, 64*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() { f.DecRef(fr) })
 	f.EnableDirtyTracking()
 	if s := f.SwapDirty(true); s.Bytes() != 0 {
@@ -133,7 +132,7 @@ func newTrackedMemoryFile(t *testing.T) (*MemoryFile, memmap.FileRange) {
 
 func TestDirtyUntracked(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	fr := allocate(t, f, 4*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	fr := allocate(t, f, 4*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() { f.DecRef(fr) })
 	f.MarkDirty(fr)
 	if _, err := f.MapInternal(fr, hostarch.Write); err != nil {
@@ -177,7 +176,7 @@ func TestDirtyMarks(t *testing.T) {
 
 	t.Run("release", func(t *testing.T) {
 		f, fr := newTrackedMemoryFile(t)
-		freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+		freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 		writePattern(t, f, freed, 1)
 		f.SwapDirty(true)
 		f.DecRef(freed)
@@ -189,15 +188,15 @@ func TestDirtyMarks(t *testing.T) {
 		// Pages freed and allocated again, recycled or released in between,
 		// have their contents zeroed, which marks them.
 		f, _ := newTrackedMemoryFile(t)
-		freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+		freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 		writePattern(t, f, freed, 1)
 		f.DecRef(freed)
 		f.SwapDirty(true)
-		again := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
+		again := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous, Mode: AllocateAndWritePopulate})
 		t.Cleanup(func() { f.DecRef(again) })
 		waitForRelease(t, f)
 		s := f.SwapDirty(true)
-		for off := again.Start; off < again.End; off += hostarch.PageSize {
+		for off := again.Start; off < again.End; off += checkpointimage.PageSize {
 			if !s.Contains(off) {
 				t.Errorf("page %#x of the new allocation is not dirty", off)
 			}
@@ -212,7 +211,7 @@ func TestDirtyMarks(t *testing.T) {
 		if big.End <= chunkSize {
 			t.Fatalf("allocation %v did not extend the file", big)
 		}
-		last := memmap.FileRange{big.End - hostarch.PageSize, big.End}
+		last := memmap.FileRange{big.End - checkpointimage.PageSize, big.End}
 		if _, err := f.MapInternal(last, hostarch.Write); err != nil {
 			t.Fatalf("MapInternal: %v", err)
 		}
@@ -222,7 +221,7 @@ func TestDirtyMarks(t *testing.T) {
 	t.Run("enabled before loading", func(t *testing.T) {
 		// Tracking enabled before a MemoryFile's metadata is loaded covers
 		// the chunks loaded.
-		fr, _, img := loaderTestImage(t, 4*hostarch.PageSize)
+		fr, _, img := loaderTestImage(t, 4*checkpointimage.PageSize)
 		restored := newTestMemoryFile(t, testMemoryFileOpts{})
 		restored.EnableDirtyTracking()
 		loadImage(t, img, restored)
@@ -236,9 +235,9 @@ func TestDirtyMarks(t *testing.T) {
 	t.Run("async page loading", func(t *testing.T) {
 		// Loading the pages of an image does not mark them: they are the
 		// image's.
-		fr, _, img := loaderTestImage(t, 32*hostarch.PageSize)
+		fr, _, img := loaderTestImage(t, 32*checkpointimage.PageSize)
 		r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-			maxReadBytes: 4 * hostarch.PageSize,
+			maxReadBytes: 4 * checkpointimage.PageSize,
 			maxParallel:  1,
 			latency:      time.Millisecond,
 			manual:       true,
@@ -381,8 +380,8 @@ func TestSwapDirtyConcurrentMarks(t *testing.T) {
 // known-committed, does not change them.
 func TestVerifyDirtyPossiblyCommitted(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	fr := allocate(t, f, 4*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
-	patternPage(f.pageSlice(fr.Start+hostarch.PageSize), fr.Start+hostarch.PageSize, 1)
+	fr := allocate(t, f, 4*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
+	patternPage(f.pageSlice(fr.Start+checkpointimage.PageSize), fr.Start+checkpointimage.PageSize, 1)
 	f.EnableDirtyTracking()
 	if err := f.RecordPageHashes(); err != nil {
 		t.Fatalf("RecordPageHashes: %v", err)
@@ -445,7 +444,7 @@ func verifyEpoch(t *testing.T, f *MemoryFile) []uint64 {
 // pageOffsets returns the offset of every page of fr.
 func pageOffsets(fr memmap.FileRange) []uint64 {
 	var offs []uint64
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		offs = append(offs, off)
 	}
 	return offs
@@ -492,12 +491,12 @@ func TestVerifyDirty(t *testing.T) {
 
 	// A page allocated and written during an epoch without a mark is an
 	// escape: it was zero when the epoch started.
-	extra := allocate(t, f, 2*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	extra := allocate(t, f, 2*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() { f.DecRef(extra) })
-	if _, err := unix.Pwrite(f.FD(), []byte{1}, int64(extra.Start+hostarch.PageSize)); err != nil {
+	if _, err := unix.Pwrite(f.FD(), []byte{1}, int64(extra.Start+checkpointimage.PageSize)); err != nil {
 		t.Fatalf("Pwrite: %v", err)
 	}
-	saveAndVerify("unmarked write to a new allocation", extra.Start+hostarch.PageSize)
+	saveAndVerify("unmarked write to a new allocation", extra.Start+checkpointimage.PageSize)
 }
 
 // TestDirtyMarkNegativeControls checks that verification catches the writes
@@ -587,12 +586,12 @@ func BenchmarkMapInternal(b *testing.B) {
 	} {
 		b.Run(bc.name, func(b *testing.B) {
 			f := newTestMemoryFile(b, testMemoryFileOpts{})
-			fr := allocate(b, f, 64*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+			fr := allocate(b, f, 64*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 			b.Cleanup(func() { f.DecRef(fr) })
 			if bc.tracked {
 				f.EnableDirtyTracking()
 			}
-			page := memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize}
+			page := memmap.FileRange{fr.Start, fr.Start + checkpointimage.PageSize}
 			for b.Loop() {
 				if _, err := f.MapInternal(page, bc.at); err != nil {
 					b.Fatalf("MapInternal: %v", err)

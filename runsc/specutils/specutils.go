@@ -19,6 +19,7 @@ package specutils
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -72,6 +73,15 @@ const (
 	//	"dev.gvisor.tar.rootfs.upper": "<path>"
 	//	"dev.gvisor.tar.rootfs.upper.<container-name>": "<path>"
 	AnnotationRootfsUpperTar = "dev.gvisor.tar.rootfs.upper"
+
+	// AnnotationProductName sets the value shown in
+	// /sys/devices/virtual/dmi/id/product_name. It applies to the whole
+	// sandbox and is read from the spec that creates the sandbox. Without it,
+	// the host's value is shown.
+	//
+	// Usage:
+	//	"dev.gvisor.dmi.product-name": "<name>"
+	AnnotationProductName = "dev.gvisor.dmi.product-name"
 
 	// annotationSeccomp indicates what seccomp rules was set to a given container.
 	//
@@ -193,8 +203,15 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		}
 	}
 	if IsRootContainer(spec) {
-		if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
-			return fmt.Errorf("joining UTS namespace %q is not supported", utsns.Path)
+		switch conf.UTSNamespacePolicy {
+		case config.UTSNamespacePolicyIgnore:
+			// Ignore non-empty UTS namespace paths and use the sandbox's virtualized UTS namespace.
+		case config.UTSNamespacePolicyEnforce:
+			if utsns, ok := GetNS(specs.UTSNamespace, spec); ok && utsns.Path != "" {
+				return fmt.Errorf("joining UTS namespace %q is not supported (use --uts-namespace-policy=ignore to bypass)", utsns.Path)
+			}
+		default:
+			return fmt.Errorf("invalid option for UTS namespace policy %d", conf.UTSNamespacePolicy)
 		}
 	}
 	for _, m := range spec.Mounts {
@@ -214,6 +231,10 @@ func ValidateSpec(spec *specs.Spec, conf *config.Config, noRootContainer bool) e
 		if spec.Root.Readonly {
 			return fmt.Errorf("rootfs tar upper path is set but rootfs is readonly")
 		}
+	}
+
+	if _, err := ProductName(spec); err != nil {
+		return err
 	}
 
 	// CRI specifies whether a container should start a new sandbox, or run
@@ -385,24 +406,56 @@ func FixConfig(conf *config.Config, spec *specs.Spec) error {
 			}
 		}
 	}
-	// Override does not validate the config. Validate once after all
-	// annotations have been applied: annotations are iterated in random map
-	// order, so interdependent flags (e.g. qdisc=tbf and qdisc-tbf-rate) may
+	// ApplyBundles and Override do not validate the config. Validate once after
+	// all annotations have been applied: individual flag annotations may resolve
+	// conflicts introduced by bundles, and annotations are iterated in random
+	// map order, so interdependent flags (e.g. qdisc=tbf and qdisc-tbf-rate) may
 	// be applied in an order that is only valid once complete.
 	return conf.Validate()
 }
 
-// ReadMounts reads mount list from a file.
-func ReadMounts(f *os.File) ([]specs.Mount, error) {
+// ResolvedMount is a mount of the spec after the gofer has set it up.
+type ResolvedMount struct {
+	Spec specs.Mount `json:"spec"`
+
+	// NonDir is true if the gofer serves the mount and its target is not a
+	// directory.
+	NonDir bool `json:"nonDir,omitempty"`
+}
+
+// ReadMounts reads the resolved mounts from a file.
+func ReadMounts(f *os.File) ([]ResolvedMount, error) {
 	bytes, err := io.ReadAll(f)
 	if err != nil {
 		return nil, fmt.Errorf("error reading mounts: %v", err)
 	}
-	var mounts []specs.Mount
+	var mounts []ResolvedMount
 	if err := json.Unmarshal(bytes, &mounts); err != nil {
 		return nil, fmt.Errorf("error unmarshaling mounts: %v\nJSON bytes:\n%s", err, string(bytes))
 	}
 	return mounts, nil
+}
+
+// ApplyResolvedMounts replaces the mounts of spec with the resolved mounts,
+// and copies NonDir to the gofer mount config of each mount that has one.
+// mountConfs is in the order that [MountConfs] takes it. On error, nothing
+// changes.
+func ApplyResolvedMounts(spec *specs.Spec, mountConfs []GoferMountConf, resolved []ResolvedMount) error {
+	mounts := make([]specs.Mount, len(resolved))
+	for i := range resolved {
+		mounts[i] = resolved[i].Spec
+	}
+	confs, err := MountConfs(mounts, mountConfs)
+	if err != nil {
+		return err
+	}
+	for i, mc := range confs {
+		if mc != nil {
+			mc.NonDir = resolved[i].NonDir
+		}
+	}
+	spec.Mounts = mounts
+	return nil
 }
 
 // ChangeMountType changes m.Type to the specified type. It may do necessary
@@ -606,9 +659,59 @@ func IsErofsMount(m specs.Mount) bool {
 	return m.Type == "erofs"
 }
 
+// OpenRegularFile opens the regular file at path for reading. It checks the
+// file's type through an O_PATH FD first, so a FIFO can't block the open and a
+// device node's driver never runs.
+func OpenRegularFile(path string) (*os.File, error) {
+	p, err := os.OpenFile(path, unix.O_PATH|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer p.Close()
+	var st unix.Stat_t
+	if err := unix.Fstat(int(p.Fd()), &st); err != nil {
+		return nil, &os.PathError{Op: "stat", Path: path, Err: err}
+	}
+	// Check the type bits themselves, because Linux reports none for pidfds
+	// and other anonymous inodes, and os.FileMode.IsRegular accepts that.
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, &os.PathError{Op: "open", Path: path, Err: fmt.Errorf("not a regular file (mode: %#o)", st.Mode)}
+	}
+	// Reopening through the O_PATH FD opens the file that was checked, even if
+	// path now names another file.
+	f, err := os.Open(fmt.Sprintf("/proc/self/fd/%d", p.Fd()))
+	if err != nil {
+		return nil, &os.PathError{Op: "open", Path: path, Err: errors.Unwrap(err)}
+	}
+	return f, nil
+}
+
 // HasMountConfig returns true if the given mount has an associated GoferMountConf.
 func HasMountConfig(m specs.Mount) bool {
 	return IsGoferMount(m) || IsErofsMount(m)
+}
+
+// MountConfs returns the gofer mount config of each mount in mounts, or nil
+// for a mount that has no config. mountConfs holds the config of the root,
+// then one config for each mount that HasMountConfig accepts, in order. The
+// returned configs point into mountConfs. MountConfs returns an error if the
+// number of configs does not match.
+func MountConfs(mounts []specs.Mount, mountConfs []GoferMountConf) ([]*GoferMountConf, error) {
+	confs := make([]*GoferMountConf, len(mounts))
+	next := 1 // The first config is for the root.
+	for i := range mounts {
+		if !HasMountConfig(mounts[i]) {
+			continue
+		}
+		if next < len(mountConfs) {
+			confs[i] = &mountConfs[next]
+		}
+		next++
+	}
+	if next != len(mountConfs) {
+		return nil, fmt.Errorf("gofer mount config count: got %d, want %d", len(mountConfs), next)
+	}
+	return confs, nil
 }
 
 // IsIDMappedMount returns true if the given mount has a UID and GID mapping.
@@ -812,6 +915,14 @@ func OpenDebugLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
 	return log.OpenFile(logPattern, os.O_WRONLY|os.O_CREATE|os.O_APPEND, opts)
 }
 
+// OpenTruncatedLogFile expands logPattern with opts, creates missing parent
+// directories, and opens a regular file for writing and truncation. It rejects
+// trailing symlinks and non-regular files to avoid overwriting unexpected
+// targets or blocking on special files.
+func OpenTruncatedLogFile(logPattern string, opts log.FileOpts) (*os.File, error) {
+	return log.OpenFileWith(logPattern, opts, OpenAndTruncateRegularFile)
+}
+
 // LogFileOpts implements log.FileOpts for runsc log files.
 // It builds the log file path based using the following variables:
 //   - %TIMESTAMP%: is replaced with Timestamp using the following format:
@@ -952,17 +1063,49 @@ func SafeSetupAndMount(src, dst, typ string, flags uint32, procPath string) erro
 		if err := os.MkdirAll(parent, 0777); err != nil {
 			return fmt.Errorf("mkdir(%q) failed: %v", parent, err)
 		}
-		// Create the destination file if it does not exist.
-		f, err := os.OpenFile(dst, unix.O_CREAT, 0777)
-		if err != nil {
-			return fmt.Errorf("open(%q) failed: %v", dst, err)
+		if err := CreateMountPointFile(dst); err != nil {
+			return err
 		}
-		f.Close()
 	}
 
 	// Do the mount.
 	if err := SafeMount(src, dst, typ, uintptr(flags), "", procPath); err != nil {
-		return fmt.Errorf("mount(%q, %q, %d) failed: %v", src, dst, flags, err)
+		return fmt.Errorf("mount(%q, %q, %d) failed: %w", src, dst, flags, err)
+	}
+	return nil
+}
+
+// CreateMountPointFile creates an empty regular file at dst for a file mount
+// point. It does nothing if dst already exists, including as a symlink or
+// another file type: the caller must verify dst before it mounts on it. It
+// never follows symlinks in any path component of dst.
+func CreateMountPointFile(dst string) error {
+	how := &unix.OpenHow{
+		// O_CREAT|O_EXCL refuses to follow a symlink at the final path component
+		// and returns EEXIST for any existing path without opening it.
+		// RESOLVE_NO_SYMLINKS also rejects symlinks in parent components.
+		Flags:   unix.O_RDONLY | unix.O_CREAT | unix.O_EXCL | unix.O_NOFOLLOW | unix.O_NOCTTY | unix.O_CLOEXEC,
+		Mode:    0644,
+		Resolve: unix.RESOLVE_NO_SYMLINKS,
+	}
+	var (
+		fd  int
+		err error
+	)
+	for {
+		fd, err = unix.Openat2(unix.AT_FDCWD, dst, how)
+		if err != unix.EINTR {
+			break
+		}
+	}
+	if err != nil {
+		if err == unix.EEXIST {
+			return nil
+		}
+		return fmt.Errorf("creating mount point %q: %w", dst, err)
+	}
+	if err := unix.Close(fd); err != nil {
+		return fmt.Errorf("closing mount point %q: %w", dst, err)
 	}
 	return nil
 }
@@ -980,12 +1123,26 @@ type ErrSymlinkMount struct {
 // normal case with a destination consisting of a known root (/proc/root) and
 // symlink-free path (from resolveSymlink).
 func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) error {
+	fd, safePath, err := OpenMountTarget(dst, procPath)
+	if err != nil {
+		return err
+	}
+	defer unix.Close(fd)
+	mountErr := unix.Mount(src, safePath, fstype, flags, data)
+	if mountErr != nil {
+		return fmt.Errorf("mount(%q, %q, %q, %#x, %q) failed: %w", src, safePath, fstype, flags, data, mountErr)
+	}
+	return nil
+}
+
+// OpenMountTarget pins dst and verifies its path through procfs. The caller
+// owns the returned O_PATH FD and can mount through its procfs path.
+func OpenMountTarget(dst, procPath string) (int, string, error) {
 	// Open the destination.
 	fd, err := unix.Open(dst, unix.O_PATH|unix.O_CLOEXEC, 0)
 	if err != nil {
-		return fmt.Errorf("failed to safely mount: Open(%s, _, _): %w", dst, err)
+		return -1, "", fmt.Errorf("failed to safely mount: Open(%s, _, _): %w", dst, err)
 	}
-	defer unix.Close(fd)
 
 	// Use /proc/self/fd/ to verify that we opened the intended destination. This
 	// guards against dst being a symlink, in which case we could accidentally
@@ -996,17 +1153,15 @@ func SafeMount(src, dst, fstype string, flags uintptr, data, procPath string) er
 	safePath := filepath.Join(procPath, "self/fd", strconv.Itoa(fd))
 	target, err := os.Readlink(safePath)
 	if err != nil {
-		return fmt.Errorf("failed to safely mount: Readlink(%s): %w", safePath, err)
+		unix.Close(fd)
+		return -1, "", fmt.Errorf("failed to safely mount: Readlink(%s): %w", safePath, err)
 	}
 	if dst != target {
-		return &ErrSymlinkMount{fmt.Errorf("failed to safely mount: expected to open %s, but found %s", dst, target)}
+		unix.Close(fd)
+		return -1, "", &ErrSymlinkMount{fmt.Errorf("failed to safely mount: expected to open %s, but found %s", dst, target)}
 	}
 
-	mountErr := unix.Mount(src, safePath, fstype, flags, data)
-	if mountErr != nil {
-		return fmt.Errorf("mount(%q, %q, %q, %#x, %q) failed: %w", src, safePath, fstype, flags, data, mountErr)
-	}
-	return nil
+	return fd, safePath, nil
 }
 
 // RetryEintr retries the function until an error different than EINTR is
@@ -1018,15 +1173,6 @@ func RetryEintr(f func() (uintptr, uintptr, error)) (uintptr, uintptr, error) {
 			return r1, r2, err
 		}
 	}
-}
-
-// GetOOMScoreAdj reads the given process' oom_score_adj
-func GetOOMScoreAdj(pid int) (int, error) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/oom_score_adj", pid))
-	if err != nil {
-		return 0, err
-	}
-	return strconv.Atoi(strings.TrimSpace(string(data)))
 }
 
 // EnvVar looks for a variable value in the env slice assuming the following
@@ -1122,6 +1268,29 @@ func RootfsTarUpperPath(spec *specs.Spec) string {
 	return spec.Annotations[AnnotationRootfsUpperTar]
 }
 
+// ProductName returns the value of the AnnotationProductName annotation, or
+// "" if the spec doesn't set it.
+func ProductName(spec *specs.Spec) (string, error) {
+	if spec == nil {
+		return "", nil
+	}
+	name, ok := spec.Annotations[AnnotationProductName]
+	if !ok {
+		return "", nil
+	}
+	// Linux reports an SMBIOS string of only spaces as empty
+	// (dmi_string_nosave), and sysfs has no DMI directory without a product
+	// name, so such a value cannot be shown.
+	if strings.Trim(name, " ") == "" {
+		return "", fmt.Errorf("annotation %s must not be empty", AnnotationProductName)
+	}
+	// SMBIOS strings are NUL-terminated.
+	if strings.ContainsRune(name, 0) {
+		return "", fmt.Errorf("annotation %s must not contain a NUL byte", AnnotationProductName)
+	}
+	return name, nil
+}
+
 // IsProcFDPath returns true if the path is a numeric procfs/devfd magic link
 // (e.g. /proc/self/fd/3, /proc/thread-self/fd/4, /dev/fd/5).
 func IsProcFDPath(path string) bool {
@@ -1214,6 +1383,7 @@ func Features() *features.Features {
 		// LINT.IfChange
 		annotations["dev.gvisor.container-name-remap."] = ""
 		annotations[AnnotationRootfsUpperTar] = ""
+		annotations[AnnotationProductName] = ""
 		annotations["dev.gvisor.internal.seccomp."] = ""
 		annotations["dev.gvisor.internal.seccomp.cont"] = "RuntimeDefault"
 		annotations[AnnotationTPU] = ""

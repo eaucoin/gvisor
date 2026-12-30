@@ -26,6 +26,24 @@ RUN make -j $(nproc) test-build
 RUN out/Release/node --check test/common/index.js \
   && out/Release/node --check test/parallel/test-http-outgoing-end-cork.js
 
+# Backport the HTTP/1.0 close test from https://github.com/nodejs/node/pull/55959.
+COPY http10-close.patch /tmp/http10-close.patch
+RUN patch -p1 --no-backup-if-mismatch < /tmp/http10-close.patch \
+  && out/Release/node --check test/parallel/test-http-remove-connection-header-persists-connection.js \
+  && rm -f /tmp/http10-close.patch
+
+# Keep the TLS address-family regression independent of external servers.
+COPY tls-loopback.patch /tmp/tls-loopback.patch
+RUN patch -p1 --no-backup-if-mismatch < /tmp/tls-loopback.patch \
+  && out/Release/node --check test/parallel/test-tls-autoselectfamily-servername.js \
+  && rm -f /tmp/tls-loopback.patch
+
+# Allow multiple HTTP header-timeout checks before completing the request.
+COPY headers-timeout.patch /tmp/headers-timeout.patch
+RUN patch -p1 --no-backup-if-mismatch < /tmp/headers-timeout.patch \
+  && out/Release/node --check test/parallel/test-http-server-headers-timeout-keepalive.js \
+  && rm -f /tmp/headers-timeout.patch
+
 # Including dumb-init emulates the Linux "init" process, preventing the failure
 # of tests involving worker processes.
 ENTRYPOINT ["/usr/bin/dumb-init"]

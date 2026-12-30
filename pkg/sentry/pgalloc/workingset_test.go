@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -97,8 +95,8 @@ func equalRanges(a, b []memmap.FileRange) bool {
 // and that a later recording is not stopped by an earlier one's window.
 func TestWorkingSetWindow(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	f.StartWorkingSetRecording(hostarch.PageSize, 10*time.Millisecond)
-	f.RecordTouch(memmap.FileRange{0, hostarch.PageSize})
+	f.StartWorkingSetRecording(checkpointimage.PageSize, 10*time.Millisecond)
+	f.RecordTouch(memmap.FileRange{0, checkpointimage.PageSize})
 	deadline := time.Now().Add(testWaitTimeout)
 	for f.WorkingSetUnit() != 0 {
 		if time.Now().After(deadline) {
@@ -106,13 +104,13 @@ func TestWorkingSetWindow(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	if got, want := extentsOf(f.WorkingSet()), []memmap.FileRange{{0, hostarch.PageSize}}; !equalRanges(got, want) {
+	if got, want := extentsOf(f.WorkingSet()), []memmap.FileRange{{0, checkpointimage.PageSize}}; !equalRanges(got, want) {
 		t.Errorf("working set extents = %v, want %v", got, want)
 	}
 
-	f.StartWorkingSetRecording(hostarch.PageSize, 50*time.Millisecond)
+	f.StartWorkingSetRecording(checkpointimage.PageSize, 50*time.Millisecond)
 	f.StopWorkingSetRecording()
-	f.StartWorkingSetRecording(hostarch.PageSize, time.Hour)
+	f.StartWorkingSetRecording(checkpointimage.PageSize, time.Hour)
 	time.Sleep(100 * time.Millisecond)
 	if f.WorkingSetUnit() == 0 {
 		t.Errorf("the window of a stopped recording stopped the next one")
@@ -170,7 +168,7 @@ func TestWorkingSetMapInternal(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
 	fr := allocate(t, f, 64*kib, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() { f.DecRef(fr) })
-	f.StartWorkingSetRecording(hostarch.PageSize, time.Hour)
+	f.StartWorkingSetRecording(checkpointimage.PageSize, time.Hour)
 	touched := memmap.FileRange{fr.Start + 8*kib, fr.Start + 16*kib}
 	if _, err := f.MapInternal(touched, hostarch.Read); err != nil {
 		t.Fatalf("MapInternal: %v", err)
@@ -364,7 +362,7 @@ func TestAsyncLoadPrefetchFaultWait(t *testing.T) {
 		}
 	}
 	r.waitPending()
-	last := memmap.FileRange{fr.End - hostarch.PageSize, fr.End}
+	last := memmap.FileRange{fr.End - checkpointimage.PageSize, fr.End}
 	faultAt := time.Duration(r.nanotime())
 	done := awaitAsync(restored, last)
 	waitForWaiters(t, l.apfl, 1)
@@ -382,7 +380,7 @@ func TestAsyncLoadPrefetchFaultWait(t *testing.T) {
 	if err := l.wait(t); err != nil {
 		t.Fatalf("async page loading failed: %v", err)
 	}
-	if setEnd, ok := r.readAt(10<<20 - hostarch.PageSize); !ok || setEnd.submitted < awaited.submitted {
+	if setEnd, ok := r.readAt(10<<20 - checkpointimage.PageSize); !ok || setEnd.submitted < awaited.submitted {
 		t.Errorf("the end of the working set was read at %v, before the fault's page at %v", setEnd.submitted, awaited.submitted)
 	}
 }
@@ -415,7 +413,7 @@ func TestAsyncLoadPrefetchDecommit(t *testing.T) {
 		r.advanceToNext()
 	}
 	r.waitPending()
-	decommitted := memmap.FileRange{set.Start + hostarch.PageSize, set.Start + 2*hostarch.PageSize}
+	decommitted := memmap.FileRange{set.Start + checkpointimage.PageSize, set.Start + 2*checkpointimage.PageSize}
 	restored.Decommit(decommitted)
 	gens.set(decommitted, 0)
 

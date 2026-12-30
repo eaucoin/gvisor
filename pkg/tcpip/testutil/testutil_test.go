@@ -15,88 +15,34 @@
 package testutil
 
 import (
+	"net/netip"
 	"testing"
-
-	"gvisor.dev/gvisor/pkg/tcpip"
 )
 
-// Who tests the testutils?
-
-func TestMustParse4(t *testing.T) {
-	tcs := []struct {
-		str         string
-		addr        string
-		shouldPanic bool
+func TestMustParseSubnet4(t *testing.T) {
+	for _, test := range []struct {
+		input string
+		want  string
 	}{
-		{
-			str:  "127.0.0.1",
-			addr: "\x7f\x00\x00\x01",
-		}, {
-			str:         "",
-			shouldPanic: true,
-		}, {
-			str:         "fe80::1",
-			shouldPanic: true,
-		}, {
-			// In an ideal world this panics too, but net.IP
-			// doesn't distinguish between IPv4 and IPv4-mapped
-			// addresses.
-			str:  "::ffff:0.0.0.1",
-			addr: "\x00\x00\x00\x01",
-		},
-	}
-
-	for _, tc := range tcs {
-		t.Run(tc.str, func(t *testing.T) {
-			if tc.shouldPanic {
+		{"192.0.2.129/24", "192.0.2.0/24"},
+		{"::ffff:192.0.2.129/24", "192.0.2.0/24"},
+		{"192.0.2.129/32", "192.0.2.129/32"},
+		{"192.0.2.129/33", ""},
+		{"2001:db8::/32", ""},
+		{"::ffff:192.0.2.129/120", ""},
+		{"192.0.2.129", ""},
+	} {
+		t.Run(test.input, func(t *testing.T) {
+			if test.want == "" {
 				defer func() {
-					if r := recover(); r == nil {
-						t.Errorf("panic expected, but did not occur")
+					if recover() == nil {
+						t.Error("MustParseSubnet4 did not panic")
 					}
 				}()
 			}
-			if got := MustParse4(tc.str); got != tcpip.AddrFromSlice([]byte(tc.addr)) {
-				t.Errorf("got MustParse4(%s) = %s, want = %s", tc.str, got, tc.addr)
-			}
-		})
-	}
-}
-
-func TestMustParse6(t *testing.T) {
-	tcs := []struct {
-		str         string
-		addr        string
-		shouldPanic bool
-	}{
-		{
-			// In an ideal world this panics too, but net.IP
-			// doesn't distinguish between IPv4 and IPv4-mapped
-			// addresses.
-			str:  "127.0.0.1",
-			addr: "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x7f\x00\x00\x01",
-		}, {
-			str:         "",
-			shouldPanic: true,
-		}, {
-			str:  "fe80::1",
-			addr: "\xfe\x80\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01",
-		}, {
-			str:  "::ffff:0.0.0.1",
-			addr: "\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\xff\xff\x00\x00\x00\x01",
-		},
-	}
-
-	for _, tc := range tcs {
-		t.Run(tc.str, func(t *testing.T) {
-			if tc.shouldPanic {
-				defer func() {
-					if r := recover(); r == nil {
-						t.Errorf("panic expected, but did not occur")
-					}
-				}()
-			}
-			if got := MustParse6(tc.str); got != tcpip.AddrFromSlice([]byte(tc.addr)) {
-				t.Errorf("got MustParse6(%s) = %s, want = %s", tc.str, got, tc.addr)
+			got := MustParseSubnet4(test.input)
+			if test.want != "" && got != netip.MustParsePrefix(test.want) {
+				t.Errorf("MustParseSubnet4(%q) = %s, want %s", test.input, got, test.want)
 			}
 		})
 	}

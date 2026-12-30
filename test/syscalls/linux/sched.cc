@@ -28,8 +28,11 @@
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/cleanup.h"
+#include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
+#include "test/util/thread_util.h"
 
 namespace gvisor {
 namespace testing {
@@ -134,6 +137,50 @@ TEST(SchedSetschedulerTest, BasicSetGet) {
   EXPECT_EQ(policy, SCHED_BATCH);
 }
 
+TEST(SchedSetschedulerTest, InheritedAcrossFork) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+
+  struct sched_param param = {};
+  ASSERT_THAT(sched_setscheduler(0, SCHED_BATCH, &param), SyscallSucceeds());
+
+  EXPECT_THAT(
+      InForkedProcess([&] {
+        TEST_PCHECK(sched_getscheduler(0) == SCHED_BATCH);
+        struct sched_attr attr = {};
+        TEST_CHECK_SUCCESS(sched_getattr(0, &attr, sizeof(attr), 0));
+        TEST_CHECK(attr.sched_policy == SCHED_BATCH);
+
+        struct sched_param child_param = {};
+        TEST_CHECK_SUCCESS(sched_setscheduler(0, SCHED_IDLE, &child_param));
+        TEST_PCHECK(sched_getscheduler(0) == SCHED_IDLE);
+      }),
+      IsPosixErrorOkAndHolds(0));
+
+  EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_BATCH));
+}
+
+TEST(SchedSetschedulerTest, InheritedAcrossCloneThread) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(schedulerCleanup());
+
+  struct sched_param param = {};
+  ASSERT_THAT(sched_setscheduler(0, SCHED_BATCH, &param), SyscallSucceeds());
+
+  ScopedThread th([&] {
+    EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_BATCH));
+    struct sched_attr attr = {};
+    EXPECT_THAT(sched_getattr(0, &attr, sizeof(attr), 0), SyscallSucceeds());
+    EXPECT_EQ(attr.sched_policy, SCHED_BATCH);
+
+    struct sched_param child_param = {};
+    EXPECT_THAT(sched_setscheduler(0, SCHED_IDLE, &child_param),
+                SyscallSucceeds());
+    EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_IDLE));
+  });
+  th.Join();
+
+  EXPECT_THAT(sched_getscheduler(0), SyscallSucceedsWithValue(SCHED_BATCH));
+}
+
 TEST(SchedAttrTest, InvalidPIDReturnsEINVAL) {
   struct sched_attr attr = {};
   EXPECT_THAT(sched_setattr(-1, &attr, 0), SyscallFailsWithErrno(EINVAL));
@@ -166,6 +213,44 @@ TEST(SchedAttrTest, BasicSetGet) {
   EXPECT_THAT(sched_getattr(0, &gotten, sizeof(gotten), 0), SyscallSucceeds());
   EXPECT_EQ(gotten.sched_policy, SCHED_BATCH);
   EXPECT_EQ(gotten.sched_nice, 5);
+}
+
+TEST(SchedAttrTest, InheritedAcrossFork) {
+  // Run in a separate thread because increasing sched_nice cannot be reverted
+  // without CAP_SYS_NICE.
+  ScopedThread th([] {
+    struct sched_attr attr = {
+        .size = sizeof(attr),
+        .sched_policy = SCHED_BATCH,
+        .sched_nice = 5,
+    };
+    ASSERT_THAT(sched_setattr(0, &attr, 0), SyscallSucceeds());
+
+    EXPECT_THAT(InForkedProcess([] {
+                  struct sched_attr child_attr = {};
+                  TEST_CHECK_SUCCESS(
+                      sched_getattr(0, &child_attr, sizeof(child_attr), 0));
+                  TEST_CHECK(child_attr.sched_policy == SCHED_BATCH);
+                  TEST_CHECK(child_attr.sched_nice == 5);
+
+                  struct sched_attr new_attr = {
+                      .size = sizeof(new_attr),
+                      .sched_policy = SCHED_IDLE,
+                  };
+                  TEST_CHECK_SUCCESS(sched_setattr(0, &new_attr, 0));
+                  TEST_CHECK_SUCCESS(
+                      sched_getattr(0, &child_attr, sizeof(child_attr), 0));
+                  TEST_CHECK(child_attr.sched_policy == SCHED_IDLE);
+                }),
+                IsPosixErrorOkAndHolds(0));
+
+    struct sched_attr gotten = {};
+    EXPECT_THAT(sched_getattr(0, &gotten, sizeof(gotten), 0),
+                SyscallSucceeds());
+    EXPECT_EQ(gotten.sched_policy, SCHED_BATCH);
+    EXPECT_EQ(gotten.sched_nice, 5);
+  });
+  th.Join();
 }
 
 TEST(SchedAttrTest, ChildPID) {

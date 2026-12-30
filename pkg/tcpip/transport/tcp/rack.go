@@ -15,6 +15,7 @@
 package tcp
 
 import (
+	"math"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/tcpip"
@@ -29,6 +30,17 @@ const (
 	// at the receiver.
 	// See: https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.5.
 	wcDelayedACKTimeout = 200 * time.Millisecond
+
+	// tcpTimeoutMin is the PTO inflation applied when FlightSize is greater
+	// than one segment. It mirrors TCP_TIMEOUT_MIN_US in Linux's
+	// tcp_schedule_loss_probe, which is the implementation RFC 8985
+	// documents. On paths whose RTT is of the same order as end-host or
+	// transport jitter (e.g. receiver-side GRO/batched delivery on
+	// loopback-class transports), a bare 2*SRTT PTO fires while ACKs are
+	// merely delayed; the resulting probe typically overtakes the original
+	// transmission, so no DSACK is generated and TLP recovery detection
+	// converts the spurious probe into a congestion response.
+	tcpTimeoutMin = 2 * time.Millisecond
 
 	// tcpRACKRecoveryThreshold is the number of loss recoveries for which
 	// the reorder window is inflated and after that the reorder window is
@@ -63,6 +75,10 @@ type rackControl struct {
 	// tlpHighRxt the value of sender.sndNxt at the time of sending
 	// a TLP retransmission.
 	tlpHighRxt seqnum.Value
+
+	// tlpAckSeq is the peer sequence number of the latest window update
+	// acknowledging exactly tlpHighRxt.
+	tlpAckSeq seqnum.Value
 
 	// snd is a reference to the sender.
 	snd *sender
@@ -101,7 +117,8 @@ func (rc *rackControl) update(seg *segment, ackSeg *segment) {
 	// See: https://www.rfc-editor.org/rfc/rfc8985.html#section-6.2, step 2.
 	if seg.xmitCount > 1 {
 		if ackSeg.parsedOptions.TS && ackSeg.parsedOptions.TSEcr != 0 {
-			if ackSeg.parsedOptions.TSEcr < rc.snd.ep.tsVal(seg.xmitTime) {
+			retransmitTS := rc.snd.ep.tsVal(seg.xmitTime)
+			if seqnum.Value(ackSeg.parsedOptions.TSEcr).LessThan(seqnum.Value(retransmitTS)) {
 				return
 			}
 		}
@@ -184,6 +201,8 @@ func (s *sender) schedulePTO() {
 		pto = s.rtt.TCPRTTState.SRTT * 2
 		if s.Outstanding == 1 {
 			pto += wcDelayedACKTimeout
+		} else {
+			pto += tcpTimeoutMin
 		}
 	}
 	s.rtt.Unlock()
@@ -205,10 +224,6 @@ func (s *sender) schedulePTO() {
 // +checklocks:s.ep.mu
 // +checklocksexclude:s.rtt.rttMutex
 func (s *sender) probeTimerExpired() tcpip.Error {
-	if s.probeTimer.isUninitialized() || !s.probeTimer.checkExpiration() {
-		return nil
-	}
-
 	var dataSent bool
 	if s.writeNext != nil && s.writeNext.xmitCount == 0 && s.Outstanding < s.SndCwnd {
 		dataSent = s.maybeSendSegment(s.writeNext, int(s.ep.scoreboard.SMSS()), s.SndUna.Add(s.SndWnd))
@@ -250,43 +265,52 @@ func (s *sender) probeTimerExpired() tcpip.Error {
 	return nil
 }
 
-// detectTLPRecovery detects if recovery was accomplished by the loss probes
-// and updates TLP state accordingly.
-// See https://tools.ietf.org/html/draft-ietf-tcpm-rack-08#section-7.6.3.
+// detectTLPRecovery checks whether a retransmitted tail probe repaired a loss.
+// See RFC 8985 section 7.4.2 and Linux tcp_process_tlp_ack:
+// https://github.com/torvalds/linux/blob/7d0a66e4b/net/ipv4/tcp_input.c#L3892-L3920
 //
 // +checklocks:s.ep.mu
 func (s *sender) detectTLPRecovery(ack seqnum.Value, rcvdSeg *segment) {
-	if !(s.ep.SACKPermitted && s.rc.tlpRxtOut) {
+	end := s.rc.tlpHighRxt
+	if !s.ep.SACKPermitted || !s.rc.tlpRxtOut || ack.LessThan(end) {
 		return
 	}
 
-	// Step 1.
-	if s.isDupAck(rcvdSeg) && ack == s.rc.tlpHighRxt {
-		var sbAboveTLPHighRxt bool
-		for _, sb := range rcvdSeg.parsedOptions.SACKBlocks {
-			if s.rc.tlpHighRxt.LessThan(sb.End) {
-				sbAboveTLPHighRxt = true
-				break
-			}
-		}
-		if !sbAboveTLPHighRxt {
-			// TLP episode is complete.
+	blocks := rcvdSeg.parsedOptions.SACKBlocks
+	if len(blocks) != 0 && blocks[0].End == end && blocks[0].Start.LessThan(end) {
+		// The cumulative ACK covers the probe. A first SACK block ending
+		// there reports duplicate delivery of the probed segment.
+		s.rc.tlpRxtOut = false
+		return
+	}
+	if ack == end {
+		if s.SndUna.LessThan(ack) || s.rc.tlpAckSeq.LessThan(rcvdSeg.sequenceNumber) {
+			// The first ACK can be for either copy. A later peer sequence
+			// updates the send window even if its size is unchanged.
+			s.rc.tlpAckSeq = rcvdSeg.sequenceNumber
+		} else if ack == s.SndUna && rcvdSeg.logicalLen() == 0 && rcvdSeg.window != 0 && rcvdSeg.window == s.SndWnd && len(blocks) == 0 {
+			// A pure duplicate ACK indicates that both copies arrived.
 			s.rc.tlpRxtOut = false
 		}
+		return
 	}
 
-	if s.rc.tlpRxtOut && s.rc.tlpHighRxt.LessThanEq(ack) {
-		// TLP episode is complete.
-		s.rc.tlpRxtOut = false
-		if !checkDSACK(rcvdSeg) {
-			// Step 2. Either the original packet or the retransmission (in the
-			// form of a probe) was lost. Invoke a congestion control response
-			// equivalent to fast recovery.
-			s.cc.HandleLossDetected()
-			s.enterRecovery()
-			s.leaveRecovery()
-		}
+	// New data beyond the probe was delivered without evidence that both
+	// copies arrived. Reduce the window as for a loss, but do not start
+	// fast recovery: the probe has already repaired this hole. Keep the
+	// recovery point so this flight cannot trigger a second reduction.
+	s.rc.tlpRxtOut = false
+	s.cc.HandleLossDetected()
+	s.SndCwnd = s.Ssthresh
+	s.cc.PostRecovery()
+	s.FastRecovery.Last = s.SndNxt - 1
+	s.state = tcpip.Open
+	// This ACK can also report out-of-order data beyond the repaired hole.
+	// The scoreboard still includes blocks covered by the cumulative ACK.
+	if end, ok := s.ep.scoreboard.maxEnd(); ok && ack.LessThan(end) {
+		s.state = tcpip.Disorder
 	}
+	s.ep.stack.Stats().TCP.TLPRecovery.Increment()
 }
 
 // updateRACKReorderWindow updates the reorder window.
@@ -318,7 +342,9 @@ func (rc *rackControl) updateRACKReorderWindow() {
 	//   RACK.rtt_seq = SND.NXT
 	//   RACK.reo_wnd_persist = 16
 	if dsackSeen {
-		rc.ReoWndIncr++
+		if rc.ReoWndIncr < math.MaxUint8 {
+			rc.ReoWndIncr++
+		}
 		dsackSeen = false
 		rc.RTTSeq = snd.SndNxt
 		rc.ReoWndPersist = tcpRACKRecoveryThreshold
@@ -428,10 +454,6 @@ func (rc *rackControl) detectLoss(rcvTime tcpip.MonotonicTime) int {
 // +checklocks:rc.snd.ep.mu
 // +checklocksexclude:rc.snd.rtt.rttMutex
 func (rc *rackControl) reorderTimerExpired() tcpip.Error {
-	if rc.snd.reorderTimer.isUninitialized() || !rc.snd.reorderTimer.checkExpiration() {
-		return nil
-	}
-
 	// Evaluate loss as of the time the reorder timer was scheduled to fire (its
 	// target), not the current clock. The timer is armed for the instant a
 	// segment's reorder window elapses, but the timer callback itself can run
@@ -442,29 +464,45 @@ func (rc *rackControl) reorderTimerExpired() tcpip.Error {
 	// retransmits and recovery on a path with little or no real loss
 	// (gvisor#9707/#9778). detectLoss arms the timer from rcvdTime-derived
 	// values, so evaluating it at the timer target keeps the two consistent.
-	numLost := rc.detectLoss(rc.snd.reorderTimer.target)
-	if numLost == 0 {
-		return nil
+	if rc.detectLoss(rc.snd.reorderTimer.target) > 0 {
+		rc.recover(false /* retransmitHead */)
 	}
-
-	fastRetransmit := false
-	if !rc.snd.FastRecovery.Active {
-		rc.snd.cc.HandleLossDetected()
-		rc.snd.enterRecovery()
-		fastRetransmit = true
-	}
-
-	rc.DoRecovery(nil, fastRetransmit)
 	return nil
 }
 
-// DoRecovery implements lossRecovery.DoRecovery.
+// recover runs when RACK has found a loss or the sender is already in recovery.
 //
 // +checklocks:rc.snd.ep.mu
 // +checklocksexclude:rc.snd.rtt.rttMutex
-func (rc *rackControl) DoRecovery(_ *segment, fastRetransmit bool) {
+func (rc *rackControl) recover(retransmitHead bool) {
 	snd := rc.snd
-	if fastRetransmit {
+	if !snd.FastRecovery.Active {
+		// An RTO rewinds writeNext to replay outstanding data. RACK
+		// selects individual repairs from that flight. Leave sendData
+		// at the first unsent segment when RACK takes over.
+		next := snd.writeNext
+		for next != nil && next.xmitCount != 0 {
+			next = next.Next()
+		}
+		if next != snd.writeNext {
+			snd.updateWriteNext(next)
+		}
+		// In RTORecovery, the retransmit timeout has already reduced the
+		// slow-start threshold for this flight.
+		//
+		// TODO(gvisor.dev/issue/18291): After a timeout, slow start
+		// to the threshold as RFC 5681 section 3.1 requires. enterRecovery
+		// sets the congestion window to the threshold plus 3.
+		if snd.state != tcpip.RTORecovery {
+			snd.cc.HandleLossDetected()
+		}
+		snd.enterRecovery()
+		// Unlike three duplicate ACKs, a RACK loss can be anywhere in the
+		// flight. For example, an RTO may already have repaired the head
+		// before a SACK reveals a later hole.
+		retransmitHead = snd.writeList.Front().lost
+	}
+	if retransmitHead {
 		snd.resendSegment()
 	}
 

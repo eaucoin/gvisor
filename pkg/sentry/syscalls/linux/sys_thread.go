@@ -16,6 +16,7 @@ package linux
 
 import (
 	"fmt"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -281,6 +282,11 @@ func wait4(t *kernel.Task, pid int, statusAddr hostarch.Addr, options int, rusag
 	if options&^(linux.WNOHANG|linux.WUNTRACED|linux.WCONTINUED|linux.WNOTHREAD|linux.WALL|linux.WCLONE) != 0 {
 		return 0, linuxerr.EINVAL
 	}
+	// pid INT_MIN names no process group: -pid does not fit in the int32
+	// ProcessGroupID.
+	if pid == math.MinInt32 {
+		return 0, linuxerr.ESRCH
+	}
 	wopts := kernel.WaitOptions{
 		Events:       kernel.EventExit | kernel.EventTraceeStop,
 		ConsumeEvent: true,
@@ -380,6 +386,12 @@ func Waitid(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr,
 			return 0, nil, linuxerr.EINVAL
 		}
 		tg, nonblock, err := t.ThreadGroupFromPIDFD(id)
+		if linuxerr.Equals(linuxerr.ESRCH, err) {
+			// The pidfd refers to a process that has already been reaped, so
+			// there is no child to wait for. Linux returns ECHILD here, even
+			// for a non-blocking pidfd.
+			return 0, nil, linuxerr.ECHILD
+		}
 		if err != nil {
 			return 0, nil, err
 		}

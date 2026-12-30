@@ -103,7 +103,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	defer func() {
 		d.copyMu.Unlock()
 		if renameMuUnlocked {
-			d.fs.renameMu.RLock()
+			d.fs.renameMu.NestedRLock(d.fs.renameLockIndex())
 		}
 	}()
 	if d.upperVD.Ok() {
@@ -122,8 +122,13 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		Start: d.lowerVDs[0],
 	}
 	const timestampsMask = linux.STATX_ATIME | linux.STATX_MTIME
+	statMask := uint32(timestampsMask)
+	if d.fs.creatorLandlock != nil {
+		// checkCopyUpData needs the size of a regular file.
+		statMask |= linux.STATX_SIZE
+	}
 	oldStat, err := vfsObj.StatAt(ctx, d.fs.creds, &oldpop, &vfs.StatOptions{
-		Mask: timestampsMask,
+		Mask: statMask,
 	})
 	if err != nil {
 		return err
@@ -155,6 +160,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 	switch ftype {
 	case linux.S_IFREG:
+		if !skipData && d.fs.creatorLandlock != nil {
+			if err := d.checkCopyUpData(ctx, parent, &oldStat); err != nil {
+				return err
+			}
+		}
 		oldFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &oldpop, &vfs.OpenOptions{
 			Flags: linux.O_RDONLY,
 		})
@@ -163,7 +173,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		}
 		defer oldFD.DecRef(ctx)
 		newFD, err := vfsObj.OpenAt(ctx, d.fs.creds, &newpop, &vfs.OpenOptions{
-			Flags: linux.O_WRONLY | linux.O_CREAT | linux.O_EXCL,
+			// copy-up may need to migrate existing mappings. ConfigureMMap requests
+			// a read-write mapping, so the FD must be readable as well as writable.
+			Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
 			// d.mode can be read because d.copyMu is locked.
 			Mode: linux.FileMode(d.mode.RacyLoad() &^ linux.S_IFMT),
 		})
@@ -174,7 +186,7 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		if !skipData {
 			// While copying data, free renameMu.
 			if mayUnlockRenameMu {
-				d.fs.renameMu.RUnlock()
+				d.fs.renameMu.NestedRUnlock(d.fs.renameLockIndex())
 				renameMuUnlocked = true
 			}
 			if _, err := vfs.CopyRegularFileData(ctx, newFD, oldFD); err != nil {
@@ -394,8 +406,9 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 	}
 
 	if mmapOpts != nil && mmapOpts.Mappable != nil {
-		d.mapsMu.Lock()
-		defer d.mapsMu.Unlock()
+		mapsIdx := d.mapsLockIndex()
+		d.mapsMu.NestedLock(mapsIdx)
+		defer d.mapsMu.NestedUnlock(mapsIdx)
 
 		// Propagate mappings of d to the new Mappable. Remember which mappings
 		// we added so we can remove them on failure.
@@ -434,10 +447,11 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		//	- Consequently, once we unlock d.dataMu, other threads may
 		//		immediately observe the new (copied-up) Mappable, which we want to
 		//		delay until copy-up is guaranteed to succeed.
-		d.dataMu.Lock()
+		dataIdx := d.dataLockIndex()
+		d.dataMu.NestedLock(dataIdx)
 		lowerMappable := d.wrappedMappable
 		d.wrappedMappable = upperMappable
-		d.dataMu.Unlock()
+		d.dataMu.NestedUnlock(dataIdx)
 		// Without data, the upper file is already empty, so the open's
 		// truncation won't invalidate private copies of lower pages.
 		d.lowerMappings.InvalidateAll(memmap.InvalidateOpts{InvalidatePrivate: skipData})
@@ -451,8 +465,37 @@ func (d *dentry) copyUpMaybeSyntheticMountpointLocked(ctx context.Context, forSy
 		d.lowerMappings.RemoveAll()
 	}
 
-	d.copiedUp.Store(1)
+	// Marking d copied up makes LandlockSlot return the upper file's slot.
+	// The file keeps its Landlock object: the upper file's slot holds it
+	// before d is marked copied up, atomically with object creation.
+	lowerSlot := d.cachedLandlockSlot(&d.landlockLower, d.lowerVDs[0], d.landlockLinked)
+	upperSlot := d.cachedLandlockSlot(&d.landlockUpper, d.upperVD, false /* byName */)
+	d.fs.vfsfs.ShareLandlockObject(lowerSlot, upperSlot, func() {
+		d.copiedUp.Store(1)
+	})
 	return nil
+}
+
+// checkCopyUpData checks a copy-up of regular file d into the copied-up
+// directory parent that copies d's data, given oldStat, the stat of d's
+// topmost lower file, against d.fs.creatorLandlock. The copy-up needs
+// LANDLOCK_ACCESS_FS_READ_FILE on the lower file, then
+// LANDLOCK_ACCESS_FS_WRITE_FILE on the new upper file, checked from
+// d.fs.copyUpWriteDir(parent). A file whose size is known to be 0 has no data
+// to copy, so it needs neither right; a file whose filesystem reports no size,
+// as many synthetic files do, needs both. For example, chmod(2) of a non-empty
+// lower file fails with EACCES if the creator's domain denies reading it.
+//
+// Preconditions: d.copyMu must be locked for writing. oldStat.Mask was
+// requested with linux.STATX_SIZE.
+func (d *dentry) checkCopyUpData(ctx context.Context, parent *dentry, oldStat *linux.Statx) error {
+	if oldStat.Mask&linux.STATX_SIZE != 0 && oldStat.Size == 0 {
+		return nil
+	}
+	if err := d.fs.checkLayerAccess(ctx, d.lowerVDs[0], linux.LANDLOCK_ACCESS_FS_READ_FILE); err != nil {
+		return err
+	}
+	return d.fs.checkLayerAccess(ctx, d.fs.copyUpWriteDir(parent), linux.LANDLOCK_ACCESS_FS_WRITE_FILE)
 }
 
 // mustCopyXattr returns true if a copy-up failure on the given xattr must
@@ -520,6 +563,15 @@ func (d *dentry) copyXattrsLocked(ctx context.Context) error {
 //   - d.dirMu must be locked.
 //   - d.isDir().
 func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) error {
+	return d.copyUpDescendantsAtDepthLocked(ctx, ds, 0)
+}
+
+// copyUpDescendantsAtDepthLocked implements copyUpDescendantsLocked. depth is
+// the number of directories between d and the directory whose descendants are
+// being copied up, so it is 0 for that directory itself.
+//
+// Preconditions: Same as copyUpDescendantsLocked.
+func (d *dentry) copyUpDescendantsAtDepthLocked(ctx context.Context, ds **[]*dentry, depth int) error {
 	dirents, err := d.getDirentsLocked(ctx)
 	if err != nil {
 		return err
@@ -536,9 +588,24 @@ func (d *dentry) copyUpDescendantsLocked(ctx context.Context, ds **[]*dentry) er
 			return err
 		}
 		if child.isDir() {
-			child.dirMu.Lock()
-			err := child.copyUpDescendantsLocked(ctx, ds)
-			child.dirMu.Unlock()
+			// Each level of the recursion holds the dirMu of a directory and
+			// of its child directory, always parent before child, so this
+			// locking cannot deadlock. lockdep has a single subclass for
+			// child directories though, and a grandchild taking it while the
+			// child still holds it looks like nested locking. So lockdep
+			// checks the first level of children, which covers their order
+			// against the locks held by the caller, and deeper levels bypass
+			// it.
+			if depth == 0 {
+				dirIdx := child.dirLockIndex(dirLockD1Child)
+				child.dirMu.NestedLock(dirIdx)
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				child.dirMu.NestedUnlock(dirIdx)
+			} else {
+				child.dirMu.LockBypass()
+				err = child.copyUpDescendantsAtDepthLocked(ctx, ds, depth+1)
+				child.dirMu.UnlockBypass()
+			}
 			if err != nil {
 				return err
 			}

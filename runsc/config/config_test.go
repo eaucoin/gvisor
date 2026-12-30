@@ -25,6 +25,30 @@ import (
 	"gvisor.dev/gvisor/runsc/flag"
 )
 
+func TestDeviceCgroupPolicy(t *testing.T) {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	RegisterFlags(fs)
+	f := fs.Lookup("device-cgroup")
+	if f.DefValue != "enforce" {
+		t.Errorf("default device cgroup policy = %q, want enforce", f.DefValue)
+	}
+	for _, value := range []string{"best-effort", "skip", "enforce"} {
+		if err := fs.Set(f.Name, value); err != nil {
+			t.Fatalf("setting --device-cgroup=%s: %v", value, err)
+		}
+		c, err := NewFromFlags(fs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := c.DeviceCgroup.String(); got != value {
+			t.Errorf("device cgroup policy = %q, want %q", got, value)
+		}
+	}
+	if err := fs.Set(f.Name, "off"); err == nil {
+		t.Error("setting --device-cgroup=off succeeded")
+	}
+}
+
 func TestDefault(t *testing.T) {
 	testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
 	RegisterFlags(testFlags)
@@ -118,12 +142,79 @@ func TestFromFlags(t *testing.T) {
 	if err := testFlags.Lookup("network-proxy-path").Value.Set("/run/netproxy.sock"); err != nil {
 		t.Errorf("Flag set: %v", err)
 	}
+	if err := testFlags.Lookup("gctrace").Value.Set("1"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
 	c, err = NewFromFlags(testFlags)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if want := "/run/netproxy.sock"; c.NetworkProxyPath != want || !c.UseNetworkProxy() {
 		t.Errorf("NetworkProxyPath=%q UseNetworkProxy()=%v, want %q and true", c.NetworkProxyPath, c.UseNetworkProxy(), want)
+	}
+	if want := 1; c.GCTrace != want {
+		t.Errorf("GCTrace=%d, want %d", c.GCTrace, want)
+	}
+
+	if err := testFlags.Lookup("network-proxy-path").Value.Set(""); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := NetgoferModeProxy; c.Netgofer != want || !c.UseNetworkProxy() || c.Netgofer.AllowLoopback() {
+		t.Errorf("Netgofer=%v UseNetworkProxy()=%v AllowLoopback()=%v, want %v, true, false", c.Netgofer, c.UseNetworkProxy(), c.Netgofer.AllowLoopback(), want)
+	}
+
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy-loopback"); err != nil {
+		t.Errorf("Flag set: %v", err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.Netgofer != NetgoferModeProxyLoopback || !c.Netgofer.Enabled() || !c.Netgofer.AllowLoopback() {
+		t.Errorf("Netgofer=%v Enabled()=%v AllowLoopback()=%v, want NetgoferModeProxyLoopback, true, true", c.Netgofer, c.Netgofer.Enabled(), c.Netgofer.AllowLoopback())
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("proxy"); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set("/usr/bin/passt"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.Netgofer != NetgoferModeProxy {
+		t.Errorf("PasstBinary=%q Netgofer=%v, want %q and %v", c.PasstBinary, c.Netgofer, want, NetgoferModeProxy)
+	}
+	if err := testFlags.Lookup("netgofer").Value.Set("off"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/usr/bin/passt"; c.PasstBinary != want || c.UseNetworkProxy() {
+		t.Errorf("PasstBinary=%q UseNetworkProxy()=%v, want %q and false", c.PasstBinary, c.UseNetworkProxy(), want)
+	}
+	if err := testFlags.Lookup("passt-binary").Value.Set(""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testFlags.Lookup("rdmaproxy").Value.Set("true"); err != nil {
+		t.Fatal(err)
+	}
+	c, err = NewFromFlags(testFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !c.RDMAProxy || c.UseNetworkProxy() {
+		t.Errorf("RDMAProxy=%v UseNetworkProxy()=%v, want true and false", c.RDMAProxy, c.UseNetworkProxy())
 	}
 }
 
@@ -321,6 +412,16 @@ func TestInvalidFlags(t *testing.T) {
 			value: "invalid",
 			error: "invalid dirty tracking path",
 		},
+		{
+			name:  "netgofer",
+			value: "invalid",
+			error: "invalid netgofer mode",
+		},
+		{
+			name:  "uts-namespace-policy",
+			value: "invalid",
+			error: "invalid UTS namespace policy",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			testFlags := flag.NewFlagSet("test", flag.ContinueOnError)
@@ -338,6 +439,16 @@ func TestValidationFail(t *testing.T) {
 		flags map[string]string
 		error string
 	}{
+		{
+			name:  "heap rate without profile",
+			flags: map[string]string{"profile-heap-rate": "1"},
+			error: "profile-heap-rate flag requires enabling profiling",
+		},
+		{
+			name:  "negative heap rate",
+			flags: map[string]string{"profile": "true", "profile-heap-rate": "-1"},
+			error: "profile-heap-rate must be >= 0",
+		},
 		{
 			name: "shared+overlay",
 			flags: map[string]string{
@@ -415,6 +526,22 @@ func TestValidationFail(t *testing.T) {
 				"overlay2": "all:memory",
 			},
 			error: "overlay flag has been replaced with overlay2 flag",
+		},
+		{
+			name: "rdmaproxy+network-proxy-path",
+			flags: map[string]string{
+				"rdmaproxy":          "true",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
+		},
+		{
+			name: "rdmaproxy+netgofer",
+			flags: map[string]string{
+				"rdmaproxy": "true",
+				"netgofer":  "proxy",
+			},
+			error: "rdmaproxy flag is incompatible with netgofer and network-proxy-path flags",
 		},
 		{
 			name: "network-proxy-path+network:none",
@@ -576,6 +703,55 @@ func TestValidationFail(t *testing.T) {
 				"TESTONLY-cow-break": "uffd-unmap",
 			},
 			error: "TESTONLY-cow-break=uffd-unmap disables no copy",
+		},
+		{
+			name: "netgofer+network:none",
+			flags: map[string]string{
+				"netgofer": "proxy",
+				"network":  "none",
+			},
+			error: "netgofer flag is only supported with sandbox networking",
+		},
+		{
+			name: "netgofer+network:host",
+			flags: map[string]string{
+				"netgofer": "proxy",
+				"network":  "host",
+			},
+			error: "netgofer flag is only supported with sandbox networking",
+		},
+		{
+			name: "netgofer+xdp",
+			flags: map[string]string{
+				"netgofer":         "proxy",
+				"EXPERIMENTAL-xdp": "ns",
+			},
+			error: "netgofer flag is incompatible with XDP",
+		},
+		{
+			name: "netgofer+network-proxy-path",
+			flags: map[string]string{
+				"netgofer":           "proxy",
+				"network-proxy-path": "/run/netproxy.sock",
+			},
+			error: "netgofer and network-proxy-path flags cannot both be set",
+		},
+		{
+			name: "passt-binary:relative",
+			flags: map[string]string{
+				"passt-binary": "passt",
+			},
+			error: "passt-binary must be an absolute path",
+		},
+		{
+			name:  "gctrace:negative",
+			flags: map[string]string{"gctrace": "-1"},
+			error: "gctrace must be in [0,",
+		},
+		{
+			name:  "gctrace:overflow",
+			flags: map[string]string{"gctrace": "2147483648"},
+			error: "gctrace must be in [0,",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -833,6 +1009,11 @@ func TestOverrideAllowlist(t *testing.T) {
 		{
 			flag:  "network-proxy-path",
 			value: "/run/netproxy.sock",
+			error: "flag override disabled",
+		},
+		{
+			flag:  "passt-binary",
+			value: "/tmp/passt",
 			error: "flag override disabled",
 		},
 		{
@@ -1226,7 +1407,7 @@ func TestBundleValidate(t *testing.T) {
 			bundle: Bundle(map[string]string{"debug": "invalid"}),
 			verify: func(err error) error {
 				// Error differs in open-source version, and internally at Google
-				// https://github.com/google/gvisor/pull/11722#issuecomment-2877847616
+				// https://github.com/gvisor/gvisor/pull/11722#issuecomment-2877847616
 				wantOss := "parse error"
 				wantInternal := `parsing "invalid": invalid syntax`
 				if !strings.Contains(err.Error(), wantOss) && !strings.Contains(err.Error(), wantInternal) {

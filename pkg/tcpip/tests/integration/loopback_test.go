@@ -17,10 +17,13 @@ package loopback_test
 import (
 	"bytes"
 	"fmt"
+	"net/netip"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
+
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -31,7 +34,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
@@ -42,28 +44,28 @@ var _ ipv6.NDPDispatcher = (*ndpDispatcher)(nil)
 
 type ndpDispatcher struct{}
 
-func (*ndpDispatcher) OnDuplicateAddressDetectionResult(tcpip.NICID, tcpip.Address, stack.DADResult) {
+func (*ndpDispatcher) OnDuplicateAddressDetectionResult(tcpip.NICID, netip.Addr, stack.DADResult) {
 }
 
-func (*ndpDispatcher) OnOffLinkRouteUpdated(tcpip.NICID, tcpip.Subnet, tcpip.Address, header.NDPRoutePreference) {
+func (*ndpDispatcher) OnOffLinkRouteUpdated(tcpip.NICID, netip.Prefix, netip.Addr, header.NDPRoutePreference) {
 }
 
-func (*ndpDispatcher) OnOffLinkRouteInvalidated(tcpip.NICID, tcpip.Subnet, tcpip.Address) {}
+func (*ndpDispatcher) OnOffLinkRouteInvalidated(tcpip.NICID, netip.Prefix, netip.Addr) {}
 
-func (*ndpDispatcher) OnOnLinkPrefixDiscovered(tcpip.NICID, tcpip.Subnet) {
+func (*ndpDispatcher) OnOnLinkPrefixDiscovered(tcpip.NICID, netip.Prefix) {
 }
 
-func (*ndpDispatcher) OnOnLinkPrefixInvalidated(tcpip.NICID, tcpip.Subnet) {}
+func (*ndpDispatcher) OnOnLinkPrefixInvalidated(tcpip.NICID, netip.Prefix) {}
 
-func (*ndpDispatcher) OnAutoGenAddress(tcpip.NICID, tcpip.AddressWithPrefix) stack.AddressDispatcher {
+func (*ndpDispatcher) OnAutoGenAddress(tcpip.NICID, netip.Prefix) stack.AddressDispatcher {
 	return nil
 }
 
-func (*ndpDispatcher) OnAutoGenAddressDeprecated(tcpip.NICID, tcpip.AddressWithPrefix) {}
+func (*ndpDispatcher) OnAutoGenAddressDeprecated(tcpip.NICID, netip.Prefix) {}
 
-func (*ndpDispatcher) OnAutoGenAddressInvalidated(tcpip.NICID, tcpip.AddressWithPrefix) {}
+func (*ndpDispatcher) OnAutoGenAddressInvalidated(tcpip.NICID, netip.Prefix) {}
 
-func (*ndpDispatcher) OnRecursiveDNSServerOption(tcpip.NICID, []tcpip.Address, time.Duration) {}
+func (*ndpDispatcher) OnRecursiveDNSServerOption(tcpip.NICID, []netip.Addr, time.Duration) {}
 
 func (*ndpDispatcher) OnDNSSearchListOption(tcpip.NICID, []string, time.Duration) {}
 
@@ -115,31 +117,31 @@ func TestLoopbackAcceptAllInSubnetUDP(t *testing.T) {
 		Protocol:          header.IPv4ProtocolNumber,
 		AddressWithPrefix: utils.Ipv4Addr,
 	}
-	addrCopy := ipv4ProtocolAddress.AddressWithPrefix.Address
+	addrCopy := ipv4ProtocolAddress.AddressWithPrefix.Addr()
 	ipv4Bytes := addrCopy.AsSlice()
 	ipv4Bytes[len(ipv4Bytes)-1]++
-	otherIPv4Address := tcpip.AddrFromSlice(ipv4Bytes)
+	otherIPv4Address := netip.AddrFrom4([4]byte(ipv4Bytes))
 
 	ipv6ProtocolAddress := tcpip.ProtocolAddress{
 		Protocol:          header.IPv6ProtocolNumber,
 		AddressWithPrefix: utils.Ipv6Addr,
 	}
-	addrCopy = utils.Ipv6Addr.Address
+	addrCopy = utils.Ipv6Addr.Addr()
 	ipv6Bytes := addrCopy.AsSlice()
 	ipv6Bytes[len(ipv6Bytes)-1]++
-	otherIPv6Address := tcpip.AddrFromSlice(ipv6Bytes)
+	otherIPv6Address := netip.AddrFrom16([16]byte(ipv6Bytes))
 
 	tests := []struct {
 		name       string
 		addAddress tcpip.ProtocolAddress
-		bindAddr   tcpip.Address
-		dstAddr    tcpip.Address
+		bindAddr   netip.Addr
+		dstAddr    netip.Addr
 		expectRx   bool
 	}{
 		{
 			name:       "IPv4 bind to wildcard and send to assigned address",
 			addAddress: ipv4ProtocolAddress,
-			dstAddr:    ipv4ProtocolAddress.AddressWithPrefix.Address,
+			dstAddr:    ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			expectRx:   true,
 		},
 		{
@@ -158,7 +160,7 @@ func TestLoopbackAcceptAllInSubnetUDP(t *testing.T) {
 			name:       "IPv4 bind to other subnet-local address and send to assigned address",
 			addAddress: ipv4ProtocolAddress,
 			bindAddr:   otherIPv4Address,
-			dstAddr:    ipv4ProtocolAddress.AddressWithPrefix.Address,
+			dstAddr:    ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			expectRx:   false,
 		},
 		{
@@ -171,7 +173,7 @@ func TestLoopbackAcceptAllInSubnetUDP(t *testing.T) {
 		{
 			name:       "IPv4 bind to assigned address and send to other subnet-local address",
 			addAddress: ipv4ProtocolAddress,
-			bindAddr:   ipv4ProtocolAddress.AddressWithPrefix.Address,
+			bindAddr:   ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			dstAddr:    otherIPv4Address,
 			expectRx:   false,
 		},
@@ -179,8 +181,8 @@ func TestLoopbackAcceptAllInSubnetUDP(t *testing.T) {
 		{
 			name:       "IPv6 bind and send to assigned address",
 			addAddress: ipv6ProtocolAddress,
-			bindAddr:   utils.Ipv6Addr.Address,
-			dstAddr:    utils.Ipv6Addr.Address,
+			bindAddr:   utils.Ipv6Addr.Addr(),
+			dstAddr:    utils.Ipv6Addr.Addr(),
 			expectRx:   true,
 		},
 		{
@@ -259,10 +261,11 @@ func TestLoopbackAcceptAllInSubnetUDP(t *testing.T) {
 					Count: buf.Len(),
 					Total: buf.Len(),
 					RemoteAddr: tcpip.FullAddress{
-						Addr: test.addAddress.AddressWithPrefix.Address,
+						Addr: test.addAddress.AddressWithPrefix.Addr(),
 					},
 				}, res,
 					checker.IgnoreCmpPath("ControlMessages", "RemoteAddr.NIC", "RemoteAddr.Port"),
+					cmpopts.EquateComparable(netip.Addr{}),
 				); diff != "" {
 					t.Errorf("rep.Read: unexpected result (-want +got):\n%s", diff)
 				}
@@ -286,10 +289,10 @@ func TestLoopbackSubnetLifetimeBoundToAddr(t *testing.T) {
 		Protocol:          ipv4.ProtocolNumber,
 		AddressWithPrefix: utils.Ipv4Addr,
 	}
-	addrCopy := utils.Ipv4Addr.Address
+	addrCopy := utils.Ipv4Addr.Addr()
 	addrBytes := addrCopy.AsSlice()
 	addrBytes[len(addrBytes)-1]++
-	otherAddr := tcpip.AddrFromSlice(addrBytes)
+	otherAddr := netip.AddrFrom4([4]byte(addrBytes))
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
@@ -328,8 +331,8 @@ func TestLoopbackSubnetLifetimeBoundToAddr(t *testing.T) {
 	}
 
 	// Removing the address should make the endpoint invalid.
-	if err := s.RemoveAddress(nicID, protoAddr.AddressWithPrefix.Address); err != nil {
-		t.Fatalf("s.RemoveAddress(%d, %s): %s", nicID, protoAddr.AddressWithPrefix.Address, err)
+	if err := s.RemoveAddress(nicID, protoAddr.AddressWithPrefix.Addr()); err != nil {
+		t.Fatalf("s.RemoveAddress(%d, %s): %s", nicID, protoAddr.AddressWithPrefix.Addr(), err)
 	}
 	{
 		err := r.WritePacket(params, stack.NewPacketBuffer(stack.PacketBufferOptions{
@@ -355,32 +358,32 @@ func TestLoopbackAcceptAllInSubnetTCP(t *testing.T) {
 		Protocol:          header.IPv4ProtocolNumber,
 		AddressWithPrefix: utils.Ipv4Addr,
 	}
-	ipv4ProtocolAddress.AddressWithPrefix.PrefixLen = 8
-	addrCopy := ipv4ProtocolAddress.AddressWithPrefix.Address
+	ipv4ProtocolAddress.AddressWithPrefix = netip.PrefixFrom(ipv4ProtocolAddress.AddressWithPrefix.Addr(), 8)
+	addrCopy := ipv4ProtocolAddress.AddressWithPrefix.Addr()
 	ipv4Bytes := addrCopy.AsSlice()
 	ipv4Bytes[len(ipv4Bytes)-1]++
-	otherIPv4Address := tcpip.AddrFromSlice(ipv4Bytes)
+	otherIPv4Address := netip.AddrFrom4([4]byte(ipv4Bytes))
 
 	ipv6ProtocolAddress := tcpip.ProtocolAddress{
 		Protocol:          header.IPv6ProtocolNumber,
 		AddressWithPrefix: utils.Ipv6Addr,
 	}
-	addrCopy = utils.Ipv6Addr.Address
+	addrCopy = utils.Ipv6Addr.Addr()
 	ipv6Bytes := addrCopy.AsSlice()
 	ipv6Bytes[len(ipv6Bytes)-1]++
-	otherIPv6Address := tcpip.AddrFromSlice(ipv6Bytes)
+	otherIPv6Address := netip.AddrFrom16([16]byte(ipv6Bytes))
 
 	tests := []struct {
 		name         string
 		addAddress   tcpip.ProtocolAddress
-		bindAddr     tcpip.Address
-		dstAddr      tcpip.Address
+		bindAddr     netip.Addr
+		dstAddr      netip.Addr
 		expectAccept bool
 	}{
 		{
 			name:         "IPv4 bind to wildcard and send to assigned address",
 			addAddress:   ipv4ProtocolAddress,
-			dstAddr:      ipv4ProtocolAddress.AddressWithPrefix.Address,
+			dstAddr:      ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			expectAccept: true,
 		},
 		{
@@ -399,7 +402,7 @@ func TestLoopbackAcceptAllInSubnetTCP(t *testing.T) {
 			name:         "IPv4 bind to other subnet-local address and send to assigned address",
 			addAddress:   ipv4ProtocolAddress,
 			bindAddr:     otherIPv4Address,
-			dstAddr:      ipv4ProtocolAddress.AddressWithPrefix.Address,
+			dstAddr:      ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			expectAccept: false,
 		},
 		{
@@ -412,7 +415,7 @@ func TestLoopbackAcceptAllInSubnetTCP(t *testing.T) {
 		{
 			name:         "IPv4 bind to assigned address and send to other subnet-local address",
 			addAddress:   ipv4ProtocolAddress,
-			bindAddr:     ipv4ProtocolAddress.AddressWithPrefix.Address,
+			bindAddr:     ipv4ProtocolAddress.AddressWithPrefix.Addr(),
 			dstAddr:      otherIPv4Address,
 			expectAccept: false,
 		},
@@ -420,8 +423,8 @@ func TestLoopbackAcceptAllInSubnetTCP(t *testing.T) {
 		{
 			name:         "IPv6 bind and send to assigned address",
 			addAddress:   ipv6ProtocolAddress,
-			bindAddr:     utils.Ipv6Addr.Address,
-			dstAddr:      utils.Ipv6Addr.Address,
+			bindAddr:     utils.Ipv6Addr.Addr(),
+			dstAddr:      utils.Ipv6Addr.Addr(),
 			expectAccept: true,
 		},
 		{
@@ -507,8 +510,8 @@ func TestLoopbackAcceptAllInSubnetTCP(t *testing.T) {
 			if _, _, err := listeningEndpoint.Accept(&addr); err != nil {
 				t.Fatalf("listeningEndpoint.Accept(nil): %s", err)
 			}
-			if addr.Addr != test.addAddress.AddressWithPrefix.Address {
-				t.Errorf("got addr.Addr = %s, want = %s", addr.Addr, test.addAddress.AddressWithPrefix.Address)
+			if addr.Addr != test.addAddress.AddressWithPrefix.Addr() {
+				t.Errorf("got addr.Addr = %s, want = %s", addr.Addr, test.addAddress.AddressWithPrefix.Addr())
 			}
 		})
 	}
@@ -522,14 +525,14 @@ func TestExternalLoopbackTraffic(t *testing.T) {
 		numPackets = 1
 		ttl        = 64
 	)
-	ipv4Loopback := testutil.MustParse4("127.0.0.1")
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 	loopbackSourcedICMPv4 := func(e *channel.Endpoint) {
-		utils.RxICMPv4EchoRequest(e, ipv4Loopback, utils.Ipv4Addr.Address, ttl)
+		utils.RxICMPv4EchoRequest(e, ipv4Loopback, utils.Ipv4Addr.Addr(), ttl)
 	}
 
 	loopbackSourcedICMPv6 := func(e *channel.Endpoint) {
-		utils.RxICMPv6EchoRequest(e, header.IPv6Loopback, utils.Ipv6Addr.Address, ttl)
+		utils.RxICMPv6EchoRequest(e, header.IPv6Loopback, utils.Ipv6Addr.Addr(), ttl)
 	}
 
 	loopbackDestinedICMPv4 := func(e *channel.Endpoint) {
@@ -724,18 +727,15 @@ func TestExternalLoopbackTraffic(t *testing.T) {
 				t.Fatalf("CreateNIC(%d, _): %s", nicID2, err)
 			}
 			protocolAddrV4 := tcpip.ProtocolAddress{
-				Protocol: ipv4.ProtocolNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   ipv4Loopback,
-					PrefixLen: 8,
-				},
+				Protocol:          ipv4.ProtocolNumber,
+				AddressWithPrefix: netip.PrefixFrom(ipv4Loopback, 8),
 			}
 			if err := s.AddProtocolAddress(nicID2, protocolAddrV4, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, protocolAddrV4, err)
 			}
 			protocolAddrV6 := tcpip.ProtocolAddress{
 				Protocol:          ipv6.ProtocolNumber,
-				AddressWithPrefix: header.IPv6Loopback.WithPrefix(),
+				AddressWithPrefix: tcpip.FullPrefix(header.IPv6Loopback),
 			}
 			if err := s.AddProtocolAddress(nicID2, protocolAddrV6, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, protocolAddrV6, err)
@@ -760,11 +760,11 @@ func TestExternalLoopbackTraffic(t *testing.T) {
 					NIC:         nicID1,
 				},
 				{
-					Destination: ipv4Loopback.WithPrefix().Subnet(),
+					Destination: tcpip.FullPrefix(ipv4Loopback).Masked(),
 					NIC:         nicID2,
 				},
 				{
-					Destination: header.IPv6Loopback.WithPrefix().Subnet(),
+					Destination: tcpip.FullPrefix(header.IPv6Loopback).Masked(),
 					NIC:         nicID2,
 				},
 			})
@@ -806,7 +806,7 @@ func TestExternalLoopbackTrafficRuntimeToggle(t *testing.T) {
 		nicID2 = 2
 		ttl    = 64
 	)
-	ipv4Loopback := testutil.MustParse4("127.0.0.1")
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
 
 	// Start with the option disabled (Linux's default route_localnet=0).
 	s := stack.New(stack.Options{
@@ -830,14 +830,14 @@ func TestExternalLoopbackTrafficRuntimeToggle(t *testing.T) {
 	}
 	loopbackAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{Address: ipv4Loopback, PrefixLen: 8},
+		AddressWithPrefix: netip.PrefixFrom(ipv4Loopback, 8),
 	}
 	if err := s.AddProtocolAddress(nicID2, loopbackAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, loopbackAddr, err)
 	}
 	s.SetRouteTable([]tcpip.Route{
 		{Destination: header.IPv4EmptySubnet, NIC: nicID1},
-		{Destination: ipv4Loopback.WithPrefix().Subnet(), NIC: nicID2},
+		{Destination: tcpip.FullPrefix(ipv4Loopback).Masked(), NIC: nicID2},
 	})
 
 	stats := s.Stats().IP
@@ -845,7 +845,7 @@ func TestExternalLoopbackTrafficRuntimeToggle(t *testing.T) {
 	delivered := stats.PacketsDelivered
 
 	rxMartian := func() {
-		utils.RxICMPv4EchoRequest(e, ipv4Loopback, utils.Ipv4Addr.Address, ttl)
+		utils.RxICMPv4EchoRequest(e, ipv4Loopback, utils.Ipv4Addr.Addr(), ttl)
 	}
 	setOption := func(enable bool) {
 		opt := tcpip.AllowExternalLoopbackTrafficOption(enable)
@@ -913,14 +913,14 @@ func setupIPv6LoopbackStack(externalNICID, loopbackNICID tcpip.NICID) (*stack.St
 	if err := s.CreateNIC(loopbackNICID, loopback.New() /* ep */); err != nil {
 		return nil, nil, fmt.Errorf("CreateNIC(%d, _): %s", loopbackNICID, err)
 	}
-	loAddr := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: header.IPv6Loopback.WithPrefix()}
+	loAddr := tcpip.ProtocolAddress{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: tcpip.FullPrefix(header.IPv6Loopback)}
 	if err := s.AddProtocolAddress(loopbackNICID, loAddr, stack.AddressProperties{} /* properties */); err != nil {
 		return nil, nil, fmt.Errorf("AddProtocolAddress(%d, %+v, {}): %s", loopbackNICID, loAddr, err)
 	}
 
 	s.SetRouteTable([]tcpip.Route{
-		{Destination: utils.Ipv6Addr.Subnet(), NIC: externalNICID},
-		{Destination: header.IPv6Loopback.WithPrefix().Subnet(), NIC: loopbackNICID},
+		{Destination: utils.Ipv6Addr.Masked(), NIC: externalNICID},
+		{Destination: tcpip.FullPrefix(header.IPv6Loopback), NIC: loopbackNICID},
 	})
 	succeeded = true
 	return s, ep, nil
@@ -971,30 +971,211 @@ func TestIPv6DisabledLoopback(t *testing.T) {
 		loopbackNICID = 2
 	)
 
-	s, e, err := setupIPv6LoopbackStack(externalNICID, loopbackNICID)
-	if err != nil {
-		t.Fatalf("setupIPv6LoopbackStack(%d, %d): %v", externalNICID, loopbackNICID, err)
+	tests := []struct {
+		name    string
+		disable func(*stack.Stack, tcpip.NICID) tcpip.Error
+		enable  func(*stack.Stack, tcpip.NICID) tcpip.Error
+	}{
+		{
+			name:    "NIC disabled",
+			disable: (*stack.Stack).DisableNIC,
+			enable:  (*stack.Stack).EnableNIC,
+		},
+		{
+			name: "IPv6 protocol disabled",
+			disable: func(s *stack.Stack, id tcpip.NICID) tcpip.Error {
+				return s.SetNICNetworkProtocolEnabled(id, ipv6.ProtocolNumber, false /* enabled */)
+			},
+			enable: func(s *stack.Stack, id tcpip.NICID) tcpip.Error {
+				return s.SetNICNetworkProtocolEnabled(id, ipv6.ProtocolNumber, true /* enabled */)
+			},
+		},
 	}
-	defer s.Destroy()
 
-	if err := s.EnableNIC(loopbackNICID); err != nil {
-		t.Fatalf("s.EnableNIC(%d): %s", loopbackNICID, err)
-	}
-	if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, true /* wantReachable */); err != nil {
-		t.Errorf("verifyIPv6LoopbackTraffic(enabled): %v", err)
-	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			s, e, err := setupIPv6LoopbackStack(externalNICID, loopbackNICID)
+			if err != nil {
+				t.Fatalf("setupIPv6LoopbackStack(%d, %d): %v", externalNICID, loopbackNICID, err)
+			}
+			defer s.Destroy()
 
-	if err := s.DisableNIC(loopbackNICID); err != nil {
-		t.Fatalf("s.DisableNIC(%d): %s", loopbackNICID, err)
-	}
-	if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, false /* wantReachable */); err != nil {
-		t.Errorf("verifyIPv6LoopbackTraffic(disabled): %v", err)
-	}
+			if err := tc.enable(s, loopbackNICID); err != nil {
+				t.Fatalf("enable(%d): %s", loopbackNICID, err)
+			}
+			if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, true /* wantReachable */); err != nil {
+				t.Errorf("verifyIPv6LoopbackTraffic(enabled): %v", err)
+			}
 
-	if err := s.EnableNIC(loopbackNICID); err != nil {
-		t.Fatalf("s.EnableNIC(%d): %s", loopbackNICID, err)
+			if err := tc.disable(s, loopbackNICID); err != nil {
+				t.Fatalf("disable(%d): %s", loopbackNICID, err)
+			}
+			if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, false /* wantReachable */); err != nil {
+				t.Errorf("verifyIPv6LoopbackTraffic(disabled): %v", err)
+			}
+
+			if err := tc.enable(s, loopbackNICID); err != nil {
+				t.Fatalf("enable(%d): %s", loopbackNICID, err)
+			}
+			if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, true /* wantReachable */); err != nil {
+				t.Errorf("verifyIPv6LoopbackTraffic(re-enabled): %v", err)
+			}
+		})
 	}
-	if err := verifyIPv6LoopbackTraffic(s, loopbackNICID, e, true /* wantReachable */); err != nil {
-		t.Errorf("verifyIPv6LoopbackTraffic(re-enabled): %v", err)
+}
+
+func TestPerNICExternalIPv4LoopbackTraffic(t *testing.T) {
+	const (
+		proxyNICID    = 1
+		regularNICID  = 2
+		loopbackNICID = 3
+
+		ttl = 64
+	)
+	ipv4Loopback := netip.AddrFrom4([4]byte{127, 0, 0, 1})
+
+	for _, tc := range []struct {
+		name       string
+		forwarding bool
+	}{
+		{
+			name:       "without forwarding",
+			forwarding: false,
+		},
+		{
+			name:       "with forwarding",
+			forwarding: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				TransportProtocols: []stack.TransportProtocolFactory{icmp.NewProtocol4, icmp.NewProtocol6},
+			})
+			defer s.Destroy()
+
+			epProxy := channel.New(1, header.IPv6MinimumMTU, "")
+			if err := s.CreateNICWithOptions(proxyNICID, epProxy, stack.NICOptions{
+				AllowExternalIPv4LoopbackTraffic: true,
+			}); err != nil {
+				t.Fatalf("CreateNICWithOptions(%d): %s", proxyNICID, err)
+			}
+			for _, addr := range []tcpip.ProtocolAddress{
+				{Protocol: ipv4.ProtocolNumber, AddressWithPrefix: utils.Ipv4Addr},
+				{Protocol: ipv6.ProtocolNumber, AddressWithPrefix: utils.Ipv6Addr},
+			} {
+				if err := s.AddProtocolAddress(proxyNICID, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v): %s", proxyNICID, addr, err)
+				}
+			}
+
+			epRegular := channel.New(1, header.IPv6MinimumMTU, "")
+			if err := s.CreateNIC(regularNICID, epRegular); err != nil {
+				t.Fatalf("CreateNIC(%d): %s", regularNICID, err)
+			}
+			if err := s.AddProtocolAddress(regularNICID, utils.Ipv4Addr1, stack.AddressProperties{}); err != nil {
+				t.Fatalf("AddProtocolAddress(%d, %+v): %s", regularNICID, utils.Ipv4Addr1, err)
+			}
+
+			if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+				t.Fatalf("CreateNIC(%d): %s", loopbackNICID, err)
+			}
+			for _, addr := range []tcpip.ProtocolAddress{
+				{
+					Protocol:          ipv4.ProtocolNumber,
+					AddressWithPrefix: netip.PrefixFrom(ipv4Loopback, 8),
+				},
+				{
+					Protocol:          ipv6.ProtocolNumber,
+					AddressWithPrefix: tcpip.FullPrefix(header.IPv6Loopback),
+				},
+			} {
+				if err := s.AddProtocolAddress(loopbackNICID, addr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v): %s", loopbackNICID, addr, err)
+				}
+			}
+
+			if tc.forwarding {
+				if err := s.SetForwardingDefaultAndAllNICs(ipv4.ProtocolNumber, true); err != nil {
+					t.Fatalf("SetForwardingDefaultAndAllNICs(ipv4, true): %s", err)
+				}
+			}
+
+			s.SetRouteTable([]tcpip.Route{
+				{Destination: utils.Ipv4Addr.Masked(), NIC: proxyNICID},
+				{Destination: utils.Ipv6Addr.Masked(), NIC: proxyNICID},
+				{Destination: utils.Ipv4Addr1.AddressWithPrefix.Masked(), NIC: regularNICID},
+				{Destination: tcpip.FullPrefix(ipv4Loopback), NIC: loopbackNICID},
+				{Destination: tcpip.FullPrefix(header.IPv6Loopback), NIC: loopbackNICID},
+			})
+
+			invalidSrc := s.Stats().IP.InvalidSourceAddressesReceived
+			invalidDst := s.Stats().IP.InvalidDestinationAddressesReceived
+			delivered := s.Stats().IP.PacketsDelivered
+
+			// IPv4 loopback-sourced packet on NIC with AllowExternalIPv4LoopbackTraffic is accepted.
+			beforeDelivered := delivered.Value()
+			beforeInvalidSrc := invalidSrc.Value()
+			utils.RxICMPv4EchoRequest(epProxy, ipv4Loopback, utils.Ipv4Addr.Addr(), ttl)
+			if got, want := invalidSrc.Value()-beforeInvalidSrc, uint64(0); got != want {
+				t.Errorf("proxy NIC IPv4 loopback src InvalidSourceAddressesReceived delta = %d, want %d", got, want)
+			}
+			if got, want := delivered.Value()-beforeDelivered, uint64(1); got != want {
+				t.Errorf("proxy NIC IPv4 loopback src PacketsDelivered delta = %d, want %d", got, want)
+			}
+
+			// IPv4 loopback-destined packet on NIC with AllowExternalIPv4LoopbackTraffic bypasses martian check (delivered when forwarding is enabled).
+			beforeDelivered = delivered.Value()
+			beforeInvalidDst := invalidDst.Value()
+			utils.RxICMPv4EchoRequest(epProxy, utils.RemoteIPv4Addr, ipv4Loopback, ttl)
+			if tc.forwarding {
+				if got, want := invalidDst.Value()-beforeInvalidDst, uint64(0); got != want {
+					t.Errorf("proxy NIC IPv4 loopback dst (forwarding) InvalidDestinationAddressesReceived delta = %d, want %d", got, want)
+				}
+				if got, want := delivered.Value()-beforeDelivered, uint64(1); got != want {
+					t.Errorf("proxy NIC IPv4 loopback dst (forwarding) PacketsDelivered delta = %d, want %d", got, want)
+				}
+			} else {
+				if got, want := invalidDst.Value()-beforeInvalidDst, uint64(1); got != want {
+					t.Errorf("proxy NIC IPv4 loopback dst (no forwarding) InvalidDestinationAddressesReceived delta = %d, want %d", got, want)
+				}
+				if got, want := delivered.Value()-beforeDelivered, uint64(0); got != want {
+					t.Errorf("proxy NIC IPv4 loopback dst (no forwarding) PacketsDelivered delta = %d, want %d", got, want)
+				}
+			}
+
+			// IPv6 loopback-sourced packet on the same proxy NIC is still rejected.
+			beforeDelivered = delivered.Value()
+			beforeInvalidSrc = invalidSrc.Value()
+			utils.RxICMPv6EchoRequest(epProxy, header.IPv6Loopback, utils.Ipv6Addr.Addr(), ttl)
+			if got, want := invalidSrc.Value()-beforeInvalidSrc, uint64(1); got != want {
+				t.Errorf("proxy NIC IPv6 loopback src InvalidSourceAddressesReceived delta = %d, want %d", got, want)
+			}
+			if got, want := delivered.Value()-beforeDelivered, uint64(0); got != want {
+				t.Errorf("proxy NIC IPv6 loopback src PacketsDelivered delta = %d, want %d", got, want)
+			}
+
+			// IPv4 loopback-sourced packet on a different NIC on the same stack is still rejected.
+			beforeDelivered = delivered.Value()
+			beforeInvalidSrc = invalidSrc.Value()
+			utils.RxICMPv4EchoRequest(epRegular, ipv4Loopback, utils.Ipv4Addr1.AddressWithPrefix.Addr(), ttl)
+			if got, want := invalidSrc.Value()-beforeInvalidSrc, uint64(1); got != want {
+				t.Errorf("regular NIC IPv4 loopback src InvalidSourceAddressesReceived delta = %d, want %d", got, want)
+			}
+			if got, want := delivered.Value()-beforeDelivered, uint64(0); got != want {
+				t.Errorf("regular NIC IPv4 loopback src PacketsDelivered delta = %d, want %d", got, want)
+			}
+
+			// IPv4 loopback-destined packet on a different NIC is still rejected even when forwarding is enabled.
+			beforeDelivered = delivered.Value()
+			beforeInvalidDst = invalidDst.Value()
+			utils.RxICMPv4EchoRequest(epRegular, utils.RemoteIPv4Addr, ipv4Loopback, ttl)
+			if got, want := invalidDst.Value()-beforeInvalidDst, uint64(1); got != want {
+				t.Errorf("regular NIC IPv4 loopback dst InvalidDestinationAddressesReceived delta = %d, want %d", got, want)
+			}
+			if got, want := delivered.Value()-beforeDelivered, uint64(0); got != want {
+				t.Errorf("regular NIC IPv4 loopback dst PacketsDelivered delta = %d, want %d", got, want)
+			}
+		})
 	}
 }

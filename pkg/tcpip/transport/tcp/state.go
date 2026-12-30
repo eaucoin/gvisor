@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/pkg/tcpip/internal/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
 )
 
 // TCPProbeFunc is the expected function type for a TCP probe function to be
@@ -133,25 +134,6 @@ type TCPRACKState struct {
 
 	// RTTSeq is the SND.NXT when RTT is updated.
 	RTTSeq seqnum.Value
-}
-
-// TCPEndpointID is the unique 4 tuple that identifies a given endpoint.
-//
-// +stateify savable
-type TCPEndpointID struct {
-	// LocalPort is the local port associated with the endpoint.
-	LocalPort uint16
-
-	// LocalAddress is the local [network layer] address associated with
-	// the endpoint.
-	LocalAddress tcpip.Address
-
-	// RemotePort is the remote port associated with the endpoint.
-	RemotePort uint16
-
-	// RemoteAddress it the remote [network layer] address associated with
-	// the endpoint.
-	RemoteAddress tcpip.Address
 }
 
 // TCPFastRecoveryState holds a copy of the internal fast recovery state of a
@@ -368,9 +350,16 @@ type RcvBufAutoTuneParams struct {
 	// measurement period began.
 	RTTMeasureTime tcpip.MonotonicTime
 
-	// Disabled is true if an explicit receive buffer is set for the
-	// endpoint.
+	// Disabled is true if receive buffer auto-tuning is disabled for the
+	// endpoint (either via SO_RCVBUF or the stack-wide
+	// TCPModerateReceiveBufferOption at creation time).
 	Disabled bool
+
+	// UserDisabled is true if receive buffer auto-tuning was explicitly
+	// disabled via SO_RCVBUF on this endpoint (or inherited from a listener
+	// with explicit SO_RCVBUF), as opposed to the stack-wide option being off
+	// when the endpoint was created.
+	UserDisabled bool
 }
 
 // TCPRcvBufState contains information about the state of an endpoint's receive
@@ -454,7 +443,7 @@ type TCPEndpointState struct {
 	TCPEndpointStateInner
 
 	// ID is a copy of the TransportEndpointID for the endpoint.
-	ID TCPEndpointID
+	ID stack.TransportEndpointID
 
 	// SegTime denotes the absolute time when this segment was received.
 	SegTime tcpip.MonotonicTime

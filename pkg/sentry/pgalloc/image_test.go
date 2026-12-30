@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -138,10 +136,10 @@ func dirtySetOf(f *MemoryFile, clean func(uint64) bool) *DirtySet {
 		return nil
 	}
 	size := uint64(len(f.chunksLoad())) * chunkSize
-	s := &DirtySet{words: make([]uint64, size/hostarch.PageSize/64)}
-	for off := uint64(0); off < size; off += hostarch.PageSize {
+	s := &DirtySet{words: make([]uint64, size/checkpointimage.PageSize/64)}
+	for off := uint64(0); off < size; off += checkpointimage.PageSize {
 		if !clean(off) {
-			s.add(memmap.FileRange{Start: off, End: off + hostarch.PageSize})
+			s.add(memmap.FileRange{Start: off, End: off + checkpointimage.PageSize})
 		}
 	}
 	return s

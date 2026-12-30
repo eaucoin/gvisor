@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/bitmap"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
@@ -741,14 +742,35 @@ type hostFileDataSeeker struct {
 	cur  memmap.FileRange
 }
 
-// newHostFileDataSeeker returns nil for disk-backed files, since filesystems
-// such as FUSE may answer SEEK_DATA without accounting for dirty page cache
-// pages.
+// newHostFileDataSeeker returns nil if SEEK_DATA hole-skipping is disabled or
+// f's backing file may be on a filesystem whose SEEK_DATA does not report
+// dirty page cache pages.
 func (f *MemoryFile) newHostFileDataSeeker() *hostFileDataSeeker {
-	if f.opts.DiskBackedFile {
+	if f.opts.DisableSeekData {
+		return nil
+	}
+	if f.opts.DiskBackedFile && !f.seekDataReportsDirtyPages() {
 		return nil
 	}
 	return &hostFileDataSeeker{fd: f.FD(), size: f.TotalSize()}
+}
+
+// seekDataReportsDirtyPages reports whether SEEK_DATA on f's backing file
+// reports dirty page cache pages. This is an allowlist: FUSE forwards SEEK_DATA
+// to its server, which has not seen pages that are not written back, and
+// fstatfs on overlayfs does not identify the filesystem that answers SEEK_DATA.
+func (f *MemoryFile) seekDataReportsDirtyPages() bool {
+	var statfs unix.Statfs_t
+	if err := unix.Fstatfs(f.FD(), &statfs); err != nil {
+		log.Warningf("PERF: MemoryFile(%p): fstatfs failed, scanning all possibly committed pages: %v", f, err)
+		return false
+	}
+	switch statfs.Type {
+	case linux.TMPFS_MAGIC, linux.EXT_SUPER_MAGIC, linux.XFS_SUPER_MAGIC, linux.BTRFS_SUPER_MAGIC:
+		return true
+	default:
+		return false
+	}
 }
 
 // dataAtOrAfter returns the first page-aligned data range at or after off, or
@@ -3635,7 +3657,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 	dropDelayedDecRefs := func() {
 		if len(decRefs) != 0 {
 			for _, fr := range decRefs {
-				fr.amfl.f.DecRef(fr.FileRange)
+				fr.amfl.f.decAsyncLoadTempRef(fr.FileRange)
 			}
 			decRefs = decRefs[:0]
 		}
@@ -3834,7 +3856,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 					ulFR.End = ulFR.Start + n
 					ulseg = fr.amfl.unloaded.SplitAfter(ulseg, ulFR.End)
 					ulseg.ValuePtr().started = true
-					amfl.f.incRefLocked(ulFR)
+					amfl.f.incAsyncLoadTempRefLocked(ulFR)
 					fr.Start = ulFR.End
 					if fr.Length() > 0 {
 						// Cycle the rest of fr to the end of apl.priority.
@@ -3909,7 +3931,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 						ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
 						ulseg.ValuePtr().started = true
 						amfl.sweepNext = ulFR.End
-						amfl.f.incRefLocked(ulFR)
+						amfl.f.incAsyncLoadTempRefLocked(ulFR)
 						if (throttled && partial) || !apfl.canEnqueue() {
 							full = true
 							break
@@ -4045,7 +4067,7 @@ func (apfl *AsyncPagesFileLoad) main() {
 			if op.background {
 				apfl.bgInflight -= op.total
 			}
-			// Delay f.DecRef(fr) until after dropping locks. This is required
+			// Delay f.decAsyncLoadTempRef(fr) until after dropping locks. This is required
 			// to avoid lock recursion via dropping the last reference =>
 			// asyncMemoryFileLoad.cancelWasteLoad() => apfl.mu.Lock().
 			for _, fr := range op.frs {
@@ -4165,7 +4187,7 @@ func (apfl *AsyncPagesFileLoad) readAheadLocked(ulseg aplUnloadedIterator) aplUn
 		fr.End = fr.Start + n
 		ulseg = amfl.unloaded.SplitAfter(next, fr.End)
 		ulseg.ValuePtr().started = true
-		amfl.f.incRefLocked(fr)
+		amfl.f.incAsyncLoadTempRefLocked(fr)
 	}
 	return ulseg
 }
@@ -4241,7 +4263,7 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 			ulseg = amfl.unloaded.SplitAfter(ulseg, ulFR.End)
 			ulseg.ValuePtr().started = true
 			amfl.prefetchNext = ulFR.End
-			amfl.f.incRefLocked(ulFR)
+			amfl.f.incAsyncLoadTempRefLocked(ulFR)
 			apfl.prefetched += n
 			if !apfl.canEnqueue() {
 				return true

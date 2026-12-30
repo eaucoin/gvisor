@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -22,10 +20,10 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm"
 	"gvisor.dev/gvisor/pkg/sentry/hostmm/hostmmtest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 )
 
@@ -55,7 +53,7 @@ func enableInternalWriteTracking(t *testing.T) {
 // mappings without MapInternal, as the application writes on kvm.
 func writeThroughMappings(f *MemoryFile, fr memmap.FileRange) {
 	f.forEachMappingSlice(fr, func(bs []byte) {
-		for i := 0; i < len(bs); i += hostarch.PageSize {
+		for i := 0; i < len(bs); i += checkpointimage.PageSize {
 			bs[i]++
 		}
 	})
@@ -64,7 +62,7 @@ func writeThroughMappings(f *MemoryFile, fr memmap.FileRange) {
 func TestInternalWriteTracking(t *testing.T) {
 	enableInternalWriteTracking(t)
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	fr := allocate(t, f, 64*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	fr := allocate(t, f, 64*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() { f.DecRef(fr) })
 	f.EnableDirtyTracking()
 	if err := f.ArmInternalWrites(); err != nil {
@@ -93,7 +91,7 @@ func TestInternalWriteTracking(t *testing.T) {
 	if got := len(f.chunksLoad()); got < 2 {
 		t.Fatalf("the MemoryFile has %d chunks after a chunk-sized allocation", got)
 	}
-	last := pageRange(big, big.Length()/hostarch.PageSize-1, 1)
+	last := pageRange(big, big.Length()/checkpointimage.PageSize-1, 1)
 	writeThroughMappings(f, last)
 	checkDirty(t, "after a write to a new chunk", harvestAndSwap(), big, last)
 
@@ -109,9 +107,9 @@ func TestInternalWriteTracking(t *testing.T) {
 // contents of the image being loaded, are not reported as written.
 func TestInternalWriteTrackingIgnoresAsyncLoading(t *testing.T) {
 	enableInternalWriteTracking(t)
-	fr, gens, img := loaderTestImage(t, 32*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 32*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,

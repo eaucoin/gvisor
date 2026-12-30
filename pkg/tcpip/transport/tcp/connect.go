@@ -19,6 +19,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"net/netip"
 	"time"
 
 	"gvisor.dev/gvisor/pkg/sync"
@@ -122,44 +123,42 @@ type handshake struct {
 	retransmitTimer *backoffTimer `state:"nosave"`
 }
 
-// timerHandler takes a handler function for a timer and returns a function that
-// will invoke the provided handler with the endpoint mutex held. In addition
-// the returned function will perform any cleanup that may be required if the
-// timer handler returns an error. In the case of no errors it will notify the
-// processor if there are pending segments that need to be processed.
-//
-// NOTE: e.mu is held for the duration of the call to f().
-// The wrapper does not acquire a sender RTT mutex before calling f. checklocks
-// cannot recover f's captured sender to express that exclusion; the returned
-// callback runs later, so its lock state is not a precondition on timerHandler.
+// timerHandler returns a clock callback for the handshake backoff timer.
 func timerHandler(e *Endpoint, f func() tcpip.Error) func() {
-	return func() {
-		e.mu.Lock()
-		if err := f(); err != nil {
-			e.lastErrorMu.Lock()
-			// If the handler timed out and we have a lastError recorded (maybe due
-			// to an ICMP message received), promote it to be the hard error.
-			if _, isTimeout := err.(*tcpip.ErrTimeout); e.lastError != nil && isTimeout {
-				e.hardError = e.lastError
-			} else {
-				e.hardError = err
-			}
-			e.lastError = err
-			e.lastErrorMu.Unlock()
-			e.cleanupLocked()
-			e.setEndpointState(StateError)
-			e.mu.Unlock()
-			e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
-			return
-		}
-		processor := e.protocol.dispatcher.selectProcessor(e.ID)
-		e.mu.Unlock()
+	return func() { e.handleTimer(f) }
+}
 
-		// notify processor if there are pending segments to be
-		// processed.
-		if !e.segmentQueue.empty() {
-			processor.queueEndpoint(e)
+// handleTimer invokes f with the endpoint mutex held. A timer error closes
+// the connection and notifies waiters. Otherwise, schedule pending segments.
+//
+// The caller holds no sender RTT mutex. checklocks cannot express that
+// exclusion on the sender captured by f.
+func (e *Endpoint) handleTimer(f func() tcpip.Error) {
+	e.mu.Lock()
+	if err := f(); err != nil {
+		e.lastErrorMu.Lock()
+		// If the handler timed out and we have a lastError recorded (maybe due
+		// to an ICMP message received), promote it to be the hard error.
+		if _, isTimeout := err.(*tcpip.ErrTimeout); e.lastError != nil && isTimeout {
+			e.hardError = e.lastError
+		} else {
+			e.hardError = err
 		}
+		e.lastError = err
+		e.lastErrorMu.Unlock()
+		e.cleanupFailedOpenLocked()
+		e.setEndpointState(StateError)
+		e.mu.Unlock()
+		e.waiterQueue.Notify(waiter.EventHUp | waiter.EventErr | waiter.ReadableEvents | waiter.WritableEvents)
+		return
+	}
+	processor := e.protocol.dispatcher.selectProcessor(e.ID)
+	e.mu.Unlock()
+
+	// notify processor if there are pending segments to be
+	// processed.
+	if !e.segmentQueue.empty() {
+		processor.queueEndpoint(e)
 	}
 }
 
@@ -176,7 +175,7 @@ func (e *Endpoint) newHandshake() (h *handshake) {
 	// Store reference to handshake state in endpoint.
 	e.h = h
 	// By the time handshake is created, e.ID is already initialized.
-	e.TSOffset = e.protocol.tsOffset(e.ID.LocalAddress, e.ID.RemoteAddress)
+	e.TSOffset = e.protocol.tsOffset(e.ID.Local.Addr(), e.ID.Remote.Addr())
 	timer, err := newBackoffTimer(h.ep.stack.Clock(), InitialRTO, MaxRTO, timerHandler(e, h.retransmitHandlerLocked))
 	if err != nil {
 		panic(fmt.Sprintf("newBackOffTimer(_, %s, %s, _) failed: %s", InitialRTO, MaxRTO, err))
@@ -229,12 +228,12 @@ func generateSecureISN(id stack.TransportEndpointID, clock tcpip.Clock, seed [16
 	//
 	// It never returns an error.
 	_, _ = isnHasher.Write(seed[:])
-	_, _ = isnHasher.Write(id.LocalAddress.AsSlice())
-	_, _ = isnHasher.Write(id.RemoteAddress.AsSlice())
+	_, _ = isnHasher.Write(id.Local.Addr().AsSlice())
+	_, _ = isnHasher.Write(id.Remote.Addr().AsSlice())
 	portBuf := make([]byte, 2)
-	binary.LittleEndian.PutUint16(portBuf, id.LocalPort)
+	binary.LittleEndian.PutUint16(portBuf, id.Local.Port())
 	_, _ = isnHasher.Write(portBuf)
-	binary.LittleEndian.PutUint16(portBuf, id.RemotePort)
+	binary.LittleEndian.PutUint16(portBuf, id.Remote.Port())
 	_, _ = isnHasher.Write(portBuf)
 	// The time period here is 64ns. This is similar to what linux uses
 	// generate a sequence number that overlaps less than one
@@ -305,7 +304,7 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 		//   If the segment acknowledgment is not acceptable, form a reset segment,
 		//        <SEQ=SEG.ACK><CTL=RST>
 		//   and send it.
-		h.ep.sendEmptyRaw(header.TCPFlagRst, s.ackNumber, 0, 0)
+		h.ep.sendEmptyRaw(header.TCPFlagRst, s.ackNumber, 0, 0, nil)
 		// Since this was a challenge ACK reschedule the retransmit timer to fire
 		// soon so that the SYN is retransmitted quickly.
 		h.retransmitTimer.reinit(tcpMinTimeout)
@@ -339,7 +338,7 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 		h.state = handshakeCompleted
 		h.transitionToStateEstablishedLocked(s)
 
-		h.ep.sendEmptyRaw(header.TCPFlagAck, h.iss+1, h.ackNum, h.rcvWnd>>h.effectiveRcvWndScale())
+		h.ep.sendEmptyRaw(header.TCPFlagAck, h.iss+1, h.ackNum, h.rcvWnd>>h.effectiveRcvWndScale(), nil)
 		return nil
 	}
 
@@ -381,10 +380,10 @@ func (h *handshake) synSentState(s *segment) tcpip.Error {
 
 // synRcvdState handles a segment received when the TCP 3-way handshake is in
 // the SYN-RCVD state.
+//
 // +checklocks:h.ep.mu
 // +checklocksexclude:h.ep.segmentQueue.mu
 // +checklocksexclude:h.ep.pendingProcessingMu
-// +checklocksexclude:h.listenEP.listenCtx.hasherMu
 func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	if s.flags.Contains(header.TCPFlagRst) {
 		// RFC 793, page 37, states that in the SYN-RCVD state, a reset
@@ -413,7 +412,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 			//   If the segment acknowledgment is not acceptable, form a reset segment,
 			//        <SEQ=SEG.ACK><CTL=RST>
 			//   and send it.
-			h.ep.sendEmptyRaw(header.TCPFlagRst, s.ackNumber, 0, 0)
+			h.ep.sendEmptyRaw(header.TCPFlagRst, s.ackNumber, 0, 0, nil)
 			return nil
 		}
 		// This is a cookie that snuck its way in after we stopped using them.
@@ -427,7 +426,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 	// segment and return."
 	if !s.sequenceNumber.InWindow(h.ackNum, h.rcvWnd) {
 		if h.ep.allowOutOfWindowAck() {
-			h.ep.sendEmptyRaw(header.TCPFlagAck, h.iss+1, h.ackNum, h.rcvWnd)
+			h.ep.sendEmptyRaw(header.TCPFlagAck, h.iss+1, h.ackNum, h.rcvWnd, nil)
 		}
 		return nil
 	}
@@ -441,7 +440,7 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 		if s.flags.Contains(header.TCPFlagAck) {
 			seq = s.ackNumber
 		}
-		h.ep.sendEmptyRaw(header.TCPFlagRst|header.TCPFlagAck, seq, ack, 0)
+		h.ep.sendEmptyRaw(header.TCPFlagRst|header.TCPFlagAck, seq, ack, 0, nil)
 
 		if !h.active {
 			return &tcpip.ErrInvalidEndpointState{}
@@ -521,7 +520,6 @@ func (h *handshake) synRcvdState(s *segment) tcpip.Error {
 // +checklocks:h.ep.mu
 // +checklocksexclude:h.ep.segmentQueue.mu
 // +checklocksexclude:h.ep.pendingProcessingMu
-// +checklocksexclude:h.listenEP.listenCtx.hasherMu
 func (h *handshake) handleSegment(s *segment) tcpip.Error {
 	h.sndWnd = s.window
 	if !s.flags.Contains(header.TCPFlagSyn) && h.sndWndScale > 0 {
@@ -539,10 +537,10 @@ func (h *handshake) handleSegment(s *segment) tcpip.Error {
 
 // processSegments goes through the segment queue and processes up to
 // maxSegmentsPerWake (if they're available).
+//
 // +checklocks:h.ep.mu
 // +checklocksexclude:h.ep.segmentQueue.mu
 // +checklocksexclude:h.ep.pendingProcessingMu
-// +checklocksexclude:h.listenEP.listenCtx.hasherMu
 func (h *handshake) processSegments() tcpip.Error {
 	for i := 0; i < maxSegmentsPerWake; i++ {
 		s := h.ep.segmentQueue.dequeue()
@@ -634,7 +632,7 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 	// the connection with another ACK or data (as ACKs are never
 	// retransmitted on their own).
 	if h.active || !h.acked || h.deferAccept != 0 && e.stack.Clock().NowMonotonic().Sub(h.startTime) > h.deferAccept {
-		e.sendSynTCP(e.route, tcpFields{
+		err := e.sendSynTCP(e.route, tcpFields{
 			id:        e.TransportEndpointInfo.ID,
 			ttl:       calculateTTL(e.route, e.ipv4TTL, e.ipv6HopLimit),
 			tos:       e.sendTOS,
@@ -645,6 +643,14 @@ func (h *handshake) retransmitHandlerLocked() tcpip.Error {
 			df:        h.ep.pmtud == tcpip.PMTUDiscoveryWant || h.ep.pmtud == tcpip.PMTUDiscoveryDo || h.ep.pmtud == tcpip.PMTUDiscoveryProbe,
 			expOptVal: e.getExperimentOptionValue(e.route),
 		}, h.sendSYNOpts)
+		// Linux charges an active SYN when it attempts retransmission. A
+		// passive connection inherits only successfully retransmitted SYN-ACKs.
+		// https://github.com/torvalds/linux/blob/adc218676/net/ipv4/tcp_output.c#L3393-L3399
+		// https://github.com/torvalds/linux/blob/adc218676/net/ipv4/inet_connection_sock.c#L905-L912
+		// https://github.com/torvalds/linux/blob/adc218676/net/ipv4/tcp_minisocks.c#L549-L556
+		if h.active || err == nil {
+			e.countRetransmits(1)
+		}
 		// If we have ever retransmitted the SYN-ACK or
 		// SYN segment, we should only measure RTT if
 		// TS option is present.
@@ -831,9 +837,13 @@ type tcpFields struct {
 	expOptVal uint16
 }
 
+func (e *Endpoint) countRetransmits(packets uint64) {
+	e.stack.Stats().TCP.Retransmits.IncrementBy(packets)
+	e.stats.SendErrors.Retransmits.IncrementBy(packets)
+}
+
 func (e *Endpoint) sendSynTCP(r *stack.Route, tf tcpFields, opts header.TCPSynOptions) tcpip.Error {
 	tf.opts = makeSynOptions(opts)
-	// We ignore SYN send errors and let the callers re-attempt send.
 	hdrSize := header.TCPMinimumSize + int(r.MaxHeaderLength()) + len(tf.opts)
 	if r.NetProto() == header.IPv6ProtocolNumber && tf.expOptVal != 0 {
 		hdrSize += header.IPv6ExperimentHdrLength
@@ -843,11 +853,12 @@ func (e *Endpoint) sendSynTCP(r *stack.Route, tf tcpFields, opts header.TCPSynOp
 		Mark:               e.ops.GetMark(),
 	})
 	defer p.DecRef()
-	if err := e.sendTCP(r, tf, p, stack.GSO{}); err != nil {
+	err := e.sendTCP(r, tf, p, stack.GSO{})
+	if err != nil {
 		e.stats.SendErrors.SynSendToNetworkFailed.Increment()
 	}
 	putOptions(tf.opts)
-	return nil
+	return err
 }
 
 // This method takes ownership of pkt.
@@ -866,8 +877,8 @@ func buildTCPHdr(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso stac
 	tcp := header.TCP(pkt.TransportHeader().Push(header.TCPMinimumSize + optLen))
 	pkt.TransportProtocolNumber = header.TCPProtocolNumber
 	tcp.Encode(&header.TCPFields{
-		SrcPort:    tf.id.LocalPort,
-		DstPort:    tf.id.RemotePort,
+		SrcPort:    tf.id.Local.Port(),
+		DstPort:    tf.id.Remote.Port(),
 		SeqNum:     uint32(tf.seq),
 		AckNum:     uint32(tf.ack),
 		DataOffset: uint8(header.TCPMinimumSize + optLen),
@@ -901,6 +912,9 @@ func sendTCPBatch(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso sta
 
 	size := pkt.Data().Size()
 	hdrSize := header.TCPMinimumSize + int(r.MaxHeaderLength()) + optLen
+	if r.NetProto() == header.IPv6ProtocolNumber && tf.expOptVal != 0 {
+		hdrSize += header.IPv6ExperimentHdrLength
+	}
 	for i := 0; i < n; i++ {
 		packetSize := mss
 		if packetSize > size {
@@ -913,10 +927,6 @@ func sendTCPBatch(r *stack.Route, tf tcpFields, pkt *stack.PacketBuffer, gso sta
 		// packet already has the truncated data.
 		shouldSplitPacket := i != n-1
 		if shouldSplitPacket {
-			if r.NetProto() == header.IPv6ProtocolNumber && tf.expOptVal != 0 {
-				// Reserve extra bytes for the experiment option.
-				hdrSize += header.IPv6ExperimentHdrLength
-			}
 			splitPkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 				ReserveHeaderBytes: hdrSize,
 				Mark:               pkt.Mark,
@@ -1029,23 +1039,30 @@ func (e *Endpoint) makeOptions(sackBlocks []header.SACKBlock) []byte {
 // sendEmptyRaw sends a TCP segment with no payload to the endpoint's peer.
 //
 // +checklocks:e.mu
-func (e *Endpoint) sendEmptyRaw(flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size) tcpip.Error {
+func (e *Endpoint) sendEmptyRaw(flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size, sackBlocks []header.SACKBlock) tcpip.Error {
 	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		Mark: e.ops.GetMark(),
 	})
 	defer pkt.DecRef()
-	return e.sendRaw(pkt, flags, seq, ack, rcvWnd)
+	return e.sendRaw(pkt, flags, seq, ack, rcvWnd, sackBlocks)
+}
+
+// currentSACKBlocks returns the SACK blocks to include in an outgoing segment
+// with the given flags.
+//
+// +checklocks:e.mu
+func (e *Endpoint) currentSACKBlocks(flags header.TCPFlags) []header.SACKBlock {
+	if e.EndpointState() == StateEstablished && e.rcv.pendingRcvdSegments.Len() > 0 && flags.Contains(header.TCPFlagAck) {
+		return e.sack.Blocks[:e.sack.NumBlocks]
+	}
+	return nil
 }
 
 // sendRaw sends a TCP segment to the endpoint's peer. This method takes
 // ownership of pkt. pkt must not have any headers set.
 //
 // +checklocks:e.mu
-func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size) tcpip.Error {
-	var sackBlocks []header.SACKBlock
-	if e.EndpointState() == StateEstablished && e.rcv.pendingRcvdSegments.Len() > 0 && (flags&header.TCPFlagAck != 0) {
-		sackBlocks = e.sack.Blocks[:e.sack.NumBlocks]
-	}
+func (e *Endpoint) sendRaw(pkt *stack.PacketBuffer, flags header.TCPFlags, seq, ack seqnum.Value, rcvWnd seqnum.Size, sackBlocks []header.SACKBlock) tcpip.Error {
 	options := e.makeOptions(sackBlocks)
 	defer putOptions(options)
 	hdrSize := header.TCPMinimumSize + int(e.route.MaxHeaderLength()) + len(options)
@@ -1121,7 +1138,8 @@ func (e *Endpoint) resetConnectionLocked(err tcpip.Error) {
 		if e.rcv != nil {
 			ackNum = e.rcv.RcvNxt
 		}
-		e.sendEmptyRaw(header.TCPFlagAck|header.TCPFlagRst, resetSeqNum, ackNum, 0)
+		const flags = header.TCPFlagAck | header.TCPFlagRst
+		e.sendEmptyRaw(flags, resetSeqNum, ackNum, 0, e.currentSACKBlocks(flags))
 	}
 	// Don't purge read queues here. If there's buffered data, it's still allowed
 	// to be read.
@@ -1158,7 +1176,7 @@ func (e *Endpoint) transitionToStateCloseLocked() {
 // to any other listening endpoint. We reply with RST if we cannot find one.
 func (e *Endpoint) tryDeliverSegmentFromClosedEndpoint(s *segment) {
 	ep := e.stack.FindTransportEndpoint(e.NetProto, e.TransProto, e.TransportEndpointInfo.ID, s.pkt.NICID)
-	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.LocalAddress.To4() != (tcpip.Address{}) {
+	if ep == nil && e.NetProto == header.IPv6ProtocolNumber && e.TransportEndpointInfo.ID.Local.Addr().Unmap().Is4() {
 		// Dual-stack socket, try IPv4.
 		ep = e.stack.FindTransportEndpoint(
 			header.IPv4ProtocolNumber,
@@ -1295,7 +1313,11 @@ func (e *Endpoint) handleSegmentsLocked() tcpip.Error {
 
 	// Send an ACK for all processed packets if needed.
 	if e.rcv.RcvNxt != e.snd.MaxSentAck {
-		e.snd.sendAck()
+		if !e.rcv.shouldDelayAck() {
+			e.snd.sendAck()
+		} else if !e.snd.ackTimer.enabled() {
+			e.snd.ackTimer.enable(delayedAckTimeout)
+		}
 	}
 
 	e.resetKeepaliveTimer(true /* receivedData */)
@@ -1400,7 +1422,7 @@ func (e *Endpoint) keepaliveTimerExpired() tcpip.Error {
 		return nil
 	}
 	e.keepalive.Lock()
-	if !e.SocketOptions().GetKeepAlive() || e.keepalive.timer.isUninitialized() || !e.keepalive.timer.checkExpiration() {
+	if !e.SocketOptions().GetKeepAlive() {
 		e.keepalive.Unlock()
 		return nil
 	}
@@ -1423,7 +1445,7 @@ func (e *Endpoint) keepaliveTimerExpired() tcpip.Error {
 	// seg.seq = snd.nxt-1.
 	e.keepalive.unacked++
 	e.keepalive.Unlock()
-	e.snd.sendEmptySegment(header.TCPFlagAck, e.snd.SndNxt-1)
+	e.snd.sendEmptyAck(e.snd.SndNxt-1, e.currentSACKBlocks(header.TCPFlagAck))
 	e.resetKeepaliveTimer(false)
 	return nil
 }
@@ -1478,9 +1500,6 @@ func (e *Endpoint) finWait2TimerExpired() {
 
 // +checklocks:e.mu
 func (e *Endpoint) handshakeFailed(err tcpip.Error) {
-	e.lastErrorMu.Lock()
-	e.lastError = err
-	e.lastErrorMu.Unlock()
 	// handshakeFailed is also called from startHandshake when a listener
 	// transitions out of Listen state by the time the SYN is processed. In
 	// such cases the handshake is never initialized and the newly created
@@ -1489,7 +1508,7 @@ func (e *Endpoint) handshakeFailed(err tcpip.Error) {
 		e.h.retransmitTimer.stop()
 	}
 	e.hardError = err
-	e.cleanupLocked()
+	e.cleanupFailedOpenLocked()
 	e.setEndpointState(StateError)
 }
 
@@ -1507,13 +1526,12 @@ func (e *Endpoint) handleTimeWaitSegments() (extendTimeWait bool, reuseTW func()
 		if newSyn {
 			info := e.TransportEndpointInfo
 			newID := info.ID
-			newID.RemoteAddress = tcpip.Address{}
-			newID.RemotePort = 0
+			newID.Remote = netip.AddrPort{}
 			netProtos := []tcpip.NetworkProtocolNumber{info.NetProto}
 			// If the local address is an IPv4 address then also
 			// look for IPv6 dual stack endpoints that might be
 			// listening on the local address.
-			if newID.LocalAddress.To4() != (tcpip.Address{}) {
+			if newID.Local.Addr().Unmap().Is4() {
 				netProtos = []tcpip.NetworkProtocolNumber{header.IPv4ProtocolNumber, header.IPv6ProtocolNumber}
 			}
 			for _, netProto := range netProtos {

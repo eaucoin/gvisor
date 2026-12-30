@@ -1,5 +1,5 @@
-load("@rules_shell//shell:sh_test.bzl", "sh_test")
-load("//tools:defs.bzl", "go_binary", "go_cov")
+load("//external/tools/plugin-stack:defs.bzl", "plugin_build")
+load("//tools:defs.bzl", "go_binary", "go_cov", "go_test")
 load("//tools:deps.bzl", "deps_test")
 
 package(
@@ -7,11 +7,21 @@ package(
     licenses = ["notice"],
 )
 
+filegroup(
+    name = "go_export_sources",
+    srcs = glob(
+        ["*.go"],
+        exclude = ["*_test.go"],
+    ),
+    visibility = ["//:__pkg__"],
+)
+
 go_binary(
     name = "runsc",
     srcs = ["main.go"],
     noasan = True,
     pure = True,
+    static_gomaxprocs = 2,
     tags = ["staging"],
     # Do NOT add new visibility entries here.
     # Users should depend on the gVisor release fileset,
@@ -25,6 +35,16 @@ go_binary(
     ],
 )
 
+plugin_build(
+    name = "runsc-plugin-stack-build",
+    srcs = [":runsc-plugin-stack"],
+    tags = [
+        "manual",
+        "network_plugins",
+    ],
+    target_compatible_with = ["@platforms//cpu:x86_64"],
+)
+
 go_binary(
     name = "runsc-plugin-stack",
     srcs = ["main_plugin_stack.go"],
@@ -32,6 +52,7 @@ go_binary(
     nogo = False,
     pure = False,
     static = True,
+    static_gomaxprocs = 2,
     tags = ["network_plugins"],
     visibility = [
         "//visibility:public",
@@ -65,6 +86,7 @@ go_binary(
     gotags = ["lockdep"],
     race = "on",
     static = True,
+    static_gomaxprocs = 2,
     visibility = [
         "//visibility:public",
     ],
@@ -100,6 +122,10 @@ deps_test(
         "//pkg/sentry/control/controlapi",
         "//runsc/boot/sentryapi",
         "//runsc/boot/procfs",
+
+        # Hook that initializes custom profilers. Keep its implementations free
+        # of Sentry dependencies.
+        "//runsc/boot/pprof",
 
         # Coverage support, linked through //pkg/coverage.
         "@io_bazel_rules_go//go/tools/coverdata",
@@ -148,12 +174,12 @@ deps_test(
     ],
 )
 
-sh_test(
+go_test(
     name = "version_test",
     size = "small",
-    srcs = ["version_test.sh"],
-    args = ["$(location :runsc)"],
+    srcs = ["version_test.go"],
     data = [":runsc"],
+    deps = ["//pkg/test/testutil"],
 )
 
 go_cov(
@@ -164,18 +190,19 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"false\" ",
+    tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )
 
@@ -187,17 +214,18 @@ go_cov(
         "//:go.sum",
         "//:gopath",
         "//tools:build_cover.sh",
-        "//tools:go-allow-internal.patch",
+        "//tools:go_cover_toolchain",
     ],
     outs = ["runsc_race_cov"],
     cmd =
-        "\"$(location //tools:build_cover.sh)\" " +
-        "\"$(location //runsc:runsc_race_cov)\" " +
-        "\"$(location //:gopath)\" " +
-        "\"$(location //:go.mod)\" " +
-        "\"$(location //:go.sum)\" " +
-        "\"$(location main.go)\" " +
-        "\"$(location //tools:go-allow-internal.patch)\" " +
+        "\"$(execpath //tools:build_cover.sh)\" " +
+        "\"$(execpath //runsc:runsc_race_cov)\" " +
+        "\"$(execpath //:gopath)\" " +
+        "\"$(execpath //:go.mod)\" " +
+        "\"$(execpath //:go.sum)\" " +
+        "\"$(execpath main.go)\" " +
+        "\"$(execpath //tools:go_cover_toolchain)\" " +
         "\"true\" ",
+    tags = ["manual"],
     visibility = ["//debian:__pkg__"],
 )

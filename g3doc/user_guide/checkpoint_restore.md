@@ -32,10 +32,6 @@ their processes after committing a checkpoint.)
 > Note: All top-level runsc flags needed when calling run must be provided to
 > checkpoint if `--leave-running` is used.
 
-> Note: `--leave-running` functions by causing an immediate restore so the
-> container, although will maintain its given container id, may have a different
-> process id.
-
 ```bash
 runsc checkpoint --image-path=<path> --leave-running <container id>
 ```
@@ -1127,7 +1123,7 @@ different set of CPU features.
 
 CPU features in the annotation should be comma-separated. A comprehensive list
 of all supported CPU features can be found
-[here](https://github.com/google/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
+[here](https://github.com/gvisor/gvisor/blob/61f4c77225e1f5128cad8982f3af0d4278494bd4/pkg/cpuid/features_amd64.go#L457).
 
 The runsc command `runsc cpu-features` lists all CPU features on the current
 machine.
@@ -1186,9 +1182,9 @@ checkpoint at a specific, self-determined point (for example, after warming up a
 cache or finishing initialization) and for applications that need to react to
 being restored.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
-`/proc/gvisor/`. No new `runsc` flags are involved.
+`/proc/gvisor/`.
 
 ### Enabling and Configuration
 

@@ -22,13 +22,14 @@ fi
 # Kill the agent if clearing docker containers fails
 clear_docker_containers kill_agent
 
-if [[ "${BUILDKITE_PIPELINE_NAME:-}" == "Pipeline" ]]; then
-  # Check that the target branch exists.
-  git fetch origin "${BUILDKITE_BRANCH}" || {
-    echo "Branch ${BUILDKITE_BRANCH} no longer exists; it was probably deleted by the time we got to it." >&2
-    exit 1
-  }
-fi
+# Ensure that rckernel agents are actually running an up-to-date kernel
+# (otherwise results from these agents aren't useful)
+case "${BUILDKITE_AGENT_META_DATA_QUEUE:-}" in
+  rckernel|rckernel-*)
+    # Accept kernels from within the past 30 days
+    check_kernel_freshness 30
+    ;;
+esac
 
 # Download any build-specific configuration that has been uploaded.
 # This allows top-level steps to override all subsequent steps.
@@ -36,23 +37,29 @@ buildkite-agent artifact download 'tools/bazeldefs/*' . || true
 
 # Install packages we need. Docker must be installed and configured,
 # as should Go itself. We just install some extra bits and pieces.
-function install_pkgs() {
-  export DEBIAN_FRONTEND=noninteractive
-  while true; do
-    if sudo -E apt-get update -q && sudo -E apt-get install -qy "$@"; then
-      break
-    fi
-  done
-}
-install_pkgs make linux-libc-dev graphviz jq curl binutils gnupg gnupg-agent \
-  gcc pkg-config apt-transport-https ca-certificates \
+export DEBIAN_FRONTEND=noninteractive
+packages=(
+  make linux-libc-dev jq curl binutils gnupg gnupg-agent
+  gcc pkg-config apt-transport-https ca-certificates
   software-properties-common rsync kmod systemd unzip
+)
 
-# Install headers, only if available.
-if test -n "$(apt-cache search --names-only "^linux-headers-$(uname -r)$")"; then
-  install_pkgs "linux-headers-$(uname -r)"
-elif test -n "$(apt-cache search --names-only "^linux-gcp-headers-$(uname -r | cut -d- -f1-2)$")"; then
-  install_pkgs "linux-gcp-headers-$(uname -r | cut -d- -f1-2)"
+# Avoid APT's locks when this agent already has the tools and kernel headers.
+if ! dpkg-query -W -f='${db:Status-Status} ${db:Status-Eflag} ${Architecture}\n' \
+    "${packages[@]}" "linux-headers-$(uname -r)" 2>/dev/null | \
+    awk -v arch="$(dpkg --print-architecture)" -v count="$((${#packages[@]} + 1))" '
+      $1 != "installed" || $2 != "ok" || ($3 != arch && $3 != "all") { missing = 1 }
+      END { exit missing || NR < count }
+    '; then
+  sudo -E apt-get update -q
+
+  # Install headers, only if available.
+  if test -n "$(apt-cache search --names-only "^linux-headers-$(uname -r)$")"; then
+    packages+=("linux-headers-$(uname -r)")
+  elif test -n "$(apt-cache search --names-only "^linux-gcp-headers-$(uname -r | cut -d- -f1-2)$")"; then
+    packages+=("linux-gcp-headers-$(uname -r | cut -d- -f1-2)")
+  fi
+  sudo -E apt-get -o DPkg::Lock::Timeout=120 install -qy "${packages[@]}"
 fi
 
 set -x
@@ -98,13 +105,15 @@ if [[ "${BUILDKITE_PIPELINE_INSTALL_RUNTIME:-}" == "true" ]]; then
     gcloud storage cat "$STAGED_BINARIES" \
       | tar -C "$BUILDKITE_STAGED_BINARIES_DIRECTORY" -zxvf -
     chmod -R +x "$BUILDKITE_STAGED_BINARIES_DIRECTORY"
-    sudo "$BUILDKITE_STAGED_BINARIES_DIRECTORY/runsc" install \
-      --experimental=true --runtime="${RUNTIME}" \
-      -- "${RUNTIME_ARGS:-}"
+    runsc="$BUILDKITE_STAGED_BINARIES_DIRECTORY/runsc"
   else
-    make sudo TARGETS=//runsc:runsc \
-      ARGS="install --experimental=true --runtime=${RUNTIME} -- ${RUNTIME_ARGS:-}"
+    archive=bin/gvisor.tar.bz2
+    make copy OPTIONS="-c opt" TARGETS=//debian:gvisor-release-tar-bz2 DESTINATION="$archive"
+    sudo tar -C /usr/local/bin -xf "$archive"
+    runsc=/usr/local/bin/runsc
   fi
+  read -r -a runtime_args <<< "${RUNTIME_ARGS:-}"
+  sudo "$runsc" install --experimental=true --runtime="${RUNTIME}" -- "${runtime_args[@]}"
   if [[ "$HAD_EXPERIMENTAL" != true ]]; then
     # WARNING: We may be running in a container when this command executes.
     # This only makes sense if Docker's `live-restore` feature is enabled.
@@ -186,4 +195,28 @@ if [[ "${BUILDKITE_COMMAND:-}" =~ "pipeline upload" ]]; then
     echo "Skipping GPU tests"
     pipeline_add_env SKIP_GPU_TESTS 1
   fi
+fi
+
+# The job and its post-command cleanup must use the same Bazel server.
+install_bazelisk() {
+  local dir="$1" bazelisk
+  if bazelisk="$(command -v bazelisk)"; then
+    ln -s -- "$bazelisk" "$dir/bazel"
+  else
+    GOBIN="$dir" go install github.com/bazelbuild/bazelisk@v1.30.0 &&
+      mv -- "$dir/bazelisk" "$dir/bazel"
+  fi
+}
+
+if [[ "${DOCKER_BUILD:-}" == false ]]; then
+  BUILDKITE_BAZEL_DIRECTORY="$(mktemp -d)"
+  if ! install_bazelisk "$BUILDKITE_BAZEL_DIRECTORY"; then
+    rm -f -- "$BUILDKITE_BAZEL_DIRECTORY"/{bazel,bazelisk}
+    rmdir -- "$BUILDKITE_BAZEL_DIRECTORY"
+    exit 1
+  fi
+  export BUILDKITE_BAZEL_DIRECTORY
+  export PATH="$BUILDKITE_BAZEL_DIRECTORY:$PATH"
+  USE_BAZEL_VERSION="$(<.bazelversion)"
+  export USE_BAZEL_VERSION USE_BAZEL_FALLBACK_VERSION=error:
 fi

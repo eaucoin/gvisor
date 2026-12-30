@@ -294,7 +294,7 @@ type CoWSave struct {
 	// of cowSweepBytes.
 	//
 	// +checklocks:mu
-	residency [cowSweepBytes / hostarch.PageSize]byte
+	residency [cowSweepBytes / checkpointimage.PageSize]byte
 }
 
 // NewCoWSave returns a copy-on-write save with the given options, to freeze
@@ -469,7 +469,7 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 	}
 
 	size := uint64(len(f.chunksLoad())) * chunkSize
-	pages := size / hostarch.PageSize
+	pages := size / checkpointimage.PageSize
 	words := (pages + 63) / 64
 	c := &cowFile{
 		s:     s,
@@ -487,7 +487,7 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 			panic(fmt.Sprintf("found waste or releasing pages %v during pgalloc.MemoryFile.FreezeForCoWSave()", seg.Range()))
 		}
 		fr := seg.Range()
-		for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
+		for page := fr.Start / checkpointimage.PageSize; page < fr.End/checkpointimage.PageSize; page++ {
 			c.saved[page/64] |= 1 << (page % 64)
 		}
 	}
@@ -526,10 +526,10 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 		c.tHashes = make([]uint64, savedPages)
 		metadataBytes += savedPages * 8
 		(&DirtySet{words: c.saved}).ForEachRange(memmap.FileRange{0, size}, func(fr memmap.FileRange) bool {
-			i := c.index(fr.Start / hostarch.PageSize)
+			i := c.index(fr.Start / checkpointimage.PageSize)
 			f.forEachMappingSlice(fr, func(bs []byte) {
-				for off := 0; off < len(bs); off += hostarch.PageSize {
-					c.tHashes[i] = xxhash.Sum64(bs[off : off+hostarch.PageSize])
+				for off := 0; off < len(bs); off += checkpointimage.PageSize {
+					c.tHashes[i] = xxhash.Sum64(bs[off : off+checkpointimage.PageSize])
 					i++
 				}
 			})
@@ -543,7 +543,7 @@ func (f *MemoryFile) FreezeForCoWSave(opts *SaveOpts, s *CoWSave) error {
 		return err
 	}
 	f.cowFrozen = c
-	log.Infof("MemoryFile(%p): copy-on-write save point: %d bytes pending of %d bytes, %d bytes of per-page metadata, frozen in %s", f, savedPages*hostarch.PageSize, size, metadataBytes, time.Duration(gohacks.Nanotime()-start))
+	log.Infof("MemoryFile(%p): copy-on-write save point: %d bytes pending of %d bytes, %d bytes of per-page metadata, frozen in %s", f, savedPages*checkpointimage.PageSize, size, metadataBytes, time.Duration(gohacks.Nanotime()-start))
 	return nil
 }
 
@@ -561,7 +561,7 @@ func (c *cowFile) freezeLocked(always []memmap.FileRange, savedPages, metadataBy
 	c.s.files = append(c.s.files, c)
 	c.s.metadataBytes += metadataBytes
 	c.pending = slices.Clone(c.saved)
-	c.pendingBytes = savedPages * hostarch.PageSize
+	c.pendingBytes = savedPages * checkpointimage.PageSize
 	if c.pendingBytes != 0 {
 		c.f.cow.Store(c)
 	}
@@ -657,7 +657,7 @@ func (c *cowFile) skippedLocked(offs []uint64) int {
 //
 // +checklocks:c.s.mu
 func (c *cowFile) unpendLocked(fr memmap.FileRange) {
-	for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
+	for page := fr.Start / checkpointimage.PageSize; page < fr.End/checkpointimage.PageSize; page++ {
 		c.pending[page/64] &^= 1 << (page % 64)
 	}
 	c.pendingBytes -= fr.Length()
@@ -917,12 +917,12 @@ func (c *cowFile) trimHoleLocked(run memmap.FileRange) (memmap.FileRange, bool, 
 		return memmap.FileRange{}, false, err
 	}
 	if hole := (memmap.FileRange{run.Start, data.Start}); hole.Length() != 0 {
-		for page := hole.Start / hostarch.PageSize; page < hole.End/hostarch.PageSize; page++ {
+		for page := hole.Start / checkpointimage.PageSize; page < hole.End/checkpointimage.PageSize; page++ {
 			i := c.index(page)
 			c.results[i] = cowPageZero
 			c.hashes[i] = zeroPageXXH64
 			if c.tHashes != nil && c.tHashes[i] != zeroPageXXH64 {
-				c.holeEscapes = append(c.holeEscapes, page*hostarch.PageSize)
+				c.holeEscapes = append(c.holeEscapes, page*checkpointimage.PageSize)
 			}
 		}
 		c.holeBytes += hole.Length()
@@ -944,15 +944,15 @@ func (c *cowFile) findDataLocked(run memmap.FileRange, segEnd uint64) (memmap.Fi
 		end := min(c.holeCache.End, run.End)
 		return memmap.FileRange{end, end}, nil
 	}
-	resident := c.s.residency[:run.Length()/hostarch.PageSize]
+	resident := c.s.residency[:run.Length()/checkpointimage.PageSize]
 	var (
 		n   int
 		err error
 	)
 	c.f.forEachMappingSlice(run, func(bs []byte) {
 		if err == nil {
-			err = cowMincore(bs, resident[n:n+len(bs)/hostarch.PageSize])
-			n += len(bs) / hostarch.PageSize
+			err = cowMincore(bs, resident[n:n+len(bs)/checkpointimage.PageSize])
+			n += len(bs) / checkpointimage.PageSize
 		}
 	})
 	if err != nil {
@@ -966,7 +966,7 @@ func (c *cowFile) findDataLocked(run memmap.FileRange, segEnd uint64) (memmap.Fi
 		for k < len(resident) && resident[k]&1 != 0 {
 			k++
 		}
-		return memmap.FileRange{run.Start, run.Start + uint64(k)*hostarch.PageSize}, nil
+		return memmap.FileRange{run.Start, run.Start + uint64(k)*checkpointimage.PageSize}, nil
 	}
 	// The next data up to the end of the segment, so that the hole is
 	// cached for the pieces of it that follow.
@@ -986,12 +986,12 @@ func (c *cowFile) findDataLocked(run memmap.FileRange, segEnd uint64) (memmap.Fi
 	// for its swap-ins, cowSwappedRunPages of them at most (some ms from
 	// zswap, more from a disk); and those of its pages that are holes are
 	// read as zero, which commits them, cowSwappedRunPages-1 at most.
-	start := (next - run.Start) / hostarch.PageSize
+	start := (next - run.Start) / checkpointimage.PageSize
 	end := start + 1
 	for end < uint64(len(resident)) && end-start < cowSwappedRunPages && resident[end]&1 == 0 {
 		end++
 	}
-	return memmap.FileRange{next, run.Start + end*hostarch.PageSize}, nil
+	return memmap.FileRange{next, run.Start + end*checkpointimage.PageSize}, nil
 }
 
 // cowSwappedRunPages is the most pages, swapped out or holes, that
@@ -1203,7 +1203,7 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 	if escapes != 0 {
 		var skipped string
 		if DirtyMarkPath(disabledCoWCapturePath.Load()) != DirtyMarkNone {
-			skipped = fmt.Sprintf("; the path whose captures are disabled skipped %d pending pages, which hold %d of the first %d", skippedBytes/hostarch.PageSize, skippedEscapes, len(firstEscapes))
+			skipped = fmt.Sprintf("; the path whose captures are disabled skipped %d pending pages, which hold %d of the first %d", skippedBytes/checkpointimage.PageSize, skippedEscapes, len(firstEscapes))
 		}
 		log.Warningf("MemoryFile(%p): copy-on-write save: %d pages written without being captured, starting at %#x%s", f, escapes, firstEscapes, skipped)
 		return fmt.Errorf("copy-on-write save of MemoryFile %p: %d %w", f, escapes, ErrCoWEscapes)
@@ -1237,8 +1237,8 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 	}
 	var committedBytes uint64
 	for _, ma := range memAcct {
-		for off := ma.Start; off < ma.End; off += hostarch.PageSize {
-			page := off / hostarch.PageSize
+		for off := ma.Start; off < ma.End; off += checkpointimage.PageSize {
+			page := off / checkpointimage.PageSize
 			var (
 				e         checkpointimage.Extent
 				hasExtent bool
@@ -1268,12 +1268,12 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 				zero = result == cowPageZero
 			}
 			committed := !zero || (ma.KnownCommitted && !opts.ExcludeCommittedZeroPages)
-			appendMemAcct(ma, memmap.FileRange{off, off + hostarch.PageSize}, committed)
+			appendMemAcct(ma, memmap.FileRange{off, off + checkpointimage.PageSize}, committed)
 			if !committed {
 				continue
 			}
-			committedBytes += hostarch.PageSize
-			pageFR := memmap.FileRange{off, off + hostarch.PageSize}
+			committedBytes += checkpointimage.PageSize
+			pageFR := memmap.FileRange{off, off + checkpointimage.PageSize}
 			switch {
 			case clean:
 				if !hasHash {
@@ -1293,7 +1293,7 @@ func (f *MemoryFile) cowSaveTo(ctx context.Context, w io.Writer, c *cowFile, opt
 				img.emitBase(e, off)
 			default:
 				img.appendHash(c.hashes[i])
-				img.appendExtent(pageFR, 0, uint64(result-1)*hostarch.PageSize)
+				img.appendExtent(pageFR, 0, uint64(result-1)*checkpointimage.PageSize)
 			}
 		}
 	}
@@ -1360,21 +1360,21 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 			}
 			fr := memmap.FileRange{runStart, runStart + uint64(len(runData))}
 			off := pf.enqueue(apsRange{amfs: amfs, FileRange: fr, src: runData, release: release})
-			if (off+fr.Length())/hostarch.PageSize >= uint64(cowPageBase) {
+			if (off+fr.Length())/checkpointimage.PageSize >= uint64(cowPageBase) {
 				processErr = fmt.Errorf("pages file of %d bytes too large for a copy-on-write save", off+fr.Length())
 			}
-			i := c.index(fr.Start / hostarch.PageSize)
-			for k := uint64(0); k < fr.Length()/hostarch.PageSize; k++ {
-				c.results[i+k] = uint32(1 + off/hostarch.PageSize + k)
+			i := c.index(fr.Start / checkpointimage.PageSize)
+			for k := uint64(0); k < fr.Length()/checkpointimage.PageSize; k++ {
+				c.results[i+k] = uint32(1 + off/checkpointimage.PageSize + k)
 			}
 			st.writtenBytes += fr.Length()
 			runData = nil
 		}
 		var unwritten uint64
-		for k := 0; k < len(r.data); k += hostarch.PageSize {
+		for k := 0; k < len(r.data); k += checkpointimage.PageSize {
 			off := r.fr.Start + uint64(k)
-			i := c.index(off / hostarch.PageSize)
-			pg := r.data[k : k+hostarch.PageSize]
+			i := c.index(off / checkpointimage.PageSize)
+			pg := r.data[k : k+checkpointimage.PageSize]
 			h := xxhash.Sum64(pg)
 			c.hashes[i] = h
 			if c.tHashes != nil && c.tHashes[i] != h {
@@ -1397,11 +1397,11 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 			if result != cowPageUncaptured {
 				flush()
 				c.results[i] = result
-				unwritten += hostarch.PageSize
+				unwritten += checkpointimage.PageSize
 				if result == cowPageBase {
-					st.baseBytes += hostarch.PageSize
+					st.baseBytes += checkpointimage.PageSize
 				} else {
-					st.zeroBytes += hostarch.PageSize
+					st.zeroBytes += checkpointimage.PageSize
 				}
 				continue
 			}
@@ -1409,7 +1409,7 @@ func (c *cowFile) copy(pf *AsyncPagesFileSave) error {
 				runStart = off
 				runData = pg
 			} else {
-				runData = runData[:len(runData)+hostarch.PageSize]
+				runData = runData[:len(runData)+checkpointimage.PageSize]
 			}
 		}
 		flush()

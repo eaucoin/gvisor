@@ -17,19 +17,31 @@ package root
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/asm"
+	"github.com/cilium/ebpf/link"
 	"github.com/docker/docker/api/types/container"
+	specs "github.com/opencontainers/runtime-spec/specs-go"
+	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/test/dockerutil"
+	"gvisor.dev/gvisor/pkg/test/sandboxposture"
 	"gvisor.dev/gvisor/pkg/test/testutil"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/sandbox"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 // procPath returns a path in procfs. This is usually just `/proc + path components`, but may be
@@ -176,6 +188,32 @@ func TestCgroupV1(t *testing.T) {
 	d := dockerutil.MakeContainer(ctx, t)
 	defer d.CleanUp(ctx)
 
+	const memoryReservation = 500 << 20
+	const softLimitFile = "memory.soft_limit_in_bytes"
+	// Linux a3417097f made soft-limit writes inert and reads return the
+	// maximum. Compare runsc with a native write on this host.
+	// https://github.com/torvalds/linux/commit/a3417097f
+	probe, err := os.MkdirTemp(cgroupPath("memory"), "gvisor-soft-limit-")
+	if err != nil {
+		t.Fatalf("create native memory cgroup: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := os.Remove(probe); err != nil {
+			t.Errorf("remove native memory cgroup: %v", err)
+		}
+	})
+	probeFile := filepath.Join(probe, softLimitFile)
+	requested := strconv.Itoa(memoryReservation)
+	if err := os.WriteFile(probeFile, []byte(requested), 0); err != nil {
+		t.Fatalf("set native memory reservation: %v", err)
+	}
+	readback, err := os.ReadFile(probeFile)
+	if err != nil {
+		t.Fatalf("read native memory reservation: %v", err)
+	}
+	wantReservation := strings.TrimSpace(string(readback))
+	t.Logf("native memory reservation after writing %s: %s", requested, wantReservation)
+
 	// This is not a comprehensive list of attributes.
 	//
 	// Note that we are specifically missing cpusets, which fail if specified.
@@ -220,10 +258,10 @@ func TestCgroupV1(t *testing.T) {
 		},
 		{
 			field: "memory-reservation",
-			value: 500 << 20,
+			value: memoryReservation,
 			ctrl:  "memory",
-			file:  "memory.soft_limit_in_bytes",
-			want:  "524288000",
+			file:  softLimitFile,
+			want:  wantReservation,
 		},
 		{
 			field:          "memory-swap",
@@ -580,6 +618,292 @@ func TestCgroupV2(t *testing.T) {
 	}
 }
 
+// TestCgroupDevicesShared checks that rules allowed on a cgroup extend the
+// rules allowed before, as when several sandboxes share a cgroup, and leave
+// the filters that others attached to it in place.
+func TestCgroupDevicesShared(t *testing.T) {
+	cg, err := cgroup.NewFromPath("/"+testutil.RandomID("devices"), false /* useSystemd */)
+	if err != nil {
+		t.Fatalf("cgroup.NewFromPath: %v", err)
+	}
+	if err := cg.Install(&specs.LinuxResources{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	defer cg.Uninstall()
+
+	var dir *os.File
+	var foreign ebpf.ProgramID
+	if cgroup.IsOnlyV2() {
+		dir, err = os.Open(cg.MakePath(""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer dir.Close()
+		prog, err := ebpf.NewProgram(&ebpf.ProgramSpec{
+			Type:         ebpf.CGroupDevice,
+			Instructions: asm.Instructions{asm.Mov.Imm(asm.R0, 1), asm.Return()},
+			License:      "Apache",
+		})
+		if err != nil {
+			t.Fatalf("ebpf.NewProgram: %v", err)
+		}
+		defer prog.Close()
+		info, err := prog.Info()
+		if err != nil {
+			t.Fatalf("Program.Info: %v", err)
+		}
+		foreign, _ = info.ID()
+		if err := link.RawAttachProgram(link.RawAttachProgramOptions{Target: int(dir.Fd()), Program: prog, Attach: ebpf.AttachCGroupDevice, Flags: unix.BPF_F_ALLOW_MULTI}); err != nil {
+			t.Fatalf("attaching a device filter: %v", err)
+		}
+	}
+
+	for _, rules := range [][]cgroup.DeviceRule{
+		{{Type: "c", Major: 1, Minor: 3, Access: "rw"}, {Type: "c", Major: 195, Minor: cgroup.DeviceAny, Access: "rwm"}},
+		{{Type: "c", Major: 1, Minor: 3, Access: "rw"}, {Type: "c", Major: 10, Minor: 232, Access: "rwm"}},
+	} {
+		if err := cg.AllowDevices(rules); err != nil {
+			t.Fatalf("AllowDevices(%v): %v", rules, err)
+		}
+	}
+
+	restore, err := cg.Join()
+	if err != nil {
+		t.Fatalf("Join: %v", err)
+	}
+	defer restore()
+	for _, tc := range []struct {
+		major, minor uint32
+		want         error
+	}{
+		{195, 255, nil},
+		{10, 232, nil},
+		{199, 0, unix.EPERM},
+	} {
+		path := filepath.Join(t.TempDir(), "dev")
+		if err := unix.Mknod(path, unix.S_IFCHR|0600, int(unix.Mkdev(tc.major, tc.minor))); !errors.Is(err, tc.want) {
+			t.Errorf("mknod c %d:%d: got %v, want %v", tc.major, tc.minor, err, tc.want)
+		}
+	}
+
+	if !cgroup.IsOnlyV2() {
+		return
+	}
+	res, err := link.QueryPrograms(link.QueryOptions{Target: int(dir.Fd()), Attach: ebpf.AttachCGroupDevice})
+	if err != nil {
+		t.Fatalf("querying device filters: %v", err)
+	}
+	var ids []ebpf.ProgramID
+	for _, p := range res.Programs {
+		ids = append(ids, p.ID)
+	}
+	if len(ids) != 2 || !slices.Contains(ids, foreign) {
+		t.Errorf("got device filters %v attached, want %d and one for the rules", ids, foreign)
+	}
+}
+
+// TestCgroupDevicesRecordFailure checks that AllowDevices leaves no filter
+// attached if it cannot record the filter on the cgroup.
+func TestCgroupDevicesRecordFailure(t *testing.T) {
+	if !cgroup.IsOnlyV2() {
+		t.Skip("Device filters are cgroup v2 only")
+	}
+	cg, err := cgroup.NewFromPath("/"+testutil.RandomID("devices"), false /* useSystemd */)
+	if err != nil {
+		t.Fatalf("cgroup.NewFromPath: %v", err)
+	}
+	if err := cg.Install(&specs.LinuxResources{}); err != nil {
+		t.Fatalf("Install: %v", err)
+	}
+	defer cg.Uninstall()
+
+	type result struct{ setupErr, err error }
+	results := make(chan result)
+	go func() {
+		// The thread is never unlocked, so it exits with the goroutine.
+		runtime.LockOSThread()
+		hdr := unix.CapUserHeader{Version: unix.LINUX_CAPABILITY_VERSION_3}
+		var data [2]unix.CapUserData
+		if err := unix.Capget(&hdr, &data[0]); err != nil {
+			results <- result{setupErr: fmt.Errorf("capget: %w", err)}
+			return
+		}
+		// Without CAP_SYS_ADMIN, the thread can load and attach a filter but
+		// cannot write the trusted xattr that records it.
+		data[unix.CAP_SYS_ADMIN/32].Effective &^= 1 << (unix.CAP_SYS_ADMIN % 32)
+		if err := unix.Capset(&hdr, &data[0]); err != nil {
+			results <- result{setupErr: fmt.Errorf("capset: %w", err)}
+			return
+		}
+		results <- result{err: cg.AllowDevices([]cgroup.DeviceRule{{Type: "c", Major: 1, Minor: 3, Access: "rw"}})}
+	}()
+	r := <-results
+	if r.setupErr != nil {
+		t.Fatal(r.setupErr)
+	}
+	if !errors.Is(r.err, unix.EPERM) || !strings.Contains(r.err.Error(), "recording trusted.gvisor.devices") {
+		t.Fatalf("AllowDevices without CAP_SYS_ADMIN: got %v, want EPERM writing trusted.gvisor.devices", r.err)
+	}
+
+	dir, err := os.Open(cg.MakePath(""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	res, err := link.QueryPrograms(link.QueryOptions{Target: int(dir.Fd()), Attach: ebpf.AttachCGroupDevice})
+	if err != nil {
+		t.Fatalf("querying device filters: %v", err)
+	}
+	if len(res.Programs) != 0 {
+		t.Errorf("got %d device filters attached, want 0", len(res.Programs))
+	}
+}
+
+// TestCgroupDevicesAtCreate checks the sandbox device policy and memory limit
+// once `runsc create` returns, before the container can be started. It also
+// checks that a subcontainer started without --device-cgroup keeps the
+// sandbox's policy.
+func TestCgroupDevicesAtCreate(t *testing.T) {
+	for _, policy := range []string{"enforce", "best-effort", "skip"} {
+		t.Run(policy, func(t *testing.T) { testCgroupDevicesAtCreate(t, policy) })
+	}
+}
+
+func testCgroupDevicesAtCreate(t *testing.T, policy string) {
+	conf := postureConfig(t)
+	runsc, err := dockerutil.RuntimePath()
+	if err != nil {
+		t.Fatalf("Cannot find the runsc binary: %v", err)
+	}
+	rootDir, cleanupRoot, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupRoot()
+	spec := testutil.NewSpecWithArgs("sleep", "1000")
+	memoryLimit := int64(256 << 20)
+	spec.Linux = &specs.Linux{Resources: &specs.LinuxResources{Memory: &specs.LinuxMemory{Limit: &memoryLimit}}}
+	bundleDir, cleanupBundle, err := testutil.SetupBundleDir(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupBundle()
+	id := testutil.RandomContainerID()
+	flags := []string{"--root", rootDir, "--network=none", "--platform=" + conf.Platform}
+	run := func(args ...string) ([]byte, error) {
+		return exec.Command(runsc, append(flags, args...)...).CombinedOutput()
+	}
+	// The sandbox inherits the stdio of `runsc create` and `runsc start`, which
+	// must outlive them.
+	stdio, err := os.Create(filepath.Join(rootDir, "stdio"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdio.Close()
+	runWithStdio := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command(runsc, append(flags, args...)...)
+		cmd.Stdin, cmd.Stdout, cmd.Stderr = stdio, stdio, stdio
+		if err := cmd.Run(); err != nil {
+			out, _ := os.ReadFile(stdio.Name())
+			t.Fatalf("runsc %s: %v: %s", strings.Join(args, " "), err, out)
+		}
+	}
+	runWithStdio("--device-cgroup="+policy, "create", "--bundle", bundleDir, id)
+	defer run("delete", "--force", id)
+	out, err := run("state", id)
+	if err != nil {
+		t.Fatalf("runsc state: %v: %s", err, out)
+	}
+	var state struct {
+		Pid int `json:"pid"`
+	}
+	if err := json.Unmarshal(out, &state); err != nil {
+		t.Fatalf("parsing %q: %v", out, err)
+	}
+	controller, file := "memory", "memory.limit_in_bytes"
+	if cgroup.IsOnlyV2() {
+		controller, file = "", "memory.max"
+	}
+	dir, err := pidCgroupPath(state.Pid, controller)
+	if err != nil {
+		t.Fatal(err)
+	}
+	limit, err := os.ReadFile(filepath.Join(dir, file))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := strings.TrimSpace(string(limit)), strconv.FormatInt(memoryLimit, 10); got != want {
+		t.Errorf("%s = %q, want %q", file, got, want)
+	}
+	checkDevices := func(when string) {
+		t.Helper()
+		if cgroup.IsOnlyV2() {
+			cgDir, err := os.Open(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cgDir.Close()
+			// Query this cgroup directly. Ancestors can impose device
+			// restrictions even when runsc skips installing its own filter.
+			result, err := link.QueryPrograms(link.QueryOptions{Target: int(cgDir.Fd()), Attach: ebpf.AttachCGroupDevice})
+			if err != nil {
+				t.Fatalf("querying device filters: %v", err)
+			}
+			if got, want := len(result.Programs) != 0, policy != "skip"; got != want {
+				t.Errorf("Sandbox %s: attached device filter: got %t, want %t", when, got, want)
+			}
+		}
+		if policy != "skip" {
+			got, err := sandboxposture.DeviceCgroupOf(state.Pid, procPath())
+			if err != nil {
+				t.Fatalf("Sandbox %s, state %s: %v", when, out, err)
+			}
+			if got != sandboxposture.DeviceCgroupConfined {
+				t.Errorf("Sandbox %d %s: device cgroup is %s, want %s", state.Pid, when, got, sandboxposture.DeviceCgroupConfined)
+			}
+		}
+	}
+	checkDevices("after create")
+	checkCgroupNamespaceRoot(t, "Sandbox", state.Pid)
+
+	subSpec := testutil.NewSpecWithArgs("sleep", "1000")
+	// The subcontainer needs none of the default mounts.
+	subSpec.Mounts = nil
+	subSpec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     id,
+	}
+	subBundleDir, cleanupSubBundle, err := testutil.SetupBundleDir(subSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanupSubBundle()
+	subID := testutil.RandomContainerID()
+	runWithStdio("start", id)
+	runWithStdio("create", "--bundle", subBundleDir, subID)
+	defer run("delete", "--force", subID)
+	runWithStdio("start", subID)
+	checkDevices("after subcontainer start")
+}
+
+// pidCgroupPath returns the path of pid's cgroup in the given controller's
+// hierarchy, or in the unified hierarchy if controller is empty.
+func pidCgroupPath(pid int, controller string) (string, error) {
+	data, err := os.ReadFile(procPath(strconv.Itoa(pid), "cgroup"))
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		// Format: hierarchy-ID:controller-list:cgroup-path
+		fields := strings.SplitN(line, ":", 3)
+		if len(fields) == 3 && slices.Contains(strings.Split(fields[1], ","), controller) {
+			return cgroupPath(controller, fields[2]), nil
+		}
+	}
+	return "", fmt.Errorf("no %q cgroup for pid %d", controller, pid)
+}
+
 // TestCgroupParent sets the "CgroupParent" option and checks that the child and
 // parent's cgroups are created correctly relative to each other.
 func TestCgroupParent(t *testing.T) {
@@ -679,9 +1003,27 @@ func TestSystemdCgroupJoinTwice(t *testing.T) {
 	if err != nil {
 		t.Fatalf("cgroup.NewFromPath: %v", err)
 	}
+	// On cgroup v2, the systemd Join callback cleans up the scope.
+	// Restore the test process before Docker removes the scope it joined.
+	unified := cgroup.IsOnlyV2()
+	if unified {
+		original, err := pidCgroupPath(os.Getpid(), "" /* controller */)
+		if err != nil {
+			t.Fatalf("Finding the test process cgroup: %v", err)
+		}
+		defer func() {
+			if err := os.WriteFile(filepath.Join(original, "cgroup.procs"), []byte("0"), 0); err != nil {
+				t.Errorf("Restoring the test process cgroup: %v", err)
+			}
+		}()
+	}
 	// Joining a cgroup twice should not produce an error.
-	if _, err := cgroups.Join(); err != nil {
+	restore, err := cgroups.Join()
+	if err != nil {
 		t.Fatalf("Join(): got error rejoining cgroup: %v", err)
+	}
+	if !unified {
+		defer restore()
 	}
 }
 

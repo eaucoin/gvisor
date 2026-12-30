@@ -597,6 +597,66 @@ func TestIovecBufferSkipVnetHdr(t *testing.T) {
 	}
 }
 
+func TestIovecBufferReleaseTwice(t *testing.T) {
+	b := newIovecBuffer(BufConfig, false /* skipsVnetHdr */)
+	b.nextIovecs()
+	b.release()
+	b.release()
+}
+
+func TestRecvMMsgDispatchAfterRelease(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	ethHdr := []byte{
+		1, 2, 3, 4, 5, 60,
+		1, 2, 3, 4, 5, 61,
+		8, 0,
+	}
+	netHdr := []byte{0x40, 0, 0, 0}
+	frame := append(append([]byte(nil), ethHdr...), netHdr...)
+	sink := &fakeNetworkDispatcher{}
+	d, err := newRecvMMsgDispatcher(fds[0], &endpoint{
+		addr:    tcpip.LinkAddress(ethHdr[:header.EthernetAddressSize]),
+		hdrSize: len(ethHdr),
+	})
+	if err != nil {
+		t.Fatalf("newRecvMMsgDispatcher = %v", err)
+	}
+	defer d.close()
+	defer d.release()
+	defer sink.releasePackets()
+	var processors processorManager
+	processors.start(1, false, sink)
+
+	// The first dispatch sends 1 packet, filling up one message header.
+	// The second dispatch sends 2 packets, filling up two message headers.
+	// With a proper release, 3 packets should be received.
+	for _, n := range []int{1, 2} {
+		for i := 0; i < n; i++ {
+			if err := unix.Sendmsg(fds[1], frame, nil, nil, 0); err != nil {
+				t.Fatalf("Sendmsg = %v", err)
+			}
+		}
+		if ok, err := d.dispatch(&processors); !ok || err != nil {
+			t.Fatalf("d.dispatch(&processors) = %v, %v", ok, err)
+		}
+		d.release()
+	}
+
+	if got, want := len(sink.pkts), 3; got != want {
+		t.Fatalf("len(sink.pkts) = %d, want %d", got, want)
+	}
+	for i, pkt := range sink.pkts {
+		if got, want := pkt.Data().Size(), len(netHdr); got != want {
+			t.Errorf("sink.pkts[%d].Data().Size() = %d, want %d", i, got, want)
+		}
+	}
+}
+
 // fakeNetworkDispatcher delivers packets to pkts.
 type fakeNetworkDispatcher struct {
 	pkts []*stack.PacketBuffer
@@ -610,10 +670,19 @@ func (*fakeNetworkDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *st
 	panic("not implemented")
 }
 
+func (d *fakeNetworkDispatcher) releasePackets() {
+	for _, pkt := range d.pkts {
+		pkt.DecRef()
+	}
+}
+
 func TestDispatchPacketFormat(t *testing.T) {
+	// A virtioNetHdr for TCPv4 segments of 1448 bytes coalesced by the host.
+	groVnetHdr := (&virtioNetHdr{gsoType: _VIRTIO_NET_HDR_GSO_TCPV4, gsoSize: 1448}).marshal()
 	for _, test := range []struct {
 		name          string
-		newDispatcher func(fd int, e *endpoint, opts *Options) (linkDispatcher, error)
+		newDispatcher func(fd int, e *endpoint) (linkDispatcher, error)
+		vnetHdr       []byte
 		ethHdr        []byte
 		netHdr        []byte
 	}{
@@ -630,6 +699,28 @@ func TestDispatchPacketFormat(t *testing.T) {
 		{
 			name:          "recvMMsgDispatcher",
 			newDispatcher: newRecvMMsgDispatcher,
+			ethHdr: []byte{
+				1, 2, 3, 4, 5, 60,
+				1, 2, 3, 4, 5, 61,
+				8, 0,
+			},
+			netHdr: []byte{0x40, 0, 0, 0},
+		},
+		{
+			name:          "readVDispatcherHostGRO",
+			newDispatcher: newReadVDispatcher,
+			vnetHdr:       groVnetHdr,
+			ethHdr: []byte{
+				1, 2, 3, 4, 5, 60,
+				1, 2, 3, 4, 5, 61,
+				8, 0,
+			},
+			netHdr: []byte{0x40, 0, 0, 0},
+		},
+		{
+			name:          "recvMMsgDispatcherHostGRO",
+			newDispatcher: newRecvMMsgDispatcher,
+			vnetHdr:       groVnetHdr,
 			ethHdr: []byte{
 				1, 2, 3, 4, 5, 60,
 				1, 2, 3, 4, 5, 61,
@@ -688,7 +779,7 @@ func TestDispatchPacketFormat(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			data := append(test.ethHdr, test.netHdr...)
+			data := append(append(test.vnetHdr, test.ethHdr...), test.netHdr...)
 			err = unix.Sendmsg(fds[1], data, nil, nil, 0)
 			if err != nil {
 				t.Fatal(err)
@@ -700,16 +791,23 @@ func TestDispatchPacketFormat(t *testing.T) {
 			if len(test.ethHdr) > 0 {
 				addr = tcpip.LinkAddress(test.ethHdr[:header.EthernetAddressSize])
 			}
-			d, err := test.newDispatcher(fds[0], &endpoint{
-				addr:       addr,
-				hdrSize:    len(test.ethHdr),
-				dispatcher: sink,
-			}, &Options{ProcessorsPerChannel: 1})
+			gsoKind := stack.GSONotSupported
+			if len(test.vnetHdr) > 0 {
+				gsoKind = stack.HostGSOSupported
+			}
+			ep := &endpoint{
+				addr:    addr,
+				hdrSize: len(test.ethHdr),
+				gsoKind: gsoKind,
+			}
+			d, err := test.newDispatcher(fds[0], ep)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer d.release()
-			if ok, err := d.dispatch(); !ok || err != nil {
+			var m processorManager
+			m.start(1, false, sink)
+			if ok, err := d.dispatch(&m); !ok || err != nil {
 				t.Fatalf("d.dispatch() = %v, %v", ok, err)
 			}
 
@@ -733,6 +831,13 @@ func TestDispatchPacketFormat(t *testing.T) {
 			}
 			if pkt.NetworkProtocolNumber != wantProto {
 				t.Errorf("pkt.NetworkProtocolNumber = %d, want %d", pkt.NetworkProtocolNumber, wantProto)
+			}
+			var wantGROSegmentSize uint16
+			if len(test.vnetHdr) > 0 {
+				wantGROSegmentSize = 1448
+			}
+			if pkt.GROSegmentSize != wantGROSegmentSize {
+				t.Errorf("pkt.GROSegmentSize = %d, want %d", pkt.GROSegmentSize, wantGROSegmentSize)
 			}
 		})
 	}
@@ -781,9 +886,327 @@ func TestCloseReleasesStopFDs(t *testing.T) {
 	}
 }
 
+func TestIovecBufferRetainsPackets(t *testing.T) {
+	for _, size := range []int{0, 128, 129, 1500, 9000} {
+		for _, vnet := range []bool{false, true} {
+			t.Run(fmt.Sprintf("size=%d/vnet=%t", size, vnet), func(t *testing.T) {
+				recv := newIovecBuffer(BufConfig, vnet)
+				defer recv.release()
+				n := size
+				if vnet {
+					n += virtioNetHdrSize
+				}
+				input := make([]byte, n)
+				for i := range input {
+					input[i] = byte(i ^ (i >> 8))
+				}
+				remaining := input
+				for _, iov := range recv.nextIovecs() {
+					copied := copy(unsafe.Slice(iov.Base, int(iov.Len)), remaining)
+					remaining = remaining[copied:]
+				}
+				pkt := recv.pullBuffer(n)
+				defer pkt.Release()
+				for _, iov := range recv.nextIovecs() {
+					clear(unsafe.Slice(iov.Base, int(iov.Len)))
+				}
+				if got, want := pkt.Flatten(), input[len(input)-size:]; !bytes.Equal(got, want) {
+					t.Fatalf("received payload changed after refill: got %x, want %x", got, want)
+				}
+			})
+		}
+	}
+}
+
+// chanDispatcher delivers each packet to a channel.
+type chanDispatcher struct {
+	ch chan *stack.PacketBuffer
+}
+
+func (d *chanDispatcher) DeliverNetworkPacket(_ tcpip.NetworkProtocolNumber, pkt *stack.PacketBuffer) {
+	d.ch <- pkt.Clone()
+}
+
+func (d *chanDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
+
+// TestRecvMMsgPeerClose verifies that the RecvMMsg dispatcher delivers
+// queued packets and stops when the peer of a SOCK_SEQPACKET socket closes.
+func TestRecvMMsgPeerClose(t *testing.T) {
+	for _, closeBeforeAttach := range []bool{true, false} {
+		t.Run(fmt.Sprintf("closeBeforeAttach=%t", closeBeforeAttach), func(t *testing.T) {
+			fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
+			if err != nil {
+				t.Fatalf("Socketpair = %v", err)
+			}
+			defer unix.Close(fds[0])
+			peerClosed := false
+			closePeer := func() {
+				if !peerClosed {
+					peerClosed = true
+					_ = unix.Close(fds[1])
+				}
+			}
+			defer closePeer()
+
+			closed := make(chan tcpip.Error, 1)
+			ep, err := New(&Options{
+				FDs:                  []int{fds[0]},
+				MTU:                  mtu,
+				PacketDispatchMode:   RecvMMsg,
+				ProcessorsPerChannel: 1,
+				ClosedFunc:           func(err tcpip.Error) { closed <- err },
+			})
+			if err != nil {
+				t.Fatalf("New = %v", err)
+			}
+			// Attach(nil) stops and waits for the dispatch goroutine before
+			// Close releases the stop eventfd and before fds[0] is closed.
+			defer func() {
+				ep.Attach(nil)
+				ep.Close()
+			}()
+
+			// Queue two IPv4 packets before closing the peer.
+			const numPkts = 2
+			pkt := make([]byte, 40)
+			pkt[0] = 0x45
+			for i := 0; i < numPkts; i++ {
+				if _, err := unix.Write(fds[1], pkt); err != nil {
+					t.Fatalf("Write(%d) = %v", i, err)
+				}
+			}
+			if closeBeforeAttach {
+				closePeer()
+			}
+			sink := &chanDispatcher{ch: make(chan *stack.PacketBuffer, 10)}
+			ep.Attach(sink)
+
+			for i := 0; i < numPkts; i++ {
+				select {
+				case got := <-sink.ch:
+					if got.Size() != len(pkt) {
+						t.Errorf("packet %d: delivered size = %d, want %d", i, got.Size(), len(pkt))
+					}
+					got.DecRef()
+				case <-time.After(10 * time.Second):
+					t.Fatalf("timed out waiting for packet %d sent before the peer closed", i)
+				}
+			}
+			if !closeBeforeAttach {
+				closePeer()
+			}
+
+			select {
+			case err := <-closed:
+				switch err.(type) {
+				case *tcpip.ErrClosedForReceive, *tcpip.ErrConnectionReset:
+				default:
+					t.Errorf("ClosedFunc got %v, want ErrClosedForReceive or ErrConnectionReset", err)
+				}
+				// When the peer closes before Attach, recvmmsg returns the
+				// queued packets followed by zero-length messages. The
+				// dispatcher then stops with ErrClosedForReceive and does not
+				// reach ppoll.
+				if _, ok := err.(*tcpip.ErrClosedForReceive); closeBeforeAttach && !ok {
+					t.Errorf("ClosedFunc got %v, want ErrClosedForReceive", err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("dispatcher did not stop after the peer closed")
+			}
+		})
+	}
+}
+
+// TestRecvMMsgEmptyDatagram verifies that the RecvMMsg dispatcher drops a
+// zero-length datagram on a SOCK_DGRAM socket and keeps reading. The empty
+// datagram is sent first so that it is the first message recvmmsg returns.
+func TestRecvMMsgEmptyDatagram(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		t.Fatalf("Socketpair = %v", err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+
+	closed := make(chan tcpip.Error, 1)
+	ep, err := New(&Options{
+		FDs:                  []int{fds[0]},
+		MTU:                  mtu,
+		PacketDispatchMode:   RecvMMsg,
+		ProcessorsPerChannel: 1,
+		ClosedFunc:           func(err tcpip.Error) { closed <- err },
+	})
+	if err != nil {
+		t.Fatalf("New = %v", err)
+	}
+	sink := &chanDispatcher{ch: make(chan *stack.PacketBuffer, 10)}
+	ep.Attach(sink)
+	defer func() {
+		ep.Attach(nil)
+		ep.Close()
+	}()
+
+	if err := unix.Sendto(fds[1], nil, 0, nil); err != nil {
+		t.Fatalf("Sendto(empty datagram) = %v", err)
+	}
+	pkt := make([]byte, 40)
+	pkt[0] = 0x45
+	if _, err := unix.Write(fds[1], pkt); err != nil {
+		t.Fatalf("Write = %v", err)
+	}
+
+	select {
+	case got := <-sink.ch:
+		if got.Size() != len(pkt) {
+			t.Errorf("delivered size = %d, want %d", got.Size(), len(pkt))
+		}
+		got.DecRef()
+	case err := <-closed:
+		t.Fatalf("dispatcher stopped with %v after an empty datagram", err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for the packet sent after an empty datagram")
+	}
+}
+
+// pausedBatchReader lets detach run while the worker has taken one packet,
+// another is queued, and the FD reader still has a packet to enqueue.
+type pausedBatchReader struct {
+	delivered chan struct{}
+	resume    chan struct{}
+	stopped   chan struct{}
+	released  chan struct{}
+}
+
+func (r *pausedBatchReader) dispatch(m *processorManager) (bool, tcpip.Error) {
+	queue := func(onRelease func()) {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{OnRelease: onRelease})
+		pkt.NetworkProtocolNumber = header.ARPProtocolNumber
+		m.queuePacket(pkt, true)
+		pkt.DecRef()
+	}
+	released := func() { r.released <- struct{}{} }
+	queue(func() {
+		close(r.delivered)
+		<-r.resume
+		released()
+	})
+	queue(released)
+	m.wakeReady()
+	<-r.stopped
+	queue(released)
+	m.wakeReady()
+	return false, nil
+}
+
+func (r *pausedBatchReader) Stop()  { close(r.stopped) }
+func (*pausedBatchReader) release() {}
+func (*pausedBatchReader) close()   {}
+
+func TestDetachedReceiveBatch(t *testing.T) {
+	reader := &pausedBatchReader{
+		delivered: make(chan struct{}),
+		resume:    make(chan struct{}),
+		stopped:   make(chan struct{}),
+		released:  make(chan struct{}, 3),
+	}
+	ep := &endpoint{inboundDispatchers: []linkDispatcher{reader}, processorsPerChannel: 2}
+	sink := &fakeNetworkDispatcher{}
+	defer sink.releasePackets()
+
+	ep.Attach(sink)
+	<-reader.delivered
+	ep.Attach(nil)
+	close(reader.resume)
+	for range 3 {
+		<-reader.released
+	}
+	if got := len(sink.pkts); got != 1 {
+		t.Errorf("delivered %d packets across detach, want only the first", got)
+	}
+}
+
+func TestInjectableAttachment(t *testing.T) {
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_DGRAM, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fds[0])
+	defer unix.Close(fds[1])
+	ep, err := NewInjectable(fds[0], mtu, stack.CapabilityNone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inject := func(data string) {
+		pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData([]byte(data))})
+		defer pkt.DecRef()
+		ep.InjectInbound(header.IPv4ProtocolNumber, pkt)
+	}
+	sink := &fakeNetworkDispatcher{}
+	defer sink.releasePackets()
+
+	ep.Attach(sink)
+	if !ep.IsAttached() {
+		t.Error("IsAttached returned false after attaching the dispatcher")
+	}
+	inject("attached")
+	ep.Attach(nil)
+	if ep.IsAttached() {
+		t.Error("IsAttached returned true after detaching the dispatcher")
+	}
+	inject("detached")
+	if len(sink.pkts) != 1 {
+		t.Fatalf("received %d packets, want 1", len(sink.pkts))
+	}
+	if got := string(sink.pkts[0].Data().AsRange().ToSlice()); got != "attached" {
+		t.Errorf("received %q, want attached", got)
+	}
+}
+
 func TestMain(m *testing.M) {
 	refs.SetLeakMode(refs.LeaksPanic)
 	code := m.Run()
 	refs.DoLeakCheck()
 	os.Exit(code)
+}
+
+func BenchmarkIovecBuffer(b *testing.B) {
+	for _, size := range []int{64, 1500, 9000} {
+		for _, vnet := range []bool{false, true} {
+			b.Run(fmt.Sprintf("size=%d/vnet=%t", size, vnet), func(b *testing.B) {
+				recv := newIovecBuffer(BufConfig, vnet)
+				defer recv.release()
+				var pending [MaxMsgsPerRecv]buffer.Buffer
+				defer func() {
+					for i := range pending {
+						pending[i].Release()
+					}
+				}()
+				n := size
+				if vnet {
+					n += virtioNetHdrSize
+				}
+				payload := make([]byte, n)
+				recv.nextIovecs()
+				b.ReportAllocs()
+				b.SetBytes(int64(size))
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					slot := i % len(pending)
+					pending[slot].Release()
+					remaining := payload
+					for _, iov := range recv.nextIovecs() {
+						copied := copy(unsafe.Slice(iov.Base, int(iov.Len)), remaining)
+						remaining = remaining[copied:]
+						if len(remaining) == 0 {
+							break
+						}
+					}
+					if len(remaining) != 0 {
+						b.Fatal("receive buffers cannot hold payload")
+					}
+					pending[slot] = recv.pullBuffer(n)
+				}
+			})
+		}
+	}
 }

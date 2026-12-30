@@ -9,6 +9,7 @@ go_library(
     name = "container",
     srcs = [
         "container.go",
+        "devices.go",
         "gofer_to_host_rpc.go",
         "null_netns.go",
         "state_file.go",
@@ -20,10 +21,12 @@ go_library(
     ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/abi/nvgpu",
         "//pkg/cleanup",
         "//pkg/log",
         "//pkg/sentry/control/controlapi",
         "//pkg/sentry/hostmm",
+        "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/state/summary",
         "//pkg/sighandling",
         "//pkg/sync",
@@ -31,9 +34,11 @@ go_library(
         "//pkg/urpc",
         "//runsc/boot/sentryapi",
         "//runsc/cgroup",
+        "//runsc/cmd/sandboxsetup",
         "//runsc/config",
         "//runsc/console",
         "//runsc/donation",
+        "//runsc/hostsettings",
         "//runsc/profile",
         "//runsc/sandbox",
         "//runsc/specutils",
@@ -52,6 +57,9 @@ go_test(
         "container_save_restore_test.go",
         "container_test.go",
         "cow_test.go",
+        "devices_test.go",
+        "fdparking_test.go",
+        "fscheckpoint_cordon_test.go",
         "incremental_test.go",
         "metric_server_test.go",
         "multi_container_save_restore_test.go",
@@ -120,6 +128,7 @@ go_test(
         "//runsc/checkpointgofer/s3/s3test",
         "//runsc/config",
         "//runsc/flag",
+        "//runsc/gvisorbinaries",
         "//runsc/sandbox",
         "//runsc/specutils",
         "//test/metricclient",
@@ -129,9 +138,70 @@ go_test(
         "@com_github_hanwen_go_fuse_v2//fs:go_default_library",
         "@com_github_hanwen_go_fuse_v2//fuse:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@com_github_vishvananda_netlink//:go_default_library",
         "@org_golang_google_grpc//:go_default_library",
         "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_google_protobuf//types/known/emptypb:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
+)
+
+go_test(
+    name = "destroy_test",
+    srcs = ["destroy_test.go"],
+    embed = [":container"],
+    deps = [
+        "//runsc/boot/sentryapi",
+        "//runsc/specutils",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+    ],
+)
+
+go_test(
+    name = "fscheckpoint_compat_test",
+    size = "large",
+    srcs = [
+        "container_test.go",
+        "fscheckpoint_compat_test.go",
+        "multi_container_test.go",
+    ],
+    args = [
+        "--test_platforms=%s" % default_platform,
+    ],
+    data = [
+        "//:release",
+        "//test/cmd/test_app",
+    ],
+    embed = [":container"],
+    tags = [
+        "manual",
+        "notap",
+        "requires-kvm",
+    ],
+    deps = [
+        "//pkg/abi/linux",
+        "//pkg/cleanup",
+        "//pkg/hostos",
+        "//pkg/log",
+        "//pkg/sentry/control/controlapi",
+        "//pkg/sentry/fscheckpoint",
+        "//pkg/sentry/fscheckpoint:fscheckpoint_proto_go_proto",
+        "//pkg/sentry/fsimpl/erofs",
+        "//pkg/sentry/kernel/auth",
+        "//pkg/sentry/platform/platformdesc",
+        "//pkg/sentry/state/checkpointfiles",
+        "//pkg/state/statefile",
+        "//pkg/sync",
+        "//pkg/test/testutil",
+        "//runsc/boot/sentryapi",
+        "//runsc/cgroup",
+        "//runsc/config",
+        "//runsc/flag",
+        "//runsc/sandbox",
+        "//runsc/specutils",
+        "@com_github_cenkalti_backoff//:go_default_library",
+        "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_google_protobuf//proto:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -173,6 +243,12 @@ go_test(
         "//runsc/sandbox",
         "@org_golang_google_protobuf//proto:go_default_library",
     ],
+)
+
+go_test(
+    name = "state_file_test",
+    srcs = ["state_file_test.go"],
+    embed = [":container"],
 )
 
 go_test(
@@ -219,7 +295,11 @@ go_test(
     ],
     # Only run the default platform for the tsan test, which should
     # be compatible. For non-tsan builds, run all platforms.
-    args = select({
+    args = [
+        # Keep testing.Benchmark calls in TestPhaseSubBenchmark fast while still
+        # running >1 iteration so b.Loop() single-evaluation is exercised.
+        "-test.benchtime=2x",
+    ] + select({
         "//conditions:default": [
             "--test_platforms=%s" % ",".join([p for (p, tags) in platforms.items() if "manual" not in tags]) or default_platform,
         ],
@@ -240,7 +320,9 @@ go_test(
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",
+        "//tools/bootprofile/bootoutput",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )
 
@@ -273,6 +355,8 @@ go_test(
         "//runsc/config",
         "//runsc/flag",
         "//runsc/specutils",
+        "//tools/bootprofile/bootoutput",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

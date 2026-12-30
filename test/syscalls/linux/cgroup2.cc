@@ -78,8 +78,27 @@
 #define CLONE_INTO_CGROUP 0x200000000ULL
 #endif
 
+#ifndef CGROUP_SUPER_MAGIC
+#define CGROUP_SUPER_MAGIC 0x27e0eb
+#endif
+
 #ifndef CGROUP2_SUPER_MAGIC
 #define CGROUP2_SUPER_MAGIC 0x63677270
+#endif
+
+#ifndef SYS_fsopen
+#if defined(__x86_64__) || defined(__aarch64__)
+#define SYS_fsopen 430
+#define SYS_fsconfig 431
+#else
+#error "Unknown architecture"
+#endif
+#endif
+
+#ifndef FSCONFIG_SET_FLAG
+#define FSCONFIG_SET_FLAG 0x0
+#define FSCONFIG_SET_STRING 0x1
+#define FSCONFIG_CMD_CREATE 0x6
 #endif
 
 #ifndef CLONE_NEWCGROUP
@@ -835,7 +854,20 @@ TEST_F(Cgroup2Test, PidsEnforcement) {
   ASSERT_NO_ERRNO(c().WriteControlFile("cgroup.subtree_control", "+pids"));
   Cgroup child = ASSERT_NO_ERRNO_AND_VALUE(c().CreateChild("child"));
   ExpectDefaultControlFiles(child);
+  ASSERT_NO_ERRNO(child.WriteIntegerControlFile("pids.max", 4 * 1024 * 1024));
+  EXPECT_THAT(child.ReadIntegerControlFile("pids.max"),
+              IsPosixErrorOkAndHolds(4 * 1024 * 1024));
   ASSERT_NO_ERRNO(child.WriteControlFile("pids.max", "1"));
+
+  // Invalid writes to pids.max fail with EINVAL and leave the limit unchanged.
+  EXPECT_THAT(child.WriteControlFile("pids.max", "m a x"),
+              PosixErrorIs(EINVAL));
+  EXPECT_THAT(child.WriteControlFile("pids.max", "-1"), PosixErrorIs(EINVAL));
+  EXPECT_THAT(child.WriteIntegerControlFile("pids.max", (4 * 1024 * 1024) + 1),
+              PosixErrorIs(EINVAL));
+  EXPECT_THAT(child.WriteIntegerControlFile("pids.max", LLONG_MAX - 1),
+              PosixErrorIs(EINVAL));
+  EXPECT_THAT(child.ReadControlFile("pids.max"), IsPosixErrorOkAndHolds("1\n"));
 
   FileDescriptor event_fd =
       ASSERT_NO_ERRNO_AND_VALUE(Open(child.Relpath("pids.events"), O_RDONLY));
@@ -3564,12 +3596,206 @@ TEST_F(Cgroup2Test, MountFromOwnedCgroupNamespace) {
     struct statfs st;
     TEST_PCHECK(statfs(mntpoint.c_str(), &st) == 0);
     TEST_CHECK(st.f_type == CGROUP2_SUPER_MAGIC);
+    const int fs_fd = syscall(SYS_fsopen, "cgroup2", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_NO_ERRNO(SetCapability(CAP_SYS_ADMIN, false));
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
     _exit(0);
   }
   ASSERT_GT(pid, 0);
 
   int status;
   ASSERT_THAT(waitpid(pid, &status, 0), SyscallSucceedsWithValue(pid));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+TEST_F(Cgroup2Test, MountCgroupV1FromUserNamespace) {
+  const TempPath existing_dir =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const TempPath dir = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateDir());
+  const std::string existing_name =
+      absl::StrFormat("gvisor_v1_userns_test_%d", getpid());
+  const std::string new_name = absl::StrFormat("gvisor_v1_new_%d", getpid());
+  const std::string existing_opts = absl::StrCat("none,name=", existing_name);
+  const std::string new_opts = absl::StrCat("none,name=", new_name);
+  const std::string mntpoint = dir.path();
+
+  int go_fds[2];
+  ASSERT_THAT(pipe(go_fds), SyscallSucceeds());
+  FileDescriptor go_r(go_fds[0]);
+  FileDescriptor go_w(go_fds[1]);
+
+  bool mounted = false;
+  auto umount_cleanup = Cleanup([&] {
+    if (mounted) {
+      EXPECT_THAT(umount(existing_dir.path().c_str()), SyscallSucceeds());
+    }
+  });
+
+  pid_t no_cgns_pid = -1;
+  pid_t owned_cgns_pid = -1;
+  pid_t child_cgns_pid = -1;
+  auto child_cleanup = Cleanup([&] {
+    go_w.reset();
+    int status;
+    if (no_cgns_pid > 0) {
+      RetryEINTR(waitpid)(no_cgns_pid, &status, 0);
+    }
+    if (owned_cgns_pid > 0) {
+      RetryEINTR(waitpid)(owned_cgns_pid, &status, 0);
+    }
+    if (child_cgns_pid > 0) {
+      RetryEINTR(waitpid)(child_cgns_pid, &status, 0);
+    }
+  });
+
+  // Fork all three children before mounting the empty named v1 hierarchy so
+  // none inherits it across fork.
+  no_cgns_pid = fork();
+  if (no_cgns_pid == 0) {
+    close(go_w.get());
+    char token = 0;
+    const ssize_t n = RetryEINTR(read)(go_r.get(), &token, 1);
+    TEST_PCHECK(n >= 0);
+    if (n == 0) {
+      _exit(0);
+    }
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS) == 0);
+    TEST_CHECK_ERRNO(
+        mount("none", mntpoint.c_str(), "cgroup", 0, existing_opts.c_str()),
+        EPERM);
+    TEST_CHECK_ERRNO(
+        mount("none", mntpoint.c_str(), "cgroup", 0, new_opts.c_str()), EPERM);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "cgroup", 0, "none"),
+                     EPERM);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "cgroup", 0, "bogus=1"),
+                     EINVAL);
+    const int fs_fd = syscall(SYS_fsopen, "cgroup", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, "none", nullptr, 0));
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING,
+                                 "name", existing_name.c_str(), 0));
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+    _exit(0);
+  }
+  ASSERT_GT(no_cgns_pid, 0);
+
+  owned_cgns_pid = fork();
+  if (owned_cgns_pid == 0) {
+    close(go_w.get());
+    char token = 0;
+    const ssize_t n = RetryEINTR(read)(go_r.get(), &token, 1);
+    TEST_PCHECK(n >= 0);
+    if (n == 0) {
+      _exit(0);
+    }
+    TEST_PCHECK(unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWCGROUP) == 0);
+    TEST_CHECK_ERRNO(
+        mount("none", mntpoint.c_str(), "cgroup", 0, new_opts.c_str()), EPERM);
+    TEST_CHECK_ERRNO(mount("none", mntpoint.c_str(), "cgroup", 0, "none"),
+                     EINVAL);
+    TEST_CHECK_SUCCESS(
+        mount("none", mntpoint.c_str(), "cgroup", 0, existing_opts.c_str()));
+    struct statfs st;
+    TEST_PCHECK(statfs(mntpoint.c_str(), &st) == 0);
+    TEST_CHECK(st.f_type == CGROUP_SUPER_MAGIC);
+
+    int fs_fd = syscall(SYS_fsopen, "cgroup", 0);
+    if (fs_fd >= 0 || errno != ENOSYS) {
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, "none", nullptr, 0));
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING,
+                                 "name", existing_name.c_str(), 0));
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                                 nullptr, nullptr, 0));
+      TEST_PCHECK(close(fs_fd) == 0);
+
+      fs_fd = syscall(SYS_fsopen, "cgroup", 0);
+      TEST_CHECK_SUCCESS(fs_fd);
+      TEST_CHECK_SUCCESS(
+          syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_FLAG, "none", nullptr, 0));
+      TEST_CHECK_SUCCESS(syscall(SYS_fsconfig, fs_fd, FSCONFIG_SET_STRING,
+                                 "name", new_name.c_str(), 0));
+      TEST_CHECK_ERRNO(syscall(SYS_fsconfig, fs_fd, FSCONFIG_CMD_CREATE,
+                               nullptr, nullptr, 0),
+                       EPERM);
+      TEST_PCHECK(close(fs_fd) == 0);
+    }
+    _exit(0);
+  }
+  ASSERT_GT(owned_cgns_pid, 0);
+
+  // Even with CAP_SYS_ADMIN in the initial user namespace, creating a new v1
+  // hierarchy from a non-initial cgroup namespace fails with EPERM while
+  // mounting an existing hierarchy succeeds.
+  child_cgns_pid = fork();
+  if (child_cgns_pid == 0) {
+    close(go_w.get());
+    char token = 0;
+    const ssize_t n = RetryEINTR(read)(go_r.get(), &token, 1);
+    TEST_PCHECK(n >= 0);
+    if (n == 0) {
+      _exit(0);
+    }
+    TEST_PCHECK(unshare(CLONE_NEWNS | CLONE_NEWCGROUP) == 0);
+    TEST_PCHECK(mount(nullptr, "/", nullptr, MS_REC | MS_PRIVATE, nullptr) ==
+                0);
+    TEST_CHECK_ERRNO(
+        mount("none", mntpoint.c_str(), "cgroup", 0, new_opts.c_str()), EPERM);
+    TEST_CHECK_SUCCESS(
+        mount("none", mntpoint.c_str(), "cgroup", 0, existing_opts.c_str()));
+    struct statfs st;
+    TEST_PCHECK(statfs(mntpoint.c_str(), &st) == 0);
+    TEST_CHECK(st.f_type == CGROUP_SUPER_MAGIC);
+    _exit(0);
+  }
+  ASSERT_GT(child_cgns_pid, 0);
+  go_r.reset();
+
+  if (mount("none", existing_dir.path().c_str(), "cgroup", 0,
+            existing_opts.c_str()) < 0) {
+    const int saved_errno = errno;
+    SKIP_IF(saved_errno == ENODEV);
+    SKIP_IF(!IsRunningOnGvisor() &&
+            (saved_errno == ENOENT || saved_errno == EPERM));
+    FAIL() << "mount(cgroup v1) failed: " << strerror(saved_errno);
+  }
+  mounted = true;
+
+  const char tokens[3] = {'a', 'b', 'c'};
+  ASSERT_THAT(write(go_w.get(), tokens, sizeof(tokens)),
+              SyscallSucceedsWithValue(sizeof(tokens)));
+  go_w.reset();
+
+  int status;
+  const pid_t pid1 = no_cgns_pid;
+  no_cgns_pid = -1;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid1, &status, 0),
+              SyscallSucceedsWithValue(pid1));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  const pid_t pid2 = owned_cgns_pid;
+  owned_cgns_pid = -1;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid2, &status, 0),
+              SyscallSucceedsWithValue(pid2));
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  const pid_t pid3 = child_cgns_pid;
+  child_cgns_pid = -1;
+  ASSERT_THAT(RetryEINTR(waitpid)(pid3, &status, 0),
+              SyscallSucceedsWithValue(pid3));
   EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 

@@ -71,7 +71,9 @@ var (
 	addHostUDS       = flag.Bool("add-host-uds", false, "expose a tree of UDS to test communication with the host")
 	addHostConnector = flag.Bool("add-host-connector", false, "create goroutines that connect to bound UDS that will be created by sandbox")
 	addHostFIFO      = flag.Bool("add-host-fifo", false, "expose a tree of FIFO to test communication with the host")
+	addHostRandom    = flag.Bool("add-host-random", false, "bind the host /dev/random at its usual path")
 	addHostTTY       = flag.Bool("add-host-tty", false, "expose the host's TTY at /dev/tty")
+	addHostVFIO      = flag.Bool("add-host-vfio", false, "expose the VFIO group named by TEST_VFIO_GROUP")
 	ioUring          = flag.Bool("iouring", false, "Enables IO_URING API for asynchronous I/O")
 	leakCheck        = flag.Bool("leak-check", false, "check for reference leaks")
 	waitForPid       = flag.Duration("delay-for-debugger", 0, "Print out the sandbox PID and wait for the specified duration to start the test. This is useful for attaching a debugger to the runsc-sandbox process.")
@@ -105,9 +107,6 @@ const (
 	// FDs passed via ExtraFiles start at 3.
 	hostPTYHostFD = 3
 
-	// uniqueXMLSuffix is the suffix for individual per-testcase XML outputs.
-	uniqueXMLSuffix = ".unique.xml"
-
 	// incrementalChainLength is the most images in a chain of incremental
 	// saves with -save-incremental: a full save, then deltas, each of the
 	// image before it. Deployments bound chains the same way, by a full
@@ -128,6 +127,23 @@ func getSetupContainerPath() string {
 		fatalf("cannot find setup_container: %v", err)
 	}
 	return setupContainer
+}
+
+func runscCommand(args ...string) *exec.Cmd {
+	cmd := exec.Command(specutils.ExePath, args...)
+	cmd.Env = append(os.Environ(), "GOMAXPROCS=2")
+	if *save {
+		// In a race build, each multithreaded Go process sleeps for
+		// atexit_sleep_ms (1000 by default) before it exits successfully, and
+		// each save/restore cycle ends several processes. Inherited settings
+		// come last, so they take precedence.
+		gorace := "atexit_sleep_ms=0"
+		if inherited, ok := os.LookupEnv("GORACE"); ok {
+			gorace += " " + inherited
+		}
+		cmd.Env = append(cmd.Env, "GORACE="+gorace)
+	}
+	return cmd
 }
 
 // wrapInSetupContainer configures the already-owned namespaces before exec.
@@ -289,8 +305,7 @@ func runTestCaseNative(testBin string, tc *gtest.TestCase, args []string, t *tes
 	}
 
 	if err := cmd.Run(); err != nil {
-		ws := err.(*exec.ExitError).Sys().(syscall.WaitStatus)
-		t.Errorf("test %q exited with status %d, want 0", tc.FullName(), ws.ExitStatus())
+		t.Errorf("test %q failed: %v", tc.FullName(), err)
 	}
 }
 
@@ -342,7 +357,7 @@ func printOne(dir string, file string, html bool, postfix string) {
 	}
 	args = append(args, "--", file)
 	var stderr bytes.Buffer
-	cmd := exec.Command(specutils.ExePath, args...)
+	cmd := runscCommand(args...)
 	cmd.Stdout = w
 	cmd.Stderr = &stderr
 	err = cmd.Run()
@@ -375,7 +390,7 @@ func prepareSave(args []string, undeclaredOutputsDir string, index int) ([]strin
 func deleteSandbox(args []string, id string) error {
 	deleteArgs := append(args, "delete", "-force=true", id)
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, deleteArgs...))
-	deleteCmd := exec.Command(specutils.ExePath, deleteArgs...)
+	deleteCmd := runscCommand(deleteArgs...)
 	if err := deleteCmd.Run(); err != nil {
 		return fmt.Errorf("delete error: %v", err)
 	}
@@ -455,6 +470,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		"-allow-packet-socket-write=true",
 		fmt.Sprintf("-panic-signal=%d", unix.SIGTERM),
 		fmt.Sprintf("-iouring=%t", *ioUring),
+		"-landlock=enabled",
 		"-watchdog-action=panic",
 		"-platform", *platform,
 		"-file-access", *fileAccess,
@@ -469,7 +485,24 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		args = append(args, "-net-raw")
 	}
 	if *overlay {
-		args = append(args, "-overlay2=all:dir=/tmp")
+		// Writable backing files on the gofer's root mount can prevent its
+		// read-only remount. Keep them on the test scratch mount.
+		dir := testutil.TmpDir()
+		if strings.ContainsAny(dir, ":,") {
+			// The overlay2 flag reserves ':' and ','. Give scratch a path
+			// that the flag can represent without changing the backing mount.
+			aliasDir, err := os.MkdirTemp("/tmp", "overlay-")
+			if err != nil {
+				return err
+			}
+			defer os.RemoveAll(aliasDir)
+			alias := filepath.Join(aliasDir, "scratch")
+			if err := os.Symlink(dir, alias); err != nil {
+				return err
+			}
+			dir = alias
+		}
+		args = append(args, "-overlay2=all:dir="+dir)
 	} else {
 		args = append(args, "-overlay2=none")
 	}
@@ -487,6 +520,9 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 	}
 	if *addHostFIFO {
 		args = append(args, "-host-fifo=open")
+	}
+	if *addHostRandom {
+		args = append(args, "-character-device-policy=passthrough")
 	}
 	if *leakCheck {
 		args = append(args, "-ref-leak-mode=log-names")
@@ -611,7 +647,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		createArgs = append(createArgs, "-pid-file", filepath.Join(testLogDir, "pid"), "--bundle", bundleDir, id)
 		defer os.Remove(filepath.Join(testLogDir, "pid"))
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, createArgs...))
-		createCmd := exec.Command(specutils.ExePath, createArgs...)
+		createCmd := runscCommand(createArgs...)
 		createCmd.ExtraFiles = extraFiles
 		createCmd.SysProcAttr = sysProcAttr
 		if *limitPorts {
@@ -655,7 +691,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		cmdArgs = append(cmdArgs, "--bundle", bundleDir, id)
 	}
 	log.Infof("Executing: %v", append([]string{specutils.ExePath}, cmdArgs...))
-	cmd := exec.Command(specutils.ExePath, cmdArgs...)
+	cmd := runscCommand(cmdArgs...)
 	if *waitForPid == 0 {
 		cmd.ExtraFiles = extraFiles
 	}
@@ -683,7 +719,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 		dArgs = append(dArgs, "debug", "--stacks", id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
 		go func(dArgs []string) {
-			debug := exec.Command(specutils.ExePath, dArgs...)
+			debug := runscCommand(dArgs...)
 			debug.Stdout = os.Stdout
 			debug.Stderr = os.Stderr
 			debug.Run()
@@ -702,7 +738,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			fmt.Sprintf("--signal=%d", unix.SIGTERM),
 			id)
 		log.Infof("Executing: %v", append([]string{specutils.ExePath}, dArgs...))
-		signal := exec.Command(specutils.ExePath, dArgs...)
+		signal := runscCommand(dArgs...)
 		signal.Stdout = os.Stdout
 		signal.Stderr = os.Stderr
 		signal.Run()
@@ -774,7 +810,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			}
 			restoreArgs = append(restoreArgs, id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, restoreArgs...))
-			restoreCmd := exec.Command(specutils.ExePath, restoreArgs...)
+			restoreCmd := runscCommand(restoreArgs...)
 			restoreCmd.ExtraFiles = extraFiles
 			restoreCmd.SysProcAttr = sysProcAttr
 			if *container || *network == "host" || (restoreCmd.SysProcAttr.Cloneflags&unix.CLONE_NEWNET != 0) {
@@ -830,7 +866,7 @@ func runRunsc(tc *gtest.TestCase, spec *specs.Spec) error {
 			}
 			waitArgs := append(args, "wait", id)
 			log.Infof("Executing: %v", append([]string{specutils.ExePath}, waitArgs...))
-			waitCmd := exec.Command(specutils.ExePath, waitArgs...)
+			waitCmd := runscCommand(waitArgs...)
 			waitCmd.SysProcAttr = sysProcAttr
 			waitCmd.Stderr = os.Stderr
 
@@ -1034,10 +1070,7 @@ func isWarning(line string) bool {
 
 	// Caused by properties of the host that runsc doesn't necessarily control.
 	case strings.Contains(line, "Host limit is lower than recommended"):
-
-	// TODO(gvisor.dev/issue/11649): Systrap needs to roll back created
-	// patches for traced procs.
-	case strings.Contains(line, "LIKELY ERROR: Attached tracer to process with patched syscalls"):
+	case strings.Contains(line, "Cannot seal the code and the read-only data of the Sentry"):
 
 	// TODO(gvisor.dev/issue/13542): Disabling arm64 PAC fails and generates a warning on kernels
 	// before 5.13.
@@ -1142,7 +1175,7 @@ func setupHostFifoTree(spec *specs.Spec) (cleanup func(), err error) {
 
 	// Individual attach points for each pipe to test mounts that attach
 	// directly to the pipe.
-	for _, name := range []string{"in", "out"} {
+	for _, name := range []string{"in", "out", "idle"} {
 		spec.Mounts = append(spec.Mounts, specs.Mount{
 			Destination: filepath.Join("/tmp/pipes-attach", name),
 			Source:      filepath.Join(fifoDir, name),
@@ -1291,6 +1324,42 @@ func runTestCaseRunsc(testBin string, tc *gtest.TestCase, args []string, t *test
 			t.Fatalf("error creating FIFO tree: %v", err)
 		}
 		defer cleanup()
+	}
+
+	if *addHostRandom {
+		spec.Mounts = append(spec.Mounts, specs.Mount{
+			Destination: "/dev/random",
+			Source:      "/dev/random",
+			Type:        "bind",
+		})
+	}
+
+	if *addHostVFIO {
+		group := os.Getenv("TEST_VFIO_GROUP")
+		if !regexp.MustCompile(`^/dev/vfio/[0-9]+$`).MatchString(group) {
+			t.Fatalf("TEST_VFIO_GROUP must name a numeric /dev/vfio group, got %q", group)
+		}
+		if spec.Linux == nil {
+			spec.Linux = new(specs.Linux)
+		}
+		for _, path := range []string{"/dev/vfio/vfio", group} {
+			var stat unix.Stat_t
+			if err := unix.Stat(path, &stat); err != nil {
+				t.Fatalf("stat %s: %v", path, err)
+			}
+			if stat.Mode&unix.S_IFMT != unix.S_IFCHR {
+				t.Fatalf("%s is not a character device", path)
+			}
+			spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{
+				Path:  path,
+				Type:  "c",
+				Major: int64(unix.Major(stat.Rdev)),
+				Minor: int64(unix.Minor(stat.Rdev)),
+			})
+		}
+		// A VFIO device need not be a TPU. This test uses the open device
+		// descriptors directly and does not need TPU-specific PCI sysfs.
+		spec.Mounts = append(spec.Mounts, specs.Mount{Destination: "/sys", Type: "tmpfs"})
 	}
 
 	// Add cgroup mount to enable cgroups for all tests.
@@ -1469,45 +1538,6 @@ func main() {
 	}
 
 	testing.Main(matchString, tests, nil, nil)
-}
-
-func collateXMLs(origXML string) error {
-	matches, err := filepath.Glob(origXML + ".*" + uniqueXMLSuffix)
-	if err != nil {
-		return fmt.Errorf("failed to glob individual XML files: %v", err)
-	}
-	if len(matches) == 0 {
-		return nil
-	}
-
-	f, err := os.Create(origXML)
-	if err != nil {
-		return fmt.Errorf("failed to create collated XML file %s: %v", origXML, err)
-	}
-	defer f.Close()
-	fmt.Fprintln(f, `<?xml version="1.0" encoding="UTF-8"?><testsuites name="AllTests"><testsuite name="Collated">`)
-
-	for _, m := range matches {
-		data, err := os.ReadFile(m)
-		if err != nil {
-			return fmt.Errorf("failed to read unique XML file %s: %v", m, err)
-		}
-		s := string(data)
-		start := strings.Index(s, "<testcase")
-		end := strings.LastIndex(s, "</testcase>")
-
-		if start >= 0 && end >= 0 {
-			fmt.Fprintln(f, s[start:end+len("</testcase>")])
-		} else if start >= 0 {
-			end = strings.Index(s[start:], "/>")
-			if end >= 0 {
-				fmt.Fprintln(f, s[start:start+end+2])
-			}
-		}
-	}
-
-	fmt.Fprintln(f, `</testsuite></testsuites>`)
-	return nil
 }
 
 func enableAllTraces(dir string) (string, error) {

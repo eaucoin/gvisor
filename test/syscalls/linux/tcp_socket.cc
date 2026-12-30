@@ -18,6 +18,7 @@
 #include <linux/capability.h>
 #include <linux/filter.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/types.h>
 #endif  // __linux__
 #include <errno.h>
@@ -28,6 +29,7 @@
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -49,10 +51,15 @@
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
 #include "test/util/linux_capability_util.h"
+#include "test/util/logging.h"
+#ifdef __linux__
+#include "test/util/memory_util.h"
+#endif  // __linux__
 #include "test/util/posix_error.h"
 #include "test/util/save_util.h"
 #include "test/util/socket_util.h"
@@ -534,6 +541,27 @@ TEST_P(TcpSocketTest, BlockingLargeSend) {
   EXPECT_EQ(read_bytes, size);
 }
 
+#ifdef __linux__
+// Test that send and recv work on a buffer split across more than UIO_MAXIOV
+// mappings.
+TEST_P(TcpSocketTest, FragmentedSendRecv) {
+  const int size = (UIO_MAXIOV + 1) * kPageSize;
+  Mapping m = ASSERT_NO_ERRNO_AND_VALUE(
+      MmapAnon(size, PROT_READ | PROT_WRITE, MAP_PRIVATE));
+  // Alternate protections so that each page is its own mapping.
+  for (int i = 0; i < size; i += 2 * kPageSize) {
+    ASSERT_THAT(mprotect(static_cast<char*>(m.ptr()) + i, kPageSize,
+                         PROT_READ | PROT_WRITE | PROT_EXEC),
+                SyscallSucceeds());
+  }
+
+  ASSERT_THAT(RetryEINTR(send)(connected_.get(), m.ptr(), size, MSG_DONTWAIT),
+              SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(recv)(accepted_.get(), m.ptr(), size, 0),
+              SyscallSucceeds());
+}
+#endif  // __linux__
+
 // Test that polling on a socket with a full send buffer will block.
 TEST_P(TcpSocketTest, PollWithFullBufferBlocks) {
   FillSocketBuffers(connected_.get(), accepted_.get());
@@ -607,6 +635,65 @@ TEST_P(TcpSocketTest, ClosedReadBlockingSocket) {
   // Check the lower bound on the timeout.  Checking for an upper bound is
   // fragile because Linux can overrun the timeout due to scheduling delays.
   EXPECT_GT(ms_elapsed(begin, end), timeout * 1000 - 1);
+}
+
+// Test that the exit of a process that holds the last reference to a socket
+// with SO_LINGER set does not linger.
+TEST_P(TcpSocketTest, NoLingerOnProcessExit) {
+  // hostinet closes the host socket from a sentry thread that is not exiting,
+  // so the host kernel lingers.
+  SKIP_IF(IsRunningWithHostinet());
+
+  constexpr int kLingerTimeout = 10;  // Seconds.
+  struct linger sl = {
+      .l_onoff = 1,
+      .l_linger = kLingerTimeout,
+  };
+  ASSERT_THAT(
+      setsockopt(connected_.get(), SOL_SOCKET, SO_LINGER, &sl, sizeof(sl)),
+      SyscallSucceeds());
+  // Fill the buffers, so that the peer cannot acknowledge the FIN.
+  FillSocketBuffers(connected_.get(), accepted_.get());
+
+  int pipe_fds[2];
+  ASSERT_THAT(pipe(pipe_fds), SyscallSucceeds());
+  FileDescriptor read_fd(pipe_fds[0]);
+  FileDescriptor write_fd(pipe_fds[1]);
+
+  const DisableSave disable_save;  // Timing-related.
+  const pid_t child = fork();
+  if (child == 0) {
+    // Wait until the parent closes its copy of the socket, then exit with the
+    // last reference to it.
+    TEST_PCHECK(close(write_fd.get()) == 0);
+    char c;
+    TEST_PCHECK(RetryEINTR(read)(read_fd.get(), &c, sizeof(c)) == 0);
+    _exit(0);
+  }
+  ASSERT_THAT(child, SyscallSucceeds());
+  read_fd.reset();
+  connected_.reset();
+
+  const absl::Time start = absl::Now();
+  write_fd.reset();
+  int status;
+  ASSERT_THAT(RetryEINTR(waitpid)(child, &status, 0),
+              SyscallSucceedsWithValue(child));
+  EXPECT_LT(absl::Now() - start, absl::Seconds(kLingerTimeout) / 2);
+  EXPECT_TRUE(WIFEXITED(status) && WEXITSTATUS(status) == 0)
+      << "status " << status;
+
+  // The close was still graceful: the peer reads all the data and then EOF,
+  // not a reset.
+  std::vector<char> buf(1 << 16);
+  int n = -1;
+  do {
+    struct pollfd poll_fd = {accepted_.get(), POLLIN, 0};
+    ASSERT_THAT(RetryEINTR(poll)(&poll_fd, 1, kTimeoutMillis),
+                SyscallSucceedsWithValue(1));
+    ASSERT_THAT(n = RetryEINTR(read)(accepted_.get(), buf.data(), buf.size()),
+                SyscallSucceeds());
+  } while (n > 0);
 }
 
 TEST_P(TcpSocketTest, MsgTrunc) {
@@ -1053,6 +1140,65 @@ TEST_P(TcpSocketTest, SendUnblocksOnSendBufferIncrease) {
               SyscallSucceedsWithValue(0));
 
   send_thread.Join();
+}
+
+// Tests that a socket that holds a lot of unread data still processes the
+// ACKs for the data it sends after SO_RCVBUF and SO_SNDBUF are made small.
+TEST_P(TcpSocketTest, SendProgressesAfterRcvBufShrinkWithUnreadData) {
+  // Queue unread data on the accepted socket.
+  FillSocketBuffers(connected_.get(), accepted_.get());
+  int unread = 0;
+  ASSERT_THAT(ioctl(accepted_.get(), FIONREAD, &unread), SyscallSucceeds());
+  ASSERT_GT(unread, 128 << 10);
+
+  // Shrink the buffers of the accepted socket to their minimum values.
+  int small = 1;
+  ASSERT_THAT(
+      setsockopt(accepted_.get(), SOL_SOCKET, SO_RCVBUF, &small, sizeof(small)),
+      SyscallSucceeds());
+  ASSERT_THAT(
+      setsockopt(accepted_.get(), SOL_SOCKET, SO_SNDBUF, &small, sizeof(small)),
+      SyscallSucceeds());
+
+  // The accepted socket sends data to the connected socket, which reads it.
+  // This requires the accepted socket to process the ACKs it receives.
+  constexpr int kSendSize = 256 << 10;
+  ScopedThread sender([this]() {
+    std::vector<char> buf(kSendSize);
+    int sent = 0;
+    while (sent < kSendSize) {
+      struct pollfd pfd = {.fd = accepted_.get(), .events = POLLOUT};
+      int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+      if (ret <= 0) {
+        ADD_FAILURE() << "sender: poll returned " << ret << " after " << sent
+                      << " bytes";
+        return;
+      }
+      int n = RetryEINTR(send)(accepted_.get(), buf.data() + sent,
+                               kSendSize - sent, MSG_DONTWAIT);
+      if (n < 0 && errno == EWOULDBLOCK) {
+        continue;
+      }
+      ASSERT_GT(n, 0);
+      sent += n;
+    }
+  });
+
+  std::vector<char> rbuf(kSendSize);
+  int received = 0;
+  while (received < kSendSize) {
+    struct pollfd pfd = {.fd = connected_.get(), .events = POLLIN};
+    int ret = RetryEINTR(poll)(&pfd, 1, kTimeoutMillis);
+    ASSERT_GT(ret, 0) << "receiver: no data after " << received << " bytes";
+    int n = RetryEINTR(recv)(connected_.get(), rbuf.data(),
+                             kSendSize - received, MSG_DONTWAIT);
+    if (n < 0 && errno == EWOULDBLOCK) {
+      continue;
+    }
+    ASSERT_GT(n, 0);
+    received += n;
+  }
+  sender.Join();
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, TcpSocketTest,
@@ -2001,6 +2147,42 @@ TEST_P(SimpleTcpSocketTest, SetMaxSeg) {
   // in CLOSE/LISTEN state if user_mss set"). With this change, user_mss is
   // returned if set for unconnected sockets. So allow both.
   EXPECT_THAT(optval, AnyOf(kDefaultMSS, kTCPMaxSeg));
+
+  sockaddr_storage addr =
+      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(GetParam()));
+  socklen_t addrlen = sizeof(addr);
+  const FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(ReserveLocalPort(GetParam(), addr, addrlen));
+  ASSERT_THAT(setsockopt(listener.get(), IPPROTO_TCP, TCP_MAXSEG, &kTCPMaxSeg,
+                         sizeof(kTCPMaxSeg)),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(connect)(s.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  const FileDescriptor accepted =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+
+  for (int fd : {s.get(), accepted.get()}) {
+    SCOPED_TRACE(fd == s.get() ? "active" : "accepted");
+    struct tcp_info info = {};
+    socklen_t len = sizeof(info);
+    ASSERT_THAT(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len),
+                SyscallSucceeds());
+    // The effective send MSS can be smaller than the advertised MSS to
+    // allow for TCP options.
+    EXPECT_GT(info.tcpi_snd_mss, kDefaultMSS);
+    EXPECT_LE(info.tcpi_snd_mss, kTCPMaxSeg);
+
+    // Changing the preference does not renegotiate an established connection.
+    constexpr int kNewMSS = 2048;
+    ASSERT_THAT(
+        setsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &kNewMSS, sizeof(kNewMSS)),
+        SyscallSucceeds());
+    optlen = sizeof(optval);
+    ASSERT_THAT(getsockopt(fd, IPPROTO_TCP, TCP_MAXSEG, &optval, &optlen),
+                SyscallSucceeds());
+    EXPECT_EQ(optval, info.tcpi_snd_mss);
+  }
 }
 
 TEST_P(SimpleTcpSocketTest, SetMaxSegFailsForInvalidMSSValues) {
@@ -2883,6 +3065,79 @@ TEST_P(SimpleTcpSocketTest, SetUnsupportedPMTUDISC) {
   set = IP_PMTUDISC_OMIT;
   EXPECT_THAT(setsockopt(fd, IPPROTO_IP, IP_MTU_DISCOVER, &set, length),
               SyscallSucceeds());
+}
+
+// A receiver that is not reading must queue everything the peer sends within
+// the advertised window, however small the segments are.
+TEST_P(SimpleTcpSocketTest, SmallSegmentsQueuedWhileNotReading) {
+  // Checks netstack's receive queue; hostinet uses the host's.
+  SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;  // Too many syscalls.
+  constexpr absl::string_view kMsg = "+PONG\r\n";
+  constexpr int kMsgLen = kMsg.size();
+  constexpr int kWrites = 3000;
+  constexpr int kTotal = kWrites * kMsgLen;
+  // Large enough to advertise a window for all kTotal bytes, small enough that
+  // kWrites segments overflow it if each is charged its full overhead.
+  constexpr int kRcvBuf = 64 << 10;
+  constexpr absl::Duration kQueueTimeout = absl::Seconds(5);
+
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  sockaddr_storage addr =
+      ASSERT_NO_ERRNO_AND_VALUE(InetLoopbackAddrZeroPort(GetParam()));
+  socklen_t addrlen = sizeof(addr);
+  ASSERT_THAT(bind(listener.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  ASSERT_THAT(listen(listener.get(), 1), SyscallSucceeds());
+  ASSERT_THAT(getsockname(listener.get(), AsSockAddr(&addr), &addrlen),
+              SyscallSucceeds());
+
+  FileDescriptor client =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(GetParam(), SOCK_STREAM, IPPROTO_TCP));
+  ASSERT_THAT(setsockopt(client.get(), SOL_SOCKET, SO_RCVBUF, &kRcvBuf,
+                         sizeof(kRcvBuf)),
+              SyscallSucceeds());
+  ASSERT_THAT(RetryEINTR(connect)(client.get(), AsSockAddr(&addr), addrlen),
+              SyscallSucceeds());
+  FileDescriptor server =
+      ASSERT_NO_ERRNO_AND_VALUE(Accept(listener.get(), nullptr, nullptr));
+  constexpr int kOne = 1;
+  ASSERT_THAT(
+      setsockopt(server.get(), IPPROTO_TCP, TCP_NODELAY, &kOne, sizeof(kOne)),
+      SyscallSucceeds());
+
+  for (int i = 0; i < kWrites; i++) {
+    ASSERT_THAT(RetryEINTR(write)(server.get(), kMsg.data(), kMsgLen),
+                SyscallSucceedsWithValue(kMsgLen));
+  }
+
+  int queued = 0;
+  const absl::Time deadline = absl::Now() + kQueueTimeout;
+  while (absl::Now() < deadline) {
+    ASSERT_THAT(ioctl(client.get(), FIONREAD, &queued), SyscallSucceeds());
+    if (queued == kTotal) {
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(5));
+  }
+  ASSERT_EQ(queued, kTotal);
+
+  std::vector<char> received(kTotal);
+  int received_len = 0;
+  while (received_len < kTotal) {
+    int n;
+    ASSERT_THAT(
+        n = RetryEINTR(read)(client.get(), received.data() + received_len,
+                             kTotal - received_len),
+        SyscallSucceeds());
+    ASSERT_GT(n, 0);
+    received_len += n;
+  }
+  const absl::string_view all(received.data(), kTotal);
+  for (int i = 0; i < kWrites; i++) {
+    ASSERT_EQ(all.substr(i * kMsgLen, kMsgLen), kMsg) << "message " << i;
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(AllInetTests, SimpleTcpSocketTest,

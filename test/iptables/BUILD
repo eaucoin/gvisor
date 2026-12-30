@@ -10,6 +10,7 @@ go_library(
     name = "iptables",
     testonly = 1,
     srcs = [
+        "addrtype.go",
         "conntrack.go",
         "filter_input.go",
         "filter_output.go",
@@ -46,7 +47,6 @@ go_test(
     deps = [
         "//pkg/log",
         "//pkg/test/dockerutil",
-        "//test/netutils",
         "//test/netutils/container",
     ],
 )
@@ -67,7 +67,6 @@ go_test(
     deps = [
         "//pkg/log",
         "//pkg/test/dockerutil",
-        "//test/netutils",
         "//test/netutils/container",
     ],
 )

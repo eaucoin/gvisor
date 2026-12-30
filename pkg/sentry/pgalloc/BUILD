@@ -124,6 +124,23 @@ go_template_instance(
 )
 
 go_template_instance(
+    name = "temp_ref_set",
+    out = "temp_ref_set.go",
+    imports = {
+        "memmap": "gvisor.dev/gvisor/pkg/sentry/memmap",
+    },
+    package = "pgalloc",
+    prefix = "tempRef",
+    template = "//pkg/segment:generic_set",
+    types = {
+        "Key": "uint64",
+        "Range": "memmap.FileRange",
+        "Value": "tempRefInfo",
+        "Functions": "tempRefSetFunctions",
+    },
+)
+
+go_template_instance(
     name = "unfree_set",
     out = "unfree_set.go",
     consts = {
@@ -191,6 +208,7 @@ go_library(
         "pgalloc_unsafe.go",
         "precopy.go",
         "save_restore.go",
+        "temp_ref_set.go",
         "unfree_set.go",
         "unwaste_set.go",
         "workingset.go",
@@ -241,6 +259,8 @@ go_test(
         "load_hold_test.go",
         "load_yield_test.go",
         "loader_test.go",
+        "pagesize_amd64_test.go",
+        "pagesize_arm64_test.go",
         "pgalloc_64k_test.go",
         "pgalloc_test.go",
         "precopy_test.go",
@@ -253,6 +273,7 @@ go_test(
     deps = [
         ":pgalloc_metadata_go_proto",
         "//pkg/context",
+        "//pkg/errors/linuxerr",
         "//pkg/hostarch",
         "//pkg/log",
         "//pkg/memutil",

@@ -17,13 +17,18 @@ package generic_dgram_socket_send_recv_test
 import (
 	"flag"
 	"fmt"
-	"net"
+	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/header"
 	"gvisor.dev/gvisor/test/packetimpact/testbench"
+)
+
+var (
+	ipv4LimitedBroadcast = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+	ipv4AllHosts         = netip.AddrFrom4([4]byte{224, 0, 0, 1})
 )
 
 const (
@@ -40,7 +45,7 @@ func init() {
 	testbench.Initialize(flag.CommandLine)
 }
 
-func expectedEthLayer(t *testing.T, dut testbench.DUT, socketFD int32, sendTo net.IP) testbench.Layer {
+func expectedEthLayer(t *testing.T, dut testbench.DUT, socketFD int32, sendTo netip.Addr) testbench.Layer {
 	t.Helper()
 	dst := func() tcpip.LinkAddress {
 		if isBroadcast(dut, sendTo) {
@@ -51,10 +56,10 @@ func expectedEthLayer(t *testing.T, dut testbench.DUT, socketFD int32, sendTo ne
 			return header.EthernetBroadcastAddress
 		}
 		if sendTo.IsMulticast() {
-			if sendTo4 := sendTo.To4(); sendTo4 != nil {
-				return header.EthernetAddressFromMulticastIPv4Address(tcpip.AddrFrom4Slice(sendTo4))
+			if sendTo.Is4() {
+				return header.EthernetAddressFromMulticastIPv4Address(sendTo)
 			}
-			return header.EthernetAddressFromMulticastIPv6Address(tcpip.AddrFrom16Slice(sendTo.To16()))
+			return header.EthernetAddressFromMulticastIPv6Address(sendTo)
 		}
 		return ""
 	}()
@@ -66,8 +71,8 @@ func expectedEthLayer(t *testing.T, dut testbench.DUT, socketFD int32, sendTo ne
 }
 
 type protocolTest interface {
-	Send(t *testing.T, dut testbench.DUT, bindTo, sendTo net.IP, bindToDevice bool)
-	Receive(t *testing.T, dut testbench.DUT, bindTo, sendTo net.IP, bindToDevice bool)
+	Send(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.Addr, bindToDevice bool)
+	Receive(t *testing.T, dut testbench.DUT, bindTo, sendTo netip.Addr, bindToDevice bool)
 }
 
 func runAllCombinations(t *testing.T, proto protocolTest) {
@@ -75,21 +80,25 @@ func runAllCombinations(t *testing.T, proto protocolTest) {
 	subnetBroadcast := dut.Net.SubnetBroadcast()
 	// Test every combination of bound/unbound, broadcast/multicast/unicast
 	// bound/destination address, and bound/not-bound to device.
-	for _, bindTo := range []net.IP{
-		nil, // Do not bind.
-		net.IPv4zero,
-		net.IPv4bcast,
-		net.IPv4allsys,
-		net.IPv6zero,
+	for _, bindTo := range []netip.Addr{
+		{}, // Do not bind.
+		netip.IPv4Unspecified(),
+		ipv4LimitedBroadcast,
+		ipv4AllHosts,
+		netip.IPv6Unspecified(),
 		subnetBroadcast,
 		dut.Net.RemoteIPv4,
 		dut.Net.RemoteIPv6,
 	} {
-		t.Run(fmt.Sprintf("bindTo=%s", bindTo), func(t *testing.T) {
+		bindName := bindTo.String()
+		if !bindTo.IsValid() {
+			bindName = "<nil>"
+		}
+		t.Run(fmt.Sprintf("bindTo=%s", bindName), func(t *testing.T) {
 			t.Parallel()
-			for _, sendTo := range []net.IP{
-				net.IPv4bcast,
-				net.IPv4allsys,
+			for _, sendTo := range []netip.Addr{
+				ipv4LimitedBroadcast,
+				ipv4AllHosts,
 				subnetBroadcast,
 				dut.Net.LocalIPv4,
 				dut.Net.LocalIPv6,
@@ -113,26 +122,18 @@ func runAllCombinations(t *testing.T, proto protocolTest) {
 	}
 }
 
-func isBroadcast(dut testbench.DUT, ip net.IP) bool {
-	return ip.Equal(net.IPv4bcast) || ip.Equal(dut.Net.SubnetBroadcast())
+func isBroadcast(dut testbench.DUT, ip netip.Addr) bool {
+	return ip == ipv4LimitedBroadcast || ip == dut.Net.SubnetBroadcast()
 }
 
-func isBroadcastOrMulticast(dut testbench.DUT, ip net.IP) bool {
+func isBroadcastOrMulticast(dut testbench.DUT, ip netip.Addr) bool {
 	return isBroadcast(dut, ip) || ip.IsMulticast()
 }
 
-func sameIPVersion(a, b net.IP) bool {
-	return (a.To4() == nil) == (b.To4() == nil)
+func isRemoteAddr(dut testbench.DUT, ip netip.Addr) bool {
+	return ip == dut.Net.RemoteIPv4 || ip == dut.Net.RemoteIPv6
 }
 
-func isRemoteAddr(dut testbench.DUT, ip net.IP) bool {
-	return ip.Equal(dut.Net.RemoteIPv4) || ip.Equal(dut.Net.RemoteIPv6)
-}
-
-func isInTestSubnetV4(dut testbench.DUT, ip net.IP) bool {
-	network := net.IPNet{
-		IP:   dut.Net.LocalIPv4,
-		Mask: net.CIDRMask(dut.Net.IPv4PrefixLength, net.IPv4len*8),
-	}
-	return network.Contains(ip)
+func isInTestSubnetV4(dut testbench.DUT, ip netip.Addr) bool {
+	return netip.PrefixFrom(dut.Net.LocalIPv4, dut.Net.IPv4PrefixLength).Contains(ip)
 }

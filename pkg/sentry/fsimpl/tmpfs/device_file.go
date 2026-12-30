@@ -38,17 +38,32 @@ func (d *dentry) isSelfFilestoreWhiteout() bool {
 	if !strings.HasPrefix(d.name, fsutil.SelfFilestorePrefix) {
 		return false
 	}
-	dev, ok := d.inode.impl.(*deviceFile)
-	if !ok {
-		return false
-	}
-	return d.inode.fs.ovlWhiteout == dev
+	return d.inode.isOvlWhiteout()
+}
+
+// isOvlWhiteout returns true if i is the inode that all overlay whiteouts in
+// its filesystem share.
+//
+// Precondition: fs.mu must be locked for at least reading.
+func (i *inode) isOvlWhiteout() bool {
+	dev, ok := i.impl.(*deviceFile)
+	return ok && i.fs.ovlWhiteout == dev
 }
 
 func isOvlWhiteoutDev(mode linux.FileMode, major, minor uint32) bool {
 	return mode.FileType() == linux.S_IFCHR &&
 		mode.Permissions() == linux.WHITEOUT_MODE &&
 		linux.MakeDeviceID(uint16(major), minor) == linux.WHITEOUT_DEV
+}
+
+// landlockFileType returns i's file type for Landlock checks; see
+// vfs.LandlockFileType.
+func (i *inode) landlockFileType() linux.FileMode {
+	mode := linux.FileMode(i.mode.Load())
+	if dev, ok := i.impl.(*deviceFile); ok {
+		return vfs.LandlockFileType(mode, dev.major, dev.minor)
+	}
+	return mode.FileType()
 }
 
 // newDeviceFileLocked creates a new device file.

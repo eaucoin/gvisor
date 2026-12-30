@@ -24,7 +24,7 @@ import (
 
 func setSysmsgThreadArchVars(precompiledseccomp.Values, uint64) {}
 
-func stubProcessArchRules() []seccomp.RuleSet {
+func archPrograms() []stubProgram {
 	return nil
 }
 

@@ -18,6 +18,7 @@
 #include <poll.h>
 #include <sched.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/types.h>
@@ -474,21 +475,27 @@ MtuRequest GetMtuRequest(const Link& link, uint16_t nlmsg_type, uint32_t mtu) {
 
 TEST_P(NetlinkSetLinkTest, ChangeMTU) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
-  SKIP_IF(!IsRunningOnGvisor());
+
+  const FileDescriptor nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(nsfd.get(), CLONE_NEWNET), SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
   Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
 
   FileDescriptor fd =
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
 
   // Change the MTU.
-  uint16_t nlmsg_type = GetParam();
-  MtuRequest req =
-      GetMtuRequest(loopback_link, nlmsg_type, loopback_link.mtu + 10);
-  EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+  MtuRequest req = GetMtuRequest(loopback_link, GetParam(), 1234);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
 
   // Update the local loopback_link's MTU to the requested value.
-  loopback_link.mtu = req.mtu - ETH_HLEN;
+  loopback_link.mtu = req.mtu;
   // Verify the new MTU.
   struct searchrequest {
     struct nlmsghdr hdr;
@@ -599,6 +606,158 @@ TEST(NetlinkRouteTest, LinkUp) {
   req.ifm.ifi_change = IFF_UP;
   req.ifm.ifi_flags = IFF_UP;
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)));
+}
+
+TEST(NetlinkRouteTest, IPv4MappedPeerHasNoScopeID) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  FileDescriptor netlink =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  sockaddr_in ipv4 = {};
+  ipv4.sin_family = AF_INET;
+  // The first ten bits match fe80::/10 if read as an IPv6 prefix.
+  ASSERT_EQ(inet_pton(AF_INET, "254.128.0.1", &ipv4.sin_addr), 1);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(netlink, lo.index, AF_INET, 24,
+                                   &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  Cleanup remove_addr = Cleanup([&] {
+    EXPECT_NO_ERRNO(LinkDelLocalAddr(netlink, lo.index, AF_INET, 24,
+                                     &ipv4.sin_addr, sizeof(ipv4.sin_addr)));
+  });
+
+  FileDescriptor receiver =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET6, SOCK_DGRAM, 0));
+  const int v6only = 0;
+  ASSERT_THAT(setsockopt(receiver.get(), IPPROTO_IPV6, IPV6_V6ONLY, &v6only,
+                         sizeof(v6only)),
+              SyscallSucceedsWithValue(0));
+  sockaddr_in6 listen_addr = {};
+  listen_addr.sin6_family = AF_INET6;
+  ASSERT_THAT(
+      bind(receiver.get(), AsSockAddr(&listen_addr), sizeof(listen_addr)),
+      SyscallSucceedsWithValue(0));
+  socklen_t len = sizeof(listen_addr);
+  ASSERT_THAT(getsockname(receiver.get(), AsSockAddr(&listen_addr), &len),
+              SyscallSucceedsWithValue(0));
+
+  FileDescriptor sender =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
+  ASSERT_THAT(bind(sender.get(), AsSockAddr(&ipv4), sizeof(ipv4)),
+              SyscallSucceedsWithValue(0));
+  ipv4.sin_port = listen_addr.sin6_port;
+  const char sent = 'a';
+  ASSERT_THAT(sendto(sender.get(), &sent, sizeof(sent), 0, AsSockAddr(&ipv4),
+                     sizeof(ipv4)),
+              SyscallSucceedsWithValue(sizeof(sent)));
+
+  struct pollfd readable = {.fd = receiver.get(), .events = POLLIN};
+  ASSERT_THAT(RetryEINTR(poll)(&readable, 1, 1000),
+              SyscallSucceedsWithValue(1));
+  char received;
+  sockaddr_in6 peer = {};
+  len = sizeof(peer);
+  ASSERT_THAT(recvfrom(receiver.get(), &received, sizeof(received), 0,
+                       AsSockAddr(&peer), &len),
+              SyscallSucceedsWithValue(sizeof(received)));
+  EXPECT_EQ(received, sent);
+  EXPECT_EQ(len, sizeof(peer));
+  EXPECT_EQ(peer.sin6_family, AF_INET6);
+  in6_addr expected;
+  ASSERT_EQ(inet_pton(AF_INET6, "::ffff:254.128.0.1", &expected), 1);
+  EXPECT_EQ(memcmp(&peer.sin6_addr, &expected, sizeof(expected)), 0);
+  EXPECT_EQ(peer.sin6_scope_id, 0);
+}
+
+TEST(NetlinkRouteTest, LinkChangeMulticast) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_SYS_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // Don't do cooperative save/restore because netstack state is not restored.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_EQ(lo.flags & IFF_MULTICAST, 0u);
+
+  struct sockaddr_nl mcast_addr = {};
+  mcast_addr.nl_family = AF_NETLINK;
+  mcast_addr.nl_groups = RTMGRP_LINK;
+  FileDescriptor listener =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &mcast_addr));
+
+  auto expect_multicast_event = [&](bool want_set) {
+    bool notified = false;
+    unsigned int change = 0;
+    struct pollfd pfd = {.fd = listener.get(), .events = POLLIN};
+    ASSERT_THAT(RetryEINTR(poll)(&pfd, 1, 1000), SyscallSucceedsWithValue(1));
+    ASSERT_NO_ERRNO(NetlinkResponse(
+        listener,
+        [&](const struct nlmsghdr* hdr) {
+          if (hdr->nlmsg_type != RTM_NEWLINK) {
+            return;
+          }
+          const struct ifinfomsg* msg =
+              reinterpret_cast<const struct ifinfomsg*>(NLMSG_DATA(hdr));
+          if (msg->ifi_family == AF_UNSPEC && msg->ifi_index == lo.index &&
+              ((msg->ifi_flags & IFF_MULTICAST) != 0) == want_set) {
+            notified = true;
+            change = msg->ifi_change;
+          }
+        },
+        /*expect_nlmsgerr=*/false));
+    EXPECT_TRUE(notified);
+    EXPECT_EQ(change, static_cast<unsigned int>(IFF_MULTICAST));
+  };
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_MULTICAST, IFF_MULTICAST));
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
+  expect_multicast_event(/*want_set=*/true);
+
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_MULTICAST));
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, 0u);
+  expect_multicast_event(/*want_set=*/false);
+
+  // RTM_NEWLINK applies flag changes before IFLA_MASTER. lo cannot be a
+  // master device, so IFLA_MASTER fails with EOPNOTSUPP, but the flag change
+  // stays applied and is still announced.
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  struct request {
+    struct nlmsghdr hdr;
+    struct ifinfomsg ifm;
+    struct rtattr rtattr;
+    uint32_t master;
+  };
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_NEWLINK;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifm.ifi_family = AF_UNSPEC;
+  req.ifm.ifi_index = lo.index;
+  req.ifm.ifi_flags = IFF_MULTICAST;
+  req.ifm.ifi_change = IFF_MULTICAST;
+  req.rtattr.rta_type = IFLA_MASTER;
+  req.rtattr.rta_len = RTA_LENGTH(sizeof(req.master));
+  req.master = lo.index;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EOPNOTSUPP, _));
+
+  lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  EXPECT_EQ(lo.flags & IFF_MULTICAST, IFF_MULTICAST);
+  expect_multicast_event(/*want_set=*/true);
 }
 
 TEST(NetlinkRouteTest, GetLinkByName) {
@@ -1552,6 +1711,30 @@ TEST(NetlinkRouteTest, GetRouteUnsupportedFamily) {
   EXPECT_TRUE(refusalFound);
 }
 
+TEST(NetlinkRouteTest, GetRouteShortRequest) {
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct rtgenmsg rgm;
+  };
+
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETROUTE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST;
+  req.hdr.nlmsg_seq = kSeq;
+
+  req.rgm.rtgen_family = AF_UNSPEC;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EOPNOTSUPP, _));
+
+  req.rgm.rtgen_family = AF_INET;
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, sizeof(req)),
+              PosixErrorIs(EINVAL, _));
+}
+
 // GetRouteRoot tests a RTM_GETROUTE + NLM_F_ROOT request.
 TEST(NetlinkRouteTest, GetRouteRoot) {
   FileDescriptor fd =
@@ -1922,6 +2105,149 @@ TEST_P(NetlinkRouteIpInvariantTest, DeleteRoute) {
   EXPECT_THAT(
       DelUnicastRoute(loopback_link.index, family, prefixlen, dst, dst_len),
       PosixErrorIs(ESRCH, _));
+}
+
+// Route and address dumps for AF_INET or AF_INET6 only return entries of that
+// family.
+TEST_P(NetlinkRouteIpInvariantTest, DumpFiltersFamily) {
+  const int family = GetParam();
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct rtgenmsg rgm;
+  };
+
+  for (uint16_t type : {RTM_GETROUTE, RTM_GETADDR}) {
+    struct request req = {};
+    req.hdr.nlmsg_len = sizeof(req);
+    req.hdr.nlmsg_type = type;
+    req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+    req.hdr.nlmsg_seq = kSeq;
+    req.rgm.rtgen_family = family;
+
+    ASSERT_NO_ERRNO(NetlinkRequestResponse(
+        fd, &req, sizeof(req),
+        [&](const struct nlmsghdr* hdr) {
+          if (hdr->nlmsg_type == RTM_NEWROUTE) {
+            const struct rtmsg* msg =
+                reinterpret_cast<const struct rtmsg*>(NLMSG_DATA(hdr));
+            EXPECT_EQ(msg->rtm_family, family);
+          } else if (hdr->nlmsg_type == RTM_NEWADDR) {
+            const struct ifaddrmsg* msg =
+                reinterpret_cast<const struct ifaddrmsg*>(NLMSG_DATA(hdr));
+            EXPECT_EQ(msg->ifa_family, family);
+          }
+        },
+        false));
+  }
+}
+
+// Main-table routes are dumped in Linux FIB order: IPv4 by ascending
+// destination with longer prefixes first on ties, IPv6 with every route before
+// the routes containing it.
+TEST_P(NetlinkRouteIpInvariantTest, GetRouteDumpOrder) {
+  const int family = GetParam();
+  const int addr_len = family == AF_INET ? 4 : 16;
+  // Routes are not savable.
+  DisableSave ds;
+
+  std::vector<Cleanup> route_cleanups;
+  if (IsRunningOnGvisor() &&
+      ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN))) {
+    // Add routes that netstack's longest-prefix-first order would misorder.
+    std::vector<std::pair<std::string, int>> routes;
+    if (family == AF_INET) {
+      routes = {
+          {"203.0.113.0", 25}, {"203.0.113.0", 24}, {"203.0.113.128", 25}};
+    } else {
+      routes = {{"2001:db8:fe00::", 40},
+                {"2001:db8:fe00::", 48},
+                {"2001:db8:ff00::", 48}};
+    }
+    Link loopback_link = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+    for (const auto& route : routes) {
+      int index = loopback_link.index;
+      int prefixlen = route.second;
+      struct in6_addr dst = {};
+      ASSERT_EQ(inet_pton(family, route.first.c_str(), &dst), 1);
+      ASSERT_NO_ERRNO(
+          AddUnicastRoute(index, family, prefixlen, &dst, addr_len));
+      route_cleanups.emplace_back([=] {
+        EXPECT_NO_ERRNO(
+            DelUnicastRoute(index, family, prefixlen, &dst, addr_len));
+      });
+    }
+  }
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+
+  struct request {
+    struct nlmsghdr hdr;
+    struct rtmsg rtm;
+  };
+
+  struct request req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETROUTE;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.hdr.nlmsg_seq = kSeq;
+  req.rtm.rtm_family = family;
+
+  struct DumpedRoute {
+    std::vector<uint8_t> dst;
+    int len;
+  };
+  std::vector<DumpedRoute> dumped;
+  ASSERT_NO_ERRNO(NetlinkRequestResponse(
+      fd, &req, sizeof(req),
+      [&](const struct nlmsghdr* hdr) {
+        if (hdr->nlmsg_type != RTM_NEWROUTE) {
+          return;
+        }
+        const struct rtmsg* msg =
+            reinterpret_cast<const struct rtmsg*>(NLMSG_DATA(hdr));
+        // hostinet reports the host's local table routes, which are not
+        // unicast, in the main table.
+        if (msg->rtm_family != family || msg->rtm_table != RT_TABLE_MAIN ||
+            msg->rtm_type != RTN_UNICAST) {
+          return;
+        }
+        DumpedRoute rt = {std::vector<uint8_t>(addr_len), msg->rtm_dst_len};
+        int len = RTM_PAYLOAD(hdr);
+        for (struct rtattr* attr = RTM_RTA(msg); RTA_OK(attr, len);
+             attr = RTA_NEXT(attr, len)) {
+          if (attr->rta_type == RTA_DST &&
+              RTA_PAYLOAD(attr) == static_cast<size_t>(addr_len)) {
+            memcpy(rt.dst.data(), RTA_DATA(attr), addr_len);
+          }
+        }
+        dumped.push_back(rt);
+      },
+      false));
+
+  auto compare = [family](const DumpedRoute& a, const DumpedRoute& b) {
+    int bits = family == AF_INET ? 32 : std::min(a.len, b.len);
+    for (int i = 0; i < bits; i++) {
+      int abit = (a.dst[i / 8] >> (7 - i % 8)) & 1;
+      int bbit = (b.dst[i / 8] >> (7 - i % 8)) & 1;
+      if (abit != bbit) {
+        return abit - bbit;
+      }
+    }
+    return b.len - a.len;
+  };
+  auto format = [family](const DumpedRoute& rt) {
+    char addr[INET6_ADDRSTRLEN] = {};
+    inet_ntop(family, rt.dst.data(), addr, sizeof(addr));
+    return absl::StrFormat("%s/%d", addr, rt.len);
+  };
+  for (size_t i = 1; i < dumped.size(); i++) {
+    EXPECT_LE(compare(dumped[i - 1], dumped[i]), 0)
+        << format(dumped[i - 1]) << " dumped before " << format(dumped[i]);
+  }
 }
 
 TEST_P(NetlinkRouteIpInvariantTest, AddAndRemoveRoute) {
@@ -3430,7 +3756,10 @@ struct VethRequest {
 
 struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
                                   const char* ifname_second,
-                                  int peer_netns_fd = -1) {
+                                  int peer_netns_fd = -1,
+                                  int peer_attr_type = IFLA_UNSPEC,
+                                  const void* peer_attr = nullptr,
+                                  int peer_attr_len = 0) {
   struct VethRequest req = {};
   req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(struct ifinfomsg));
   req.hdr.nlmsg_type = RTM_NEWLINK;
@@ -3462,6 +3791,10 @@ struct VethRequest GetVethRequest(uint32_t seq, const char* ifname_first,
         if (peer_netns_fd >= 0) {
           addattr(&req.hdr, sizeof(req), IFLA_NET_NS_FD, &peer_netns_fd,
                   sizeof(peer_netns_fd));
+        }
+        if (peer_attr_type != IFLA_UNSPEC) {
+          addattr(&req.hdr, sizeof(req), peer_attr_type, peer_attr,
+                  peer_attr_len);
         }
       }
       peer_data->rta_len = (uint64_t)NLMSG_TAIL(&req.hdr) - (uint64_t)peer_data;
@@ -3606,6 +3939,33 @@ TEST(NetlinkRouteTest, VethAdd) {
       ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
   VethRequest req = GetVethRequest(kSeq, "veth1", "veth2");
   EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  // Container runtimes send these attributes for the peer. The link info of the
+  // peer is ignored.
+  const struct {
+    struct rtattr hdr;
+    char kind[8];
+  } link_info = {{RTA_LENGTH(sizeof("veth")), IFLA_INFO_KIND}, "veth"};
+  const uint32_t mtu = 1400;
+  const uint32_t txqlen = 1000;
+  const uint8_t address[ETH_ALEN] = {2, 0, 0, 0, 0, 1};
+  const struct {
+    int type;
+    const void* data;
+    int len;
+  } peer_attrs[] = {
+      {IFLA_LINKINFO, &link_info, sizeof(link_info)},
+      {IFLA_MTU, &mtu, sizeof(mtu)},
+      {IFLA_TXQLEN, &txqlen, sizeof(txqlen)},
+      {IFLA_ADDRESS, address, sizeof(address)},
+  };
+  uint32_t seq = kSeq;
+  for (const auto& attr : peer_attrs) {
+    req = GetVethRequest(++seq, "", "", /*peer_netns_fd=*/-1, attr.type,
+                         attr.data, attr.len);
+    EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, seq, &req, req.hdr.nlmsg_len))
+        << "peer attribute " << attr.type;
+  }
 }
 
 TEST(NetlinkRouteTest, DeleteRouteRemovesFirstMatchOnly) {
@@ -3837,6 +4197,32 @@ TEST(NetlinkRouteTest, VethAddRefusedPeerNetnsLeavesNothing) {
       IsPosixErrorOkAndHolds(0));
 }
 
+TEST(NetlinkRouteTest, VethAddRejectsUnsupportedPeerAttr) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // gVisor implements IFLA_NET_NS_PID at neither position.
+  SKIP_IF(!IsRunningOnGvisor());
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const pid_t pid = getpid();
+  VethRequest req = GetVethRequest(kSeq, "veth1", "veth2", /*peer_netns_fd=*/-1,
+                                   IFLA_NET_NS_PID, &pid, sizeof(pid));
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(ENOTSUP, _));
+
+  EXPECT_EQ(if_nametoindex("veth1"), 0);
+  EXPECT_EQ(if_nametoindex("veth2"), 0);
+}
+
 TEST(NetlinkRouteTest, VethAddUnnamed) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
@@ -3904,9 +4290,93 @@ TEST(NetlinkRouteTest, VethAddUnnamedPeer) {
   EXPECT_EQ(link_kinds["veth0"], "veth");
 }
 
+// Returns whether a socket can bind to addr. Linux allows that only once addr
+// is assigned and has completed duplicate address detection.
+PosixErrorOr<bool> Bindable(const struct sockaddr_in6& addr) {
+  ASSIGN_OR_RETURN_ERRNO(FileDescriptor s, Socket(AF_INET6, SOCK_DGRAM, 0));
+  if (bind(s.get(), AsSockAddr(&addr), sizeof(addr)) == 0) {
+    return true;
+  }
+  if (errno == EADDRNOTAVAIL) {
+    return false;
+  }
+  return PosixError(errno, "bind");
+}
+
+// Waits until a socket can bind to addr. On Linux, duplicate address detection
+// takes a few seconds. gVisor does not run it.
+PosixError WaitBindable(const struct sockaddr_in6& addr) {
+  for (int i = 0; i < 100; ++i) {
+    ASSIGN_OR_RETURN_ERRNO(bool bindable, Bindable(addr));
+    if (bindable) {
+      return NoError();
+    }
+    absl::SleepFor(absl::Milliseconds(100));
+  }
+  return PosixError(ETIMEDOUT, "address did not become bindable");
+}
+
+// Like Linux, bringing a veth interface up assigns it an EUI-64 IPv6 link-local
+// address, and bringing it down removes the address.
+TEST(NetlinkRouteTest, VethLinkLocalAddrOnUpDown) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  // Linux derives veth1's link-local address, fe80::ff:fe00:1, from this MAC
+  // address.
+  constexpr uint8_t kMac[ETH_ALEN] = {0x02, 0, 0, 0, 0, 0x01};
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  VethRequest req = GetVethRequest(kSeq, "veth1", "veth2");
+  addattr(&req.hdr, sizeof(req), IFLA_ADDRESS, kMac, sizeof(kMac));
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  const int veth1 = if_nametoindex("veth1");
+  ASSERT_NE(veth1, 0);
+  const int veth2 = if_nametoindex("veth2");
+  ASSERT_NE(veth2, 0);
+
+  struct sockaddr_in6 addr = {};
+  addr.sin6_family = AF_INET6;
+  addr.sin6_scope_id = veth1;
+  ASSERT_EQ(inet_pton(AF_INET6, "fe80::ff:fe00:1", &addr.sin6_addr), 1);
+
+  // Linux creates veth interfaces down, but gVisor creates them up. Take veth1
+  // down so it starts down on both.
+  // TODO(gvisor.dev/issue/16069): Remove this once gVisor creates veth
+  // interfaces down.
+  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, 0, IFF_UP));
+  // Linux configures veth1 only once it has a carrier, which needs veth2 up.
+  ASSERT_NO_ERRNO(LinkChangeFlags(veth2, IFF_UP, IFF_UP));
+
+  // Bringing veth1 up assigns the address.
+  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, IFF_UP, IFF_UP));
+  ASSERT_NO_ERRNO(WaitBindable(addr));
+
+  // Taking it down removes the address.
+  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, 0, IFF_UP));
+  EXPECT_THAT(Bindable(addr), IsPosixErrorOkAndHolds(false));
+
+  // Bringing it back up assigns the address again.
+  ASSERT_NO_ERRNO(LinkChangeFlags(veth1, IFF_UP, IFF_UP));
+  EXPECT_NO_ERRNO(WaitBindable(addr));
+}
+
 TEST(NetlinkRouteTest, BridgeAddUnnamed) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
+  // Netstack state is not restored across save/restore.
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
 
   const FileDescriptor curr_nsfd =
       ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
@@ -3924,18 +4394,24 @@ TEST(NetlinkRouteTest, BridgeAddUnnamed) {
   SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
   ASSERT_NO_ERRNO(err);
 
-  std::vector<Link> links = ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd));
-  std::map<std::string, std::string> link_kinds;
-  for (const Link& link : links) {
+  for (const Link& link : ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd))) {
     EXPECT_NE(link.name, "");
-    link_kinds[link.name] = link.kind;
   }
-  EXPECT_EQ(link_kinds["bridge0"], "bridge");
+  const Link bridge = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName("bridge0"));
+  EXPECT_EQ(bridge.kind, "bridge");
+  EXPECT_EQ(bridge.mtu, 1500);
+
+  MtuRequest mtu_req = GetMtuRequest(bridge, RTM_SETLINK, 1460);
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, kSeq, &mtu_req, sizeof(mtu_req)));
+  const Link updated = ASSERT_NO_ERRNO_AND_VALUE(GetLinkByName("bridge0"));
+  EXPECT_EQ(updated.mtu, 1460);
 }
 
 TEST(NetlinkRouteTest, LinkInfoKind) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
+  const DisableSave ds;
 
   const FileDescriptor curr_nsfd =
       ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
@@ -3958,16 +4434,27 @@ TEST(NetlinkRouteTest, LinkInfoKind) {
   SKIP_IF(!IsRunningOnGvisor() && err.errno_value() == EOPNOTSUPP);
   ASSERT_NO_ERRNO(err);
 
+  FileDescriptor sock =
+      ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_DGRAM, 0));
   std::vector<Link> links = ASSERT_NO_ERRNO_AND_VALUE(DumpLinks(fd));
-  std::map<std::string, std::string> link_kinds;
-  for (const Link& link : links) {
-    link_kinds[link.name] = link.kind;
-  }
+  for (const auto& [name, kind] :
+       {std::pair{"veth1", "veth"}, std::pair{"veth2", "veth"},
+        std::pair{"br0", "bridge"}, std::pair{"lo", ""}}) {
+    SCOPED_TRACE(name);
+    auto link = std::find_if(
+        links.begin(), links.end(),
+        [name = name](const Link& link) { return link.name == name; });
+    ASSERT_NE(link, links.end());
+    EXPECT_EQ(link->kind, kind);
 
-  EXPECT_EQ(link_kinds["veth1"], "veth");
-  EXPECT_EQ(link_kinds["veth2"], "veth");
-  EXPECT_EQ(link_kinds["br0"], "bridge");
-  EXPECT_EQ(link_kinds["lo"], "");
+    // Both the netlink dump and SIOCGIFFLAGS report multicast support.
+    const unsigned int multicast = link->name == "lo" ? 0 : IFF_MULTICAST;
+    EXPECT_EQ(link->flags & IFF_MULTICAST, multicast);
+    struct ifreq ifr = {};
+    strncpy(ifr.ifr_name, name, IFNAMSIZ);
+    ASSERT_THAT(ioctl(sock.get(), SIOCGIFFLAGS, &ifr), SyscallSucceeds());
+    EXPECT_EQ(ifr.ifr_flags & IFF_MULTICAST, multicast);
+  }
 }
 
 struct RouteRequest {
@@ -4051,6 +4538,8 @@ TEST(NetlinkRouteTest, NewRouteGatewayNotOnLink) {
 TEST(NetlinkRouteTest, NewRouteGatewayOnLink) {
   SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
   SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
 
   const FileDescriptor curr_nsfd =
       ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
@@ -4902,6 +5391,381 @@ TEST_P(NetlinkRouteIpInvariantTest, AddressMulticastGroup) {
   }
 }
 
+struct AddrRequest {
+  struct nlmsghdr hdr;
+  struct ifaddrmsg ifa;
+  char buf[256];
+};
+
+// Returns an RTM_NEWADDR request for interface index with no attributes.
+AddrRequest NewAddrRequest(int family, int prefixlen, int index) {
+  AddrRequest req = {};
+  req.hdr.nlmsg_len = NLMSG_LENGTH(sizeof(req.ifa));
+  req.hdr.nlmsg_type = RTM_NEWADDR;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifa.ifa_family = family;
+  req.ifa.ifa_prefixlen = prefixlen;
+  req.ifa.ifa_flags = IFA_F_NODAD;
+  req.ifa.ifa_index = index;
+  return req;
+}
+
+// Returns copies of the messages of an RTM_GETADDR dump for family.
+PosixErrorOr<std::vector<std::vector<char>>> DumpAddrs(const FileDescriptor& fd,
+                                                       int family) {
+  struct {
+    struct nlmsghdr hdr;
+    struct ifaddrmsg ifa;
+  } req = {};
+  req.hdr.nlmsg_len = sizeof(req);
+  req.hdr.nlmsg_type = RTM_GETADDR;
+  req.hdr.nlmsg_flags = NLM_F_REQUEST | NLM_F_DUMP;
+  req.hdr.nlmsg_seq = kSeq;
+  req.ifa.ifa_family = family;
+  std::vector<std::vector<char>> msgs;
+  RETURN_IF_ERRNO(NetlinkRequestResponse(
+      fd, &req, sizeof(req),
+      [&](const struct nlmsghdr* hdr) {
+        const char* p = reinterpret_cast<const char*>(hdr);
+        msgs.emplace_back(p, p + hdr->nlmsg_len);
+      },
+      /*expect_nlmsgerr=*/false));
+  return msgs;
+}
+
+// Returns whether the RTM_GETADDR dump has the local address addr/prefixlen
+// on interface index. The local address is in IFA_LOCAL, or in IFA_ADDRESS
+// when the message has no IFA_LOCAL.
+PosixErrorOr<bool> HasAddr(const FileDescriptor& fd, int family, int index,
+                           int prefixlen, const std::string& addr) {
+  ASSIGN_OR_RETURN_ERRNO(auto msgs, DumpAddrs(fd, family));
+  for (const auto& m : msgs) {
+    const struct nlmsghdr* hdr =
+        reinterpret_cast<const struct nlmsghdr*>(m.data());
+    if (hdr->nlmsg_type != RTM_NEWADDR ||
+        hdr->nlmsg_len < NLMSG_LENGTH(sizeof(struct ifaddrmsg))) {
+      continue;
+    }
+    const struct ifaddrmsg* ifa =
+        reinterpret_cast<const struct ifaddrmsg*>(NLMSG_DATA(hdr));
+    if (ifa->ifa_family != family || ifa->ifa_prefixlen != prefixlen ||
+        static_cast<int>(ifa->ifa_index) != index) {
+      continue;
+    }
+    const struct rtattr* local =
+        FindAttr(IFA_RTA(ifa), IFA_PAYLOAD(hdr), IFA_LOCAL);
+    if (local == nullptr) {
+      local = FindAttr(IFA_RTA(ifa), IFA_PAYLOAD(hdr), IFA_ADDRESS);
+    }
+    if (AttrEquals(local, addr)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns a Cleanup that removes addr/prefixlen from interface index if it is
+// there.
+Cleanup ScopedAddrRemoval(FileDescriptor& fd, int family, int index,
+                          int prefixlen, const std::string& addr) {
+  return Cleanup([&fd, family, index, prefixlen, addr] {
+    LinkDelLocalAddr(fd, index, family, prefixlen, addr.data(), addr.size())
+        .IgnoreError();
+  });
+}
+
+// Returns addr in network byte order.
+std::string AddrBytes(int family, const char* addr) {
+  std::string b(family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr), '\0');
+  TEST_CHECK(inet_pton(family, addr, b.data()) == 1);
+  return b;
+}
+
+// An RTM_NEWADDR request with an IFA_UNSPEC attribute and an IFA_LABEL that
+// names the interface adds the address.
+TEST_P(NetlinkRouteIpInvariantTest, NewAddrUnspecAndLabel) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const int prefixlen = family == AF_INET ? 24 : 64;
+  const std::string addr =
+      AddrBytes(family, family == AF_INET ? "192.0.2.1" : "2001:db8:1::1");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  AddrRequest req = NewAddrRequest(family, prefixlen, lo.index);
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
+  addattr(&req.hdr, sizeof(req), IFA_ADDRESS, addr.data(), addr.size());
+  // IFA_UNSPEC is ignored, whatever its payload.
+  addattr(&req.hdr, sizeof(req), IFA_UNSPEC, "lo", 3);
+  addattr(&req.hdr, sizeof(req), IFA_LABEL, lo.name.c_str(),
+          lo.name.size() + 1);
+  Cleanup cleanup = ScopedAddrRemoval(fd, family, lo.index, prefixlen, addr);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, family, lo.index, prefixlen, addr)));
+}
+
+// A message from an RTM_GETADDR dump can be sent back as an RTM_NEWADDR
+// request. Before it is sent back, IFA_LABEL and IFA_CACHEINFO change to
+// IFA_UNSPEC and NLM_F_CREATE is added to its flags. The request adds the
+// address again.
+TEST_P(NetlinkRouteIpInvariantTest, NewAddrFromDumpMessage) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const int prefixlen = family == AF_INET ? 24 : 64;
+  const std::string addr =
+      AddrBytes(family, family == AF_INET ? "192.0.2.2" : "2001:db8:1::2");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  Cleanup cleanup = ScopedAddrRemoval(fd, family, lo.index, prefixlen, addr);
+  ASSERT_NO_ERRNO(LinkAddLocalAddr(fd, lo.index, family, prefixlen, addr.data(),
+                                   addr.size()));
+  auto msgs = ASSERT_NO_ERRNO_AND_VALUE(DumpAddrs(fd, family));
+  const struct nlmsghdr* dumped =
+      FindAddrMessage(msgs, RTM_NEWADDR, family, lo.index, prefixlen, addr);
+  ASSERT_NE(dumped, nullptr);
+  AddrRequest req = {};
+  ASSERT_LE(dumped->nlmsg_len, sizeof(req));
+  memcpy(&req, dumped, dumped->nlmsg_len);
+  ASSERT_NO_ERRNO(LinkDelLocalAddr(fd, lo.index, family, prefixlen, addr.data(),
+                                   addr.size()));
+
+  int len = IFA_PAYLOAD(&req.hdr);
+  for (struct rtattr* rta = IFA_RTA(&req.ifa); RTA_OK(rta, len);
+       rta = RTA_NEXT(rta, len)) {
+    if (rta->rta_type == IFA_LABEL || rta->rta_type == IFA_CACHEINFO) {
+      rta->rta_type = IFA_UNSPEC;
+    }
+  }
+  req.ifa.ifa_flags |= IFA_F_NODAD;
+  req.hdr.nlmsg_flags = (req.hdr.nlmsg_flags & ~NLM_F_DUMP_FILTERED) |
+                        NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE;
+  req.hdr.nlmsg_seq = kSeq + 1;
+  ASSERT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, kSeq + 1, &req, req.hdr.nlmsg_len));
+
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, family, lo.index, prefixlen, addr)));
+}
+
+// An RTM_NEWADDR request with no address attribute fails with EINVAL. A
+// request with IFA_ADDRESS and no IFA_LOCAL adds the address for IPv6, and
+// fails with EINVAL for IPv4.
+TEST_P(NetlinkRouteIpInvariantTest, NewAddrWithoutLocal) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const int prefixlen = family == AF_INET ? 24 : 64;
+  const std::string addr =
+      AddrBytes(family, family == AF_INET ? "192.0.2.3" : "2001:db8:1::3");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  AddrRequest req = NewAddrRequest(family, prefixlen, lo.index);
+  EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+              PosixErrorIs(EINVAL, _));
+
+  addattr(&req.hdr, sizeof(req), IFA_ADDRESS, addr.data(), addr.size());
+  Cleanup cleanup = ScopedAddrRemoval(fd, family, lo.index, prefixlen, addr);
+  if (family == AF_INET) {
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+                PosixErrorIs(EINVAL, _));
+    EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+        HasAddr(fd, family, lo.index, prefixlen, addr)));
+    return;
+  }
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, family, lo.index, prefixlen, addr)));
+}
+
+// An IPv4 label attribute that is empty, or that has IFNAMSIZ or more bytes
+// when one terminating NUL is not counted, fails with ERANGE, and the request
+// adds no address. An IPv6 request ignores IFA_LABEL.
+TEST(NetlinkRouteTest, NewAddrLabelLength) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const std::string addr = AddrBytes(AF_INET, "192.0.2.4");
+  const std::string addr_v6 = AddrBytes(AF_INET6, "2001:db8:1::7");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  Cleanup remove = ScopedAddrRemoval(fd, AF_INET, lo.index, 24, addr);
+  Cleanup remove_v6 = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, addr_v6);
+
+  // The interface name padded with NULs to IFNAMSIZ bytes fits: only one
+  // terminating NUL is not counted. One more NUL makes it too long.
+  const std::string padded =
+      lo.name + std::string(IFNAMSIZ - lo.name.size(), '\0');
+  const std::string too_long = padded + '\0';
+  for (const std::string& label : {std::string(), too_long}) {
+    SCOPED_TRACE(label.empty() ? "empty" : "too long");
+    AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
+    addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
+    addattr(&req.hdr, sizeof(req), IFA_LABEL, label.data(), label.size());
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+                PosixErrorIs(ERANGE, _));
+    EXPECT_FALSE(
+        ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+  }
+
+  AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
+  addattr(&req.hdr, sizeof(req), IFA_LABEL, padded.data(), padded.size());
+  EXPECT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+
+  AddrRequest req_v6 = NewAddrRequest(AF_INET6, 64, lo.index);
+  addattr(&req_v6.hdr, sizeof(req_v6), IFA_LOCAL, addr_v6.data(),
+          addr_v6.size());
+  addattr(&req_v6.hdr, sizeof(req_v6), IFA_LABEL, too_long.data(),
+          too_long.size());
+  EXPECT_NO_ERRNO(
+      NetlinkRequestAckOrError(fd, kSeq, &req_v6, req_v6.hdr.nlmsg_len));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, addr_v6)));
+}
+
+// An IPv4 label that is not the interface name adds the address on Linux.
+// gVisor keeps no label for each address, so it fails with EOPNOTSUPP and adds
+// nothing.
+TEST(NetlinkRouteTest, NewAddrOtherLabel) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const std::string addr = AddrBytes(AF_INET, "192.0.2.7");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  Cleanup cleanup = ScopedAddrRemoval(fd, AF_INET, lo.index, 24, addr);
+
+  const std::string label = lo.name + ":1";
+  AddrRequest req = NewAddrRequest(AF_INET, 24, lo.index);
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, addr.data(), addr.size());
+  addattr(&req.hdr, sizeof(req), IFA_LABEL, label.c_str(), label.size() + 1);
+  if (IsRunningOnGvisor()) {
+    EXPECT_THAT(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len),
+                PosixErrorIs(EOPNOTSUPP, _));
+    EXPECT_FALSE(
+        ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+    return;
+  }
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+  EXPECT_TRUE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET, lo.index, 24, addr)));
+}
+
+// An IPv6 request with an empty IFA_LOCAL fails, and does not use IFA_ADDRESS
+// instead.
+TEST(NetlinkRouteTest, NewAddrIPv6EmptyLocal) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const std::string addr = AddrBytes(AF_INET6, "2001:db8:1::8");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  Cleanup cleanup = ScopedAddrRemoval(fd, AF_INET6, lo.index, 64, addr);
+
+  AddrRequest req = NewAddrRequest(AF_INET6, 64, lo.index);
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, nullptr, 0);
+  addattr(&req.hdr, sizeof(req), IFA_ADDRESS, addr.data(), addr.size());
+  // Linux fails with ERANGE, gVisor with EINVAL.
+  EXPECT_FALSE(
+      NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len).ok());
+  EXPECT_FALSE(
+      ASSERT_NO_ERRNO_AND_VALUE(HasAddr(fd, AF_INET6, lo.index, 64, addr)));
+}
+
+// When IFA_LOCAL and IFA_ADDRESS differ, the request adds the IFA_LOCAL
+// address, whatever the order of the attributes.
+TEST_P(NetlinkRouteIpInvariantTest, NewAddrLocalAndPeer) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const int prefixlen = family == AF_INET ? 24 : 64;
+  const std::string local =
+      AddrBytes(family, family == AF_INET ? "192.0.2.8" : "2001:db8:1::b");
+  const std::string peer =
+      AddrBytes(family, family == AF_INET ? "192.0.2.9" : "2001:db8:1::c");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  for (bool local_first : {true, false}) {
+    SCOPED_TRACE(local_first ? "IFA_LOCAL first" : "IFA_ADDRESS first");
+    Cleanup remove_local =
+        ScopedAddrRemoval(fd, family, lo.index, prefixlen, local);
+    Cleanup remove_peer =
+        ScopedAddrRemoval(fd, family, lo.index, prefixlen, peer);
+    AddrRequest req = NewAddrRequest(family, prefixlen, lo.index);
+    for (int type : local_first ? std::vector<int>{IFA_LOCAL, IFA_ADDRESS}
+                                : std::vector<int>{IFA_ADDRESS, IFA_LOCAL}) {
+      const std::string& a = type == IFA_LOCAL ? local : peer;
+      addattr(&req.hdr, sizeof(req), type, a.data(), a.size());
+    }
+    ASSERT_NO_ERRNO(
+        NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+    EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+        HasAddr(fd, family, lo.index, prefixlen, local)));
+    EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+        HasAddr(fd, family, lo.index, prefixlen, peer)));
+  }
+}
+
+// An RTM_NEWADDR request with two IFA_LOCAL attributes adds only the address
+// in the last one.
+TEST_P(NetlinkRouteIpInvariantTest, NewAddrTwoLocals) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  // Netstack state is not restored.
+  const DisableSave ds;
+
+  const int family = GetParam();
+  const int prefixlen = family == AF_INET ? 24 : 64;
+  const std::string first =
+      AddrBytes(family, family == AF_INET ? "192.0.2.5" : "2001:db8:1::5");
+  const std::string last =
+      AddrBytes(family, family == AF_INET ? "192.0.2.6" : "2001:db8:1::6");
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE));
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+
+  AddrRequest req = NewAddrRequest(family, prefixlen, lo.index);
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, first.data(), first.size());
+  addattr(&req.hdr, sizeof(req), IFA_LOCAL, last.data(), last.size());
+  Cleanup remove_first =
+      ScopedAddrRemoval(fd, family, lo.index, prefixlen, first);
+  Cleanup remove_last =
+      ScopedAddrRemoval(fd, family, lo.index, prefixlen, last);
+  ASSERT_NO_ERRNO(NetlinkRequestAckOrError(fd, kSeq, &req, req.hdr.nlmsg_len));
+
+  EXPECT_TRUE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, family, lo.index, prefixlen, last)));
+  EXPECT_FALSE(ASSERT_NO_ERRNO_AND_VALUE(
+      HasAddr(fd, family, lo.index, prefixlen, first)));
+}
+
 // The prefix route that adding or removing an address implies is announced to
 // the route group with port ID 0 and sequence number 0, since the kernel adds
 // and removes it (fib_magic, addrconf_prefix_route) rather than the request.
@@ -5032,6 +5896,54 @@ TEST_P(NetlinkRouteIpInvariantTest, RouteMulticastGroup) {
   for (const FileDescriptor* fd : obs.NotJoined()) {
     EXPECT_THAT(DrainNetlinkMessages(*fd), IsEmpty());
   }
+}
+
+// Like Linux's addrconf_ifdown, taking an interface down announces the IPv6
+// routes and addresses that it removes. The kernel removes them rather than
+// the request, so the notifications carry port ID 0 and sequence number 0.
+TEST(NetlinkRouteTest, LinkDownIPv6MulticastGroups) {
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(HaveCapability(CAP_NET_ADMIN)));
+  SKIP_IF(IsRunningWithHostinet());
+  // TODO(gvisor.dev/issue/4595): enable cooperative save tests.
+  const DisableSave ds;
+
+  const FileDescriptor curr_nsfd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open("/proc/thread-self/ns/net", O_RDONLY));
+  Cleanup restore_netns = Cleanup([&] {
+    ASSERT_THAT(setns(curr_nsfd.get(), CLONE_NEWNET),
+                SyscallSucceedsWithValue(0));
+  });
+  ASSERT_THAT(unshare(CLONE_NEWNET), SyscallSucceedsWithValue(0));
+
+  // Bringing the loopback interface up assigns ::1/128 and adds its route.
+  const Link lo = ASSERT_NO_ERRNO_AND_VALUE(LoopbackLink());
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, IFF_UP, IFF_UP));
+
+  struct sockaddr_nl sa = {};
+  sa.nl_family = AF_NETLINK;
+  sa.nl_groups = RTMGRP_IPV6_IFADDR | RTMGRP_IPV6_ROUTE;
+  FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(NetlinkBoundSocket(NETLINK_ROUTE, &sa));
+
+  // keep_addr_on_down is off in a new network namespace, so taking the
+  // interface down removes ::1/128 and flushes its route.
+  ASSERT_NO_ERRNO(LinkChangeFlags(lo.index, 0, IFF_UP));
+
+  const std::string loopback(reinterpret_cast<const char*>(&in6addr_loopback),
+                             sizeof(in6addr_loopback));
+  auto msgs = DrainNetlinkMessages(fd);
+
+  const struct nlmsghdr* route = FindRouteMessage(
+      msgs, RTM_DELROUTE, AF_INET6, lo.index, /*prefixlen=*/128, loopback);
+  ASSERT_NE(route, nullptr) << "no RTM_DELROUTE for ::1/128";
+  EXPECT_EQ(route->nlmsg_pid, 0u);
+  EXPECT_EQ(route->nlmsg_seq, 0u);
+
+  const struct nlmsghdr* addr = FindAddrMessage(
+      msgs, RTM_DELADDR, AF_INET6, lo.index, /*prefixlen=*/128, loopback);
+  ASSERT_NE(addr, nullptr) << "no RTM_DELADDR for ::1/128";
+  EXPECT_EQ(addr->nlmsg_pid, 0u);
+  EXPECT_EQ(addr->nlmsg_seq, 0u);
 }
 
 // Creates a veth pair in the current network namespace, brings both ends up,

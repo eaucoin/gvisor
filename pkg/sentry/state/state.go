@@ -127,7 +127,7 @@ type SaveOpts struct {
 	// running, and the save's wait in the pause, before it writes the
 	// kernel's state or any memory but what pre-copy rounds wrote. The
 	// sandbox then runs on, whether or not Resume is set. See also
-	// control.SaveWithOpts.
+	// control.Save.
 	LoadWaitDeadline time.Time
 
 	// If Summary is not nil, the save records in it how long its parts took
@@ -143,7 +143,7 @@ type SaveOpts struct {
 
 	// If TestOnlySkipRunningLoadWait is true, a save with a load wait does
 	// not wait for the pages still loading before the save/restore binary
-	// runs (control.SaveWithOpts), so that tests reach its waits in
+	// runs (control.Save), so that tests reach its waits in
 	// the binary and in the pause.
 	TestOnlySkipRunningLoadWait bool
 

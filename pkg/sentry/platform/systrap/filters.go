@@ -131,7 +131,7 @@ func (systrapSeccomp) baseSyscallFilters(vars precompiledseccomp.Values) seccomp
 				seccomp.EqualTo(unix.PTRACE_SETOPTIONS),
 				seccomp.AnyValue{},
 				seccomp.EqualTo(0),
-				seccomp.EqualTo(unix.PTRACE_O_TRACESYSGOOD | unix.PTRACE_O_TRACEEXIT | unix.PTRACE_O_EXITKILL),
+				seccomp.EqualTo(unix.PTRACE_O_TRACESYSGOOD | unix.PTRACE_O_TRACEEXIT | unix.PTRACE_O_EXITKILL | unix.PTRACE_O_TRACEFORK),
 			},
 			seccomp.PerArg{
 				seccomp.EqualTo(unix.PTRACE_SETREGSET),

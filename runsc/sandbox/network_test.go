@@ -17,18 +17,43 @@ package sandbox
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 
 	"github.com/vishvananda/netlink"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
 )
+
+func ipv4LoopbackPrefix(last byte) netip.Prefix {
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{127, 0, 0, last}), 8)
+}
+
+func TestPrefixFromIPNetMappedAddress(t *testing.T) {
+	ip := netip.MustParseAddr("192.0.2.1").As16()
+	t.Run("IPv4", func(t *testing.T) {
+		got, err := prefixFromIPNet(&net.IPNet{IP: ip[:], Mask: net.CIDRMask(24, 32)})
+		want := netip.MustParsePrefix("192.0.2.1/24")
+		if err != nil || got != want {
+			t.Fatalf("prefixFromIPNet = (%v, %v), want (%v, nil)", got, err, want)
+		}
+	})
+	t.Run("IPv6", func(t *testing.T) {
+		if got, err := prefixFromIPNet(&net.IPNet{IP: ip[:], Mask: net.CIDRMask(96, 128)}); err == nil {
+			t.Fatalf("prefixFromIPNet = (%v, nil), want an error for an IPv6 mapped prefix", got)
+		}
+	})
+}
 
 func init() {
 	// Reserve the initial thread for main so namespace tests use threads that
@@ -44,43 +69,29 @@ func fdbasedLinkEqual(a, b sentryapi.FDBasedLink) bool {
 	if a.MTU != b.MTU {
 		return false
 	}
+	if a.Multicast != b.Multicast {
+		return false
+	}
 	if a.QDisc != b.QDisc {
 		return false
 	}
-	// LinkAddress is randomly assigned for veth pairs, so compare lengths.
-	if len(a.LinkAddress) != len(b.LinkAddress) {
+	if !bytes.Equal(a.LinkAddress, b.LinkAddress) {
 		return false
 	}
-	if len(a.Addresses) != len(b.Addresses) {
+	if !slices.Equal(a.Addresses, b.Addresses) {
 		return false
 	}
-	for i := range a.Addresses {
-		if !a.Addresses[i].Address.Equal(b.Addresses[i].Address) {
-			return false
-		}
-		if a.Addresses[i].PrefixLen != b.Addresses[i].PrefixLen {
-			return false
-		}
-	}
-	if len(a.Routes) != len(b.Routes) {
+	if !slices.Equal(a.Routes, b.Routes) {
 		return false
-	}
-	for i := range a.Routes {
-		if a.Routes[i].Destination.String() != b.Routes[i].Destination.String() {
-			return false
-		}
-		if !a.Routes[i].Gateway.Equal(b.Routes[i].Gateway) {
-			return false
-		}
 	}
 	if len(a.Neighbors) != len(b.Neighbors) {
 		return false
 	}
 	for i := range a.Neighbors {
-		if !a.Neighbors[i].IP.Equal(b.Neighbors[i].IP) {
+		if a.Neighbors[i].IP != b.Neighbors[i].IP {
 			return false
 		}
-		if a.Neighbors[i].HardwareAddr.String() != b.Neighbors[i].HardwareAddr.String() {
+		if !bytes.Equal(a.Neighbors[i].HardwareAddr, b.Neighbors[i].HardwareAddr) {
 			return false
 		}
 	}
@@ -99,19 +110,6 @@ func fdbasedLinksEqual(a, b []sentryapi.FDBasedLink) bool {
 	return true
 }
 
-func defaultRouteEqual(a, b sentryapi.DefaultRoute) bool {
-	if a.Name != b.Name {
-		return false
-	}
-	if a.Route.Destination.String() != b.Route.Destination.String() {
-		return false
-	}
-	if !a.Route.Gateway.Equal(b.Route.Gateway) {
-		return false
-	}
-	return true
-}
-
 func loopbackLinksEqual(a, b []sentryapi.LoopbackLink) bool {
 	if len(a) != len(b) {
 		return false
@@ -120,27 +118,14 @@ func loopbackLinksEqual(a, b []sentryapi.LoopbackLink) bool {
 		if a[i].Name != b[i].Name {
 			return false
 		}
-		if len(a[i].Addresses) != len(b[i].Addresses) {
+		if a[i].Multicast != b[i].Multicast {
 			return false
 		}
-		for j := range a[i].Addresses {
-			if !a[i].Addresses[j].Address.Equal(b[i].Addresses[j].Address) {
-				return false
-			}
-			if a[i].Addresses[j].PrefixLen != b[i].Addresses[j].PrefixLen {
-				return false
-			}
-		}
-		if len(a[i].Routes) != len(b[i].Routes) {
+		if !slices.Equal(a[i].Addresses, b[i].Addresses) {
 			return false
 		}
-		for j := range a[i].Routes {
-			if a[i].Routes[j].Destination.String() != b[i].Routes[j].Destination.String() {
-				return false
-			}
-			if !a[i].Routes[j].Gateway.Equal(b[i].Routes[j].Gateway) {
-				return false
-			}
+		if !slices.Equal(a[i].Routes, b[i].Routes) {
+			return false
 		}
 	}
 	return true
@@ -211,7 +196,7 @@ func createVethPair(t *testing.T, name string) netlink.Link {
 	return link
 }
 
-func setupVethInterface(t *testing.T, name, ip string, prefixLen, addrBits int) netlink.Link {
+func setupVethInterface(t *testing.T, name string, prefix netip.Prefix) netlink.Link {
 	t.Helper()
 
 	setupTestNamespace(t)
@@ -221,12 +206,7 @@ func setupVethInterface(t *testing.T, name, ip string, prefixLen, addrBits int) 
 		t.Fatalf("Failed to bring up interface: %v", err)
 	}
 
-	addr := &netlink.Addr{
-		IPNet: &net.IPNet{
-			IP:   net.ParseIP(ip),
-			Mask: net.CIDRMask(prefixLen, addrBits),
-		},
-	}
+	addr := &netlink.Addr{IPNet: prefixIPNet(prefix)}
 	if err := netlink.AddrAdd(link, addr); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
@@ -234,15 +214,15 @@ func setupVethInterface(t *testing.T, name, ip string, prefixLen, addrBits int) 
 	return link
 }
 
-func addRoute(t *testing.T, dst *net.IPNet, gw net.IP) {
+func addRoute(t *testing.T, dst netip.Prefix, gw netip.Addr) {
 	t.Helper()
-	route := &netlink.Route{Dst: dst, Gw: gw}
+	route := &netlink.Route{Dst: prefixIPNet(dst.Masked()), Gw: gw.AsSlice()}
 	if err := netlink.RouteAdd(route); err != nil {
 		t.Fatalf("Failed to add route (dst=%v, gw=%v): %v", dst, gw, err)
 	}
 }
 
-func addNeighbor(t *testing.T, link netlink.Link, ip net.IP, hwAddr string) {
+func addNeighbor(t *testing.T, link netlink.Link, ip netip.Addr, hwAddr string) {
 	t.Helper()
 	hw, err := net.ParseMAC(hwAddr)
 	if err != nil {
@@ -250,22 +230,13 @@ func addNeighbor(t *testing.T, link netlink.Link, ip net.IP, hwAddr string) {
 	}
 	neigh := &netlink.Neigh{
 		LinkIndex:    link.Attrs().Index,
-		IP:           ip,
+		IP:           ip.AsSlice(),
 		HardwareAddr: hw,
 		State:        netlink.NUD_PERMANENT,
 	}
 	if err := netlink.NeighAdd(neigh); err != nil {
 		t.Fatalf("Failed to add neighbor: %v", err)
 	}
-}
-
-func parseCIDR(t *testing.T, cidr string) *net.IPNet {
-	t.Helper()
-	_, ipNet, err := net.ParseCIDR(cidr)
-	if err != nil {
-		t.Fatalf("Failed to parse CIDR %s: %v", cidr, err)
-	}
-	return ipNet
 }
 
 func setupLoopback(t *testing.T) {
@@ -278,7 +249,7 @@ func setupLoopback(t *testing.T) {
 		t.Fatalf("Failed to bring up lo: %v", err)
 	}
 	err = netlink.AddrAdd(loLink, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("127.0.0.1"), Mask: net.CIDRMask(8, 32)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("127.0.0.1/8")),
 	})
 	if err != nil && err != unix.EEXIST {
 		t.Fatalf("Failed to add address to lo: %v", err)
@@ -291,41 +262,91 @@ func defaultLoopbackLinks() []sentryapi.LoopbackLink {
 	return []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.ParseIP("::1"), PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.MustParsePrefix("::1/128"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.ParseIP("::1"),
-						Mask: net.IPMask{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
-					},
+					Destination: netip.MustParsePrefix("::1/128"),
 				},
 			},
 		},
 	}
 }
 
+func TestCollectLinksAndRoutes_Multicast(t *testing.T) {
+	requireRoot(t)
+	for _, test := range []struct {
+		name      string
+		multicast bool
+	}{
+		{name: "disabled", multicast: false},
+		{name: "enabled", multicast: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			veth := setupVethInterface(t, "testveth0", netip.MustParsePrefix("10.0.0.1/24"))
+			setupLoopback(t)
+			lo, err := netlink.LinkByName("lo")
+			if err != nil {
+				t.Fatalf("LinkByName(lo): %v", err)
+			}
+			for _, link := range []netlink.Link{veth, lo} {
+				setMulticast := netlink.LinkSetMulticastOff
+				if test.multicast {
+					setMulticast = netlink.LinkSetMulticastOn
+				}
+				if err := setMulticast(link); err != nil {
+					t.Fatalf("setting multicast=%t on %s: %v", test.multicast, link.Attrs().Name, err)
+				}
+			}
+			for _, xdp := range []config.XDP{{Mode: config.XDPModeOff}, {Mode: config.XDPModeNS}} {
+				args, err := collectLinksAndRoutes(&config.Config{XDP: xdp}, false, false)
+				if err != nil {
+					t.Fatalf("collectLinksAndRoutes(%+v): %v", xdp, err)
+				}
+				if got, want := len(args.LoopbackLinks), 1; got != want {
+					t.Fatalf("len(LoopbackLinks) = %d, want %d; links = %+v", got, want, args.LoopbackLinks)
+				}
+				if got := args.LoopbackLinks[0].Multicast; got != test.multicast {
+					t.Errorf("loopback Multicast = %t, want %t", got, test.multicast)
+				}
+				if xdp.Mode == config.XDPModeOff {
+					if got, want := len(args.FDBasedLinks), 1; got != want {
+						t.Fatalf("len(FDBasedLinks) = %d, want %d; links = %+v", got, want, args.FDBasedLinks)
+					}
+					if got := args.FDBasedLinks[0].Multicast; got != test.multicast {
+						t.Errorf("FD-based Multicast = %t, want %t", got, test.multicast)
+					}
+				} else {
+					if got, want := len(args.XDPLinks), 1; got != want {
+						t.Fatalf("len(XDPLinks) = %d, want %d; links = %+v", got, want, args.XDPLinks)
+					}
+					if got := args.XDPLinks[0].Multicast; got != test.multicast {
+						t.Errorf("XDP Multicast = %t, want %t", got, test.multicast)
+					}
+				}
+			}
+		})
+	}
+}
+
 func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 	requireRoot(t)
-	link := setupVethInterface(t, "testveth0", "10.0.0.1", 24, 32)
+	link := setupVethInterface(t, "testveth0", netip.MustParsePrefix("10.0.0.1/24"))
 	setupLoopback(t)
-	addRoute(t, nil, net.ParseIP("10.0.0.254"))
-	addRoute(t, parseCIDR(t, "192.168.1.0/24"), net.ParseIP("10.0.0.2"))
-	addNeighbor(t, link, net.ParseIP("10.0.0.2"), "00:11:22:33:44:55")
+	addRoute(t, netip.Prefix{}, netip.MustParseAddr("10.0.0.254"))
+	addRoute(t, netip.MustParsePrefix("192.168.1.0/24"), netip.MustParseAddr("10.0.0.2"))
+	addNeighbor(t, link, netip.MustParseAddr("10.0.0.2"), "00:11:22:33:44:55")
 
 	conf := &config.Config{
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, false)
+	args, err := collectLinksAndRoutes(conf, false, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -333,29 +354,24 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 	wantFDLinks := []sentryapi.FDBasedLink{
 		{
 			Name:        "testveth0",
+			Multicast:   true,
 			MTU:         1500,
 			LinkAddress: link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.1/24"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.MustParsePrefix("10.0.0.0/24"),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{192, 168, 1, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
-					Gateway: net.ParseIP("10.0.0.2"),
+					Destination: netip.MustParsePrefix("192.168.1.0/24"),
+					Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 2}),
 				},
 			},
 			Neighbors: []sentryapi.Neighbor{
-				{IP: net.ParseIP("10.0.0.2"), HardwareAddr: mustParseMAC("00:11:22:33:44:55")},
+				{IP: netip.AddrFrom4([4]byte{10, 0, 0, 2}), HardwareAddr: mustParseMAC("00:11:22:33:44:55")},
 			},
 		},
 	}
@@ -367,14 +383,11 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 	wantGW := sentryapi.DefaultRoute{
 		Name: "testveth0",
 		Route: sentryapi.Route{
-			Destination: net.IPNet{
-				IP:   net.IPv4zero,
-				Mask: net.IPMask(net.IPv4zero),
-			},
-			Gateway: net.ParseIP("10.0.0.254"),
+			Destination: netip.MustParsePrefix("0.0.0.0/0"),
+			Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 254}),
 		},
 	}
-	if !defaultRouteEqual(args.Defaultv4Gateway, wantGW) {
+	if args.Defaultv4Gateway != wantGW {
 		t.Errorf("Defaultv4Gateway mismatch:\ngot  %+v\nwant %+v", args.Defaultv4Gateway, wantGW)
 	}
 
@@ -383,8 +396,81 @@ func TestCollectLinksAndRoutes_SingleInterface(t *testing.T) {
 	}
 }
 
+func TestCollectLinksAndRoutes_RDMAExclusion(t *testing.T) {
+	requireRoot(t)
+	setupTestNamespace(t)
+
+	interfaces := []struct {
+		name string
+		ipv4 netip.Prefix
+		ipv6 netip.Prefix
+	}{
+		{"testveth0", netip.MustParsePrefix("192.0.2.1/24"), netip.MustParsePrefix("2001:db8:1::1/64")},
+		{"rdmatest0", netip.MustParsePrefix("198.51.100.1/24"), netip.MustParsePrefix("2001:db8:2::1/64")},
+	}
+	for _, iface := range interfaces {
+		link := createVethPair(t, iface.name)
+		if err := netlink.LinkSetUp(link); err != nil {
+			t.Fatalf("bringing up %s: %v", iface.name, err)
+		}
+		for _, cidr := range []netip.Prefix{iface.ipv4, iface.ipv6} {
+			addr := &netlink.Addr{IPNet: prefixIPNet(cidr), Flags: unix.IFA_F_NODAD}
+			if err := netlink.AddrAdd(link, addr); err != nil {
+				t.Fatalf("adding %s to %s: %v", cidr, iface.name, err)
+			}
+		}
+	}
+
+	rdmaDevice := fmt.Sprintf("rxe_%x", time.Now().UnixNano())
+	if err := netlink.RdmaLinkAdd(rdmaDevice, "rxe", "rdmatest0"); err != nil {
+		if errors.Is(err, unix.EPROTONOSUPPORT) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOENT) {
+			t.Skipf("RXE is unavailable: %v", err)
+		}
+		if errors.Is(err, unix.EINVAL) {
+			if _, statErr := os.Stat("/sys/module/rdma_rxe"); os.IsNotExist(statErr) {
+				t.Skipf("RXE is unavailable: %v", err)
+			}
+		}
+		t.Fatalf("creating RXE device: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := netlink.RdmaLinkDel(rdmaDevice); err != nil {
+			t.Errorf("deleting RXE device: %v", err)
+		}
+	})
+
+	rdmaLinks, err := rdmaNetdevs()
+	if err != nil {
+		t.Fatalf("discovering RDMA interfaces: %v", err)
+	}
+	if !rdmaLinks["rdmatest0"] || rdmaLinks["testveth0"] {
+		t.Fatalf("RDMA interfaces = %v, want rdmatest0 and not testveth0", rdmaLinks)
+	}
+
+	// Add default routes through rdmatest0 to check that excluding
+	// the interface also excludes its default routes.
+	for _, gateway := range []netip.Addr{netip.MustParseAddr("198.51.100.254"), netip.MustParseAddr("2001:db8:2::ffff")} {
+		addRoute(t, netip.Prefix{}, gateway)
+	}
+	conf := &config.Config{XDP: config.XDP{Mode: config.XDPModeOff}}
+
+	args, err := collectLinksAndRoutes(conf, false, true)
+	if err != nil {
+		t.Fatalf("collecting with RDMA exclusion: %v", err)
+	}
+	if len(args.FDBasedLinks) != 1 || args.FDBasedLinks[0].Name != "testveth0" {
+		t.Errorf("FDBasedLinks = %+v, want only testveth0", args.FDBasedLinks)
+	}
+	if !args.Defaultv4Gateway.Route.Empty() || !args.Defaultv6Gateway.Route.Empty() {
+		t.Errorf("RDMA default routes were included: IPv4=%+v, IPv6=%+v", args.Defaultv4Gateway, args.Defaultv6Gateway)
+	}
+}
+
 func mustParseMAC(s string) net.HardwareAddr {
-	hw, _ := net.ParseMAC(s)
+	hw, err := net.ParseMAC(s)
+	if err != nil {
+		panic(err)
+	}
 	return hw
 }
 
@@ -397,7 +483,7 @@ func TestCollectLinksAndRoutes_LoopbackOnly(t *testing.T) {
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, false)
+	args, err := collectLinksAndRoutes(conf, false, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -405,22 +491,16 @@ func TestCollectLinksAndRoutes_LoopbackOnly(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.ParseIP("::1"), PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.MustParsePrefix("::1/128"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.ParseIP("::1"),
-						Mask: net.IPMask{255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255, 255},
-					},
+					Destination: netip.MustParsePrefix("::1/128"),
 				},
 			},
 		},
@@ -448,23 +528,23 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 		t.Fatalf("Failed to bring up interface: %v", err)
 	}
 	if err := netlink.AddrAdd(veth0Link, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("10.0.0.1/24")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
 	if err := netlink.AddrAdd(veth1Link, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("192.168.1.1"), Mask: net.CIDRMask(24, 32)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("192.168.1.1/24")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
 
-	addRoute(t, nil, net.ParseIP("10.0.0.254"))
+	addRoute(t, netip.Prefix{}, netip.MustParseAddr("10.0.0.254"))
 
 	conf := &config.Config{
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, false)
+	args, err := collectLinksAndRoutes(conf, false, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -472,35 +552,31 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 	wantFDLinks := []sentryapi.FDBasedLink{
 		{
 			Name:        "testveth0",
+			Multicast:   true,
 			MTU:         1500,
 			LinkAddress: veth0Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.1/24"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.MustParsePrefix("10.0.0.0/24"),
 				},
 			},
 		},
 		{
 			Name:        "testveth1",
+			Multicast:   true,
 			MTU:         1500,
 			LinkAddress: veth1Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("192.168.1.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("192.168.1.1/24"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{192, 168, 1, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.MustParsePrefix("192.168.1.0/24"),
 				},
 			},
 		},
@@ -512,14 +588,11 @@ func TestCollectLinksAndRoutes_MultipleInterfaces(t *testing.T) {
 	wantGW := sentryapi.DefaultRoute{
 		Name: "testveth0",
 		Route: sentryapi.Route{
-			Destination: net.IPNet{
-				IP:   net.IPv4zero,
-				Mask: net.IPMask(net.IPv4zero),
-			},
-			Gateway: net.ParseIP("10.0.0.254"),
+			Destination: netip.MustParsePrefix("0.0.0.0/0"),
+			Gateway:     netip.AddrFrom4([4]byte{10, 0, 0, 254}),
 		},
 	}
-	if !defaultRouteEqual(args.Defaultv4Gateway, wantGW) {
+	if args.Defaultv4Gateway != wantGW {
 		t.Errorf("Defaultv4Gateway mismatch:\ngot  %+v\nwant %+v", args.Defaultv4Gateway, wantGW)
 	}
 
@@ -538,24 +611,24 @@ func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
 		t.Fatalf("Failed to bring up interface: %v", err)
 	}
 	if err := netlink.AddrAdd(veth0Link, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("10.0.0.1/24")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
 	if err := netlink.AddrAdd(veth0Link, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("2001:db8::1/64")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
 
-	addRoute(t, nil, net.ParseIP("10.0.0.254"))
-	addRoute(t, nil, net.ParseIP("2001:db8::ffff"))
+	addRoute(t, netip.Prefix{}, netip.MustParseAddr("10.0.0.254"))
+	addRoute(t, netip.Prefix{}, netip.MustParseAddr("2001:db8::ffff"))
 
 	conf := &config.Config{
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, true)
+	args, err := collectLinksAndRoutes(conf, true, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -563,18 +636,16 @@ func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
 	wantFDLinks := []sentryapi.FDBasedLink{
 		{
 			Name:        "testveth0",
+			Multicast:   true,
 			MTU:         1500,
 			LinkAddress: veth0Link.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.1/24"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.MustParsePrefix("10.0.0.0/24"),
 				},
 			},
 		},
@@ -591,15 +662,12 @@ func TestCollectLinksAndRoutes_IPv6Disabled(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 			},
 		},
@@ -619,7 +687,7 @@ func TestCollectLinksAndRoutes_DownInterface(t *testing.T) {
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, false)
+	args, err := collectLinksAndRoutes(conf, false, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -642,7 +710,7 @@ func TestCollectLinksAndRoutes_NoUsableAddresses(t *testing.T) {
 		t.Fatalf("Failed to bring up interface: %v", err)
 	}
 	if err := netlink.AddrAdd(veth0Link, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("2001:db8::1"), Mask: net.CIDRMask(64, 128)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("2001:db8::1/64")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
@@ -651,7 +719,7 @@ func TestCollectLinksAndRoutes_NoUsableAddresses(t *testing.T) {
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, true)
+	args, err := collectLinksAndRoutes(conf, true, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -675,7 +743,7 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 		t.Fatalf("Failed to bring up interface: %v", err)
 	}
 	if err := netlink.AddrAdd(vethLink, &netlink.Addr{
-		IPNet: &net.IPNet{IP: net.ParseIP("10.0.0.1"), Mask: net.CIDRMask(24, 32)},
+		IPNet: prefixIPNet(netip.MustParsePrefix("10.0.0.1/24")),
 	}); err != nil {
 		t.Fatalf("Failed to add address: %v", err)
 	}
@@ -687,7 +755,7 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 		t.Fatalf("Failed to get lo link: %v", err)
 	}
 	if err := netlink.RouteAdd(&netlink.Route{
-		Dst:       parseCIDR(t, "10.88.0.0/16"),
+		Dst:       prefixIPNet(netip.MustParsePrefix("10.88.0.0/16")),
 		LinkIndex: loLink.Attrs().Index,
 	}); err != nil {
 		t.Fatalf("Failed to add route to lo: %v", err)
@@ -697,7 +765,7 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 		XDP: config.XDP{Mode: config.XDPModeOff},
 	}
 
-	args, err := collectLinksAndRoutes(conf, false)
+	args, err := collectLinksAndRoutes(conf, false, false)
 	if err != nil {
 		t.Fatalf("collectLinksAndRoutes failed: %v", err)
 	}
@@ -705,28 +773,19 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	wantLoopbackLinks := []sentryapi.LoopbackLink{
 		{
 			Name: "lo",
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("127.0.0.1"), PrefixLen: 8},
-				{Address: net.IPv6loopback, PrefixLen: 128},
+			Addresses: []netip.Prefix{
+				ipv4LoopbackPrefix(1),
+				netip.MustParsePrefix("::1/128"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{127, 0, 0, 0},
-						Mask: net.IPMask{255, 0, 0, 0},
-					},
+					Destination: ipv4LoopbackPrefix(0),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IPv6loopback,
-						Mask: net.CIDRMask(128, 128),
-					},
+					Destination: netip.MustParsePrefix("::1/128"),
 				},
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 88, 0, 0},
-						Mask: net.IPMask{255, 255, 0, 0},
-					},
+					Destination: netip.MustParsePrefix("10.88.0.0/16"),
 				},
 			},
 		},
@@ -739,24 +798,117 @@ func TestCollectLinksAndRoutes_LoopbackExtraRoutes(t *testing.T) {
 	wantFDLinks := []sentryapi.FDBasedLink{
 		{
 			Name:        "testveth0",
+			Multicast:   true,
 			MTU:         1500,
 			LinkAddress: vethLink.Attrs().HardwareAddr,
 			QDisc:       config.QDiscNone,
-			Addresses: []sentryapi.IPWithPrefix{
-				{Address: net.ParseIP("10.0.0.1"), PrefixLen: 24},
+			Addresses: []netip.Prefix{
+				netip.MustParsePrefix("10.0.0.1/24"),
 			},
 			Routes: []sentryapi.Route{
 				{
-					Destination: net.IPNet{
-						IP:   net.IP{10, 0, 0, 0},
-						Mask: net.IPMask{255, 255, 255, 0},
-					},
+					Destination: netip.MustParsePrefix("10.0.0.0/24"),
 				},
 			},
 		},
 	}
 	if !fdbasedLinksEqual(args.FDBasedLinks, wantFDLinks) {
 		t.Errorf("FDBasedLinks mismatch:\ngot  %+v\nwant %+v", args.FDBasedLinks, wantFDLinks)
+	}
+}
+
+func TestStopNetgoferNonChildRecycledPID(t *testing.T) {
+	s := &Sandbox{
+		ID:              "test-sandbox-id",
+		netgoferIsChild: false,
+	}
+	// Set NetgoferPid to the current test process's PID (simulating a recycled PID
+	// from a deserialized state.json whose process is not runsc-netgofer).
+	s.NetgoferPid.Store(os.Getpid())
+
+	s.stopNetgofer()
+
+	if got := s.NetgoferPid.Load(); got != 0 {
+		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+	}
+}
+
+// startFakeNetgofer starts a child process standing in for netgofer and wires
+// up the Sandbox bookkeeping exactly as startProxy() does.
+func startFakeNetgofer(t *testing.T, s *Sandbox, args ...string) *exec.Cmd {
+	t.Helper()
+	cmd := exec.Command(args[0], args[1:]...)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting fake netgofer %v: %v", args, err)
+	}
+	stopped := make(chan struct{})
+	s.netgoferMu.Lock()
+	s.NetgoferPid.Store(cmd.Process.Pid)
+	s.netgoferIsChild = true
+	s.netgoferStopped = stopped
+	s.netgoferMu.Unlock()
+	s.reapNetgoferBackground(cmd.Process.Pid, stopped)
+	return cmd
+}
+
+func TestStopNetgoferChildExitsWithinGracePeriod(t *testing.T) {
+	s := &Sandbox{ID: "test-sandbox-id"}
+	// Hold stdin open so the child stays alive until stopNetgofer() is
+	// waiting on <-stopped, then close stdin to simulate netgofer observing its
+	// UDS peer closing and exiting on its own.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe(): %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	cmd := exec.Command("/bin/cat")
+	cmd.Stdin = r
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("starting fake netgofer: %v", err)
+	}
+	_ = r.Close()
+	pid := cmd.Process.Pid
+
+	stopped := make(chan struct{})
+	s.netgoferMu.Lock()
+	s.NetgoferPid.Store(pid)
+	s.netgoferIsChild = true
+	s.netgoferStopped = stopped
+	s.netgoferMu.Unlock()
+	s.reapNetgoferBackground(pid, stopped)
+
+	// Close the pipe shortly after stopNetgofer() starts waiting, well within
+	// netgoferGracePeriod (100ms), so stopNetgofer() deterministically enters
+	// the `select { case <-stopped: ... }` block while NetgoferPid != 0.
+	go func() {
+		time.Sleep(10 * time.Millisecond)
+		_ = w.Close()
+	}()
+	s.stopNetgofer()
+
+	if got := s.NetgoferPid.Load(); got != 0 {
+		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+	}
+	if err := unix.Kill(pid, 0); err != unix.ESRCH {
+		t.Errorf("unix.Kill(%d, 0) = %v, want ESRCH (process should be reaped)", pid, err)
+	}
+}
+
+func TestStopNetgoferChildKilledAfterGracePeriod(t *testing.T) {
+	s := &Sandbox{ID: "test-sandbox-id"}
+	// A netgofer that never exits on its own must be SIGKILLed.
+	cmd := startFakeNetgofer(t, s, "/bin/sleep", "600")
+	pid := cmd.Process.Pid
+
+	s.stopNetgofer()
+
+	if got := s.NetgoferPid.Load(); got != 0 {
+		t.Errorf("s.NetgoferPid.Load() = %d, want 0", got)
+	}
+	if err := unix.Kill(pid, 0); err != unix.ESRCH {
+		t.Errorf("unix.Kill(%d, 0) = %v, want ESRCH (process should have been killed and reaped)", pid, err)
 	}
 }
 
@@ -1009,5 +1161,38 @@ func TestPrimaryInterface(t *testing.T) {
 				t.Errorf("primaryInterface(%+v) = %q, want %q", tc.args, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestLoopbackLinkNetgoferProxyLoopback(t *testing.T) {
+	loIface, err := net.InterfaceByName("lo")
+	if err != nil {
+		t.Fatalf("net.InterfaceByName(\"lo\") failed: %v", err)
+	}
+	addrs := []net.Addr{
+		prefixIPNet(netip.MustParsePrefix("127.0.0.1/8")),
+		prefixIPNet(netip.MustParsePrefix("::1/128")),
+	}
+
+	baseLink, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxy}, *loIface, addrs, false)
+	if err != nil {
+		t.Fatalf("loopbackLink(NetgoferModeProxy) failed: %v", err)
+	}
+	got, err := loopbackLink(&config.Config{Netgofer: config.NetgoferModeProxyLoopback}, *loIface, addrs, false)
+	if err != nil {
+		t.Fatalf("loopbackLink(NetgoferModeProxyLoopback) failed: %v", err)
+	}
+
+	want := baseLink
+	want.Addresses = []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/32"),
+		netip.MustParsePrefix("::1/128"),
+	}
+	want.Routes = append([]sentryapi.Route{
+		{Destination: netip.MustParsePrefix("127.0.0.1/32")},
+	}, baseLink.Routes[1:]...)
+
+	if !loopbackLinksEqual([]sentryapi.LoopbackLink{got}, []sentryapi.LoopbackLink{want}) {
+		t.Errorf("loopbackLink(NetgoferModeProxyLoopback) =\n%+v\nwant\n%+v", got, want)
 	}
 }

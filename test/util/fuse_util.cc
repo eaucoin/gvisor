@@ -14,51 +14,115 @@
 
 #include "test/util/fuse_util.h"
 
+#include <errno.h>
+#include <fcntl.h>
 #include <linux/fuse.h>
-#include <sys/stat.h>
-#include <sys/types.h>
+#include <poll.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
-#include <string>
+#include <functional>
+
+#include "gmock/gmock.h"
+#include "gtest/gtest.h"
+#include "absl/strings/str_format.h"
+#include "test/util/file_descriptor.h"
+#include "test/util/posix_error.h"
+#include "test/util/test_util.h"
 
 namespace gvisor {
 namespace testing {
 
-// Create a default FuseAttr struct with specified mode, inode, and size.
-fuse_attr DefaultFuseAttr(mode_t mode, uint64_t inode, uint64_t size) {
-  const int time_sec = 1595436289;
-  const int time_nsec = 134150844;
-  return (struct fuse_attr){
-      .ino = inode,
-      .size = size,
-      .blocks = 4,
-      .atime = time_sec,
-      .mtime = time_sec,
-      .ctime = time_sec,
-      .atimensec = time_nsec,
-      .mtimensec = time_nsec,
-      .ctimensec = time_nsec,
-      .mode = mode,
-      .nlink = 2,
-      .uid = 1234,
-      .gid = 4321,
-      .rdev = 12,
-      .blksize = 4096,
+namespace {
+
+auto WriteFuseReply(int fd, uint64_t unique, const void* payload, size_t size,
+                    int error) {
+  fuse_out_header out_hdr = {
+      .len = static_cast<uint32_t>(sizeof(out_hdr) + size),
+      .error = error,
+      .unique = unique,
   };
+  struct iovec iov[] = {
+      {.iov_base = &out_hdr, .iov_len = sizeof(out_hdr)},
+      {.iov_base = const_cast<void*>(payload), .iov_len = size},
+  };
+  return writev(fd, iov, payload ? 2 : 1);
 }
 
-// Create response body with specified mode, nodeID, and size.
-fuse_entry_out DefaultEntryOut(mode_t mode, uint64_t node_id, uint64_t size) {
-  struct fuse_entry_out default_entry_out = {
-      .nodeid = node_id,
-      .generation = 0,
-      .entry_valid = 0,
-      .attr_valid = 0,
-      .entry_valid_nsec = 0,
-      .attr_valid_nsec = 0,
-      .attr = DefaultFuseAttr(mode, node_id, size),
+}  // namespace
+
+PosixError FuseWriteReply(int fd, uint64_t unique, const void* payload,
+                          size_t size, int error) {
+  if (WriteFuseReply(fd, unique, payload, size, error) < 0) {
+    return PosixError(errno, "writev");
+  }
+  return NoError();
+}
+
+void FuseRespond(int fd, uint64_t unique, const void* payload, size_t size,
+                 int error) {
+  ASSERT_THAT(WriteFuseReply(fd, unique, payload, size, error),
+              SyscallSucceedsWithValue(sizeof(fuse_out_header) + size));
+}
+
+void FuseInit(int fd) {
+  alignas(fuse_in_header) char req_buf[FUSE_MIN_READ_BUFFER];
+  ASSERT_THAT(read(fd, req_buf, sizeof(req_buf)),
+              SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
+
+  fuse_in_header* in_hdr = reinterpret_cast<fuse_in_header*>(req_buf);
+  ASSERT_EQ(in_hdr->opcode, FUSE_INIT);
+
+  fuse_init_out out_payload = {
+      .major = FUSE_KERNEL_VERSION,
+      .minor = FUSE_KERNEL_MINOR_VERSION,
   };
-  return default_entry_out;
+  FuseRespond(fd, in_hdr->unique, &out_payload, sizeof(out_payload));
+}
+
+void RunFuseServer(
+    int device_fd, int stop_fd,
+    const std::function<bool(int, const fuse_in_header&)>& respond) {
+  const FileDescriptor fd(device_fd);
+  ASSERT_THAT(fcntl(fd.get(), F_SETFL, O_NONBLOCK), SyscallSucceeds());
+  alignas(fuse_in_header) char req_buf[65536];
+  while (!::testing::Test::HasFatalFailure()) {
+    struct pollfd fds[] = {
+        {.fd = fd.get(), .events = POLLIN},
+        {.fd = stop_fd, .events = POLLIN},
+    };
+    ASSERT_THAT(RetryEINTR(poll)(fds, 2, -1), SyscallSucceeds());
+    if ((fds[1].revents & POLLIN) && !(fds[0].revents & POLLIN)) break;
+    const auto res = RetryEINTR(read)(fd.get(), req_buf, sizeof(req_buf));
+    if (res < 0 && errno == EAGAIN) continue;
+    ASSERT_THAT(
+        res, SyscallSucceedsWithValue(::testing::Ge(sizeof(fuse_in_header))));
+    const auto& in = *reinterpret_cast<fuse_in_header*>(req_buf);
+    ASSERT_EQ(static_cast<size_t>(res), in.len);
+    if (in.opcode == FUSE_FORGET) {
+      EXPECT_NE(in.nodeid, 0U);
+      continue;
+    }
+    if (in.opcode == FUSE_BATCH_FORGET) {
+      ASSERT_GE(in.len, sizeof(fuse_in_header) + sizeof(fuse_batch_forget_in));
+      const auto& batch =
+          *reinterpret_cast<const fuse_batch_forget_in*>(&in + 1);
+      ASSERT_GE(
+          (in.len - sizeof(fuse_in_header) - sizeof(fuse_batch_forget_in)) /
+              sizeof(fuse_forget_one),
+          batch.count);
+      const auto* forgets =
+          reinterpret_cast<const fuse_forget_one*>(&batch + 1);
+      for (uint32_t i = 0; i < batch.count; ++i) {
+        EXPECT_NE(forgets[i].nodeid, 0U);
+      }
+      continue;
+    }
+    SCOPED_TRACE(absl::StrFormat("FUSE opcode %u", in.opcode));
+    if (!respond(fd.get(), in)) break;
+  }
 }
 
 }  // namespace testing

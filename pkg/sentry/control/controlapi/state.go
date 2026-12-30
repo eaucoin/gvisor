@@ -26,7 +26,7 @@ import (
 // binary.
 const DefaultSaveRestoreExecTimeout = 10 * time.Minute
 
-// SaveOpts contains options for the Save RPC call.
+// SaveOpts contains the options of a checkpoint.
 type SaveOpts struct {
 	// Key is used to enable state integrity check.
 	Key []byte `json:"key"`
@@ -119,7 +119,7 @@ type SaveOpts struct {
 	// or not Resume is set, and what it wrote is incomplete. It does not
 	// bound the save/restore binary's own run time, writing the save, nor a
 	// pause held by a task blocked in a system call on such pages. See
-	// control.SaveWithOpts.
+	// control.Save.
 	LoadWait time.Duration `json:"load_wait"`
 
 	// If Summary is true, the save answers with its summary

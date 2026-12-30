@@ -16,12 +16,12 @@ package systrap
 
 import (
 	"fmt"
-	"os"
 	"sync/atomic"
 	"time"
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/atomicbitops"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/log"
@@ -31,10 +31,55 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap/sysmsg"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
+	"gvisor.dev/gvisor/pkg/sync"
 )
 
-// The syscall message consists of sentry and stub messages.
-const syscallThreadMessageSize = hostarch.PageSize * 2
+// syscallThreadMessageSize is the size of the syscall message, which consists
+// of sentry and stub messages (one page each).
+var syscallThreadMessageSize = uintptr(hostarch.PageSize * 2)
+
+// seccompNotifyFDs contains seccomp listener FDs that have an owner.
+var seccompNotifyFDs struct {
+	mu sync.Mutex
+
+	// +checklocks:mu
+	owned map[int32]struct{}
+}
+
+// ownSeccompNotifyFD verifies that `fd` is a seccomp notification FD,
+// and then marks `fd` as being owned by the caller.
+func ownSeccompNotifyFD(fd uintptr) (int32, error) {
+	seccompNotifyFDs.mu.Lock()
+	defer seccompNotifyFDs.mu.Unlock()
+	// System calls use only the low 32 bits of fd, so keep only that.
+	if _, ok := seccompNotifyFDs.owned[int32(fd)]; ok {
+		return -1, fmt.Errorf("seccomp listener FD %d has an owner already", fd)
+	}
+	// Hold lock while checking.
+	if err := verifySeccompNotifyFD(fd); err != nil {
+		return -1, err
+	}
+	if seccompNotifyFDs.owned == nil {
+		seccompNotifyFDs.owned = make(map[int32]struct{})
+	}
+	seccompNotifyFDs.owned[int32(fd)] = struct{}{}
+	return int32(fd), nil
+}
+
+// closeSeccompNotifyFD checks if `*fd` was a seccomp notification FD
+// with an assigned owner, and if so, it closes it.
+// `*fd` is unconditionally reset to `-1` whether closed or not.
+func closeSeccompNotifyFD(fd *atomicbitops.Int32) {
+	seccompNotifyFDs.mu.Lock()
+	defer seccompNotifyFDs.mu.Unlock()
+	prev := fd.Swap(-1)
+	if _, ok := seccompNotifyFDs.owned[prev]; !ok {
+		return
+	}
+	delete(seccompNotifyFDs.owned, prev)
+	// Close under the lock.
+	_ = unix.Close(int(prev))
+}
 
 // syscallThread implements the process of calling syscalls in a stub process.
 //
@@ -77,7 +122,9 @@ type syscallThread struct {
 	// modified by the stub thread.
 	stubMessage *syscallStubMessage
 
-	seccompNotify     *os.File
+	// seccompNotify is the seccomp listener FD owned by the thread,
+	// or -1 if none. The zero value is not valid.
+	seccompNotify     atomicbitops.Int32
 	seccompNotifyResp linux.SeccompNotifResp
 }
 
@@ -87,7 +134,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 		Kind: usage.System,
 		Dir:  pgalloc.TopDown,
 	}
-	fr, err := t.subproc.memoryFile.Allocate(syscallThreadMessageSize, opts)
+	fr, err := t.subproc.memoryFile.Allocate(uint64(syscallThreadMessageSize), opts)
 	if err != nil {
 		t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 		return err
@@ -102,7 +149,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 	}
 
 	if seccompNotify && seccompNotifyIsSupported {
-		if t.seccompNotify, err = t.installSeccompNotify(); err != nil {
+		if err = t.installSeccompNotify(); err != nil {
 			t.destroy()
 			return fmt.Errorf("failed to install seccomp notify rules: %w", err)
 		}
@@ -127,6 +174,7 @@ func (t *syscallThread) init(seccompNotify bool) error {
 }
 
 func (t *syscallThread) destroy() {
+	closeSeccompNotifyFD(&t.seccompNotify)
 	if t.sentryAddr != 0 {
 		errno := hostsyscall.RawSyscallErrno(
 			unix.SYS_MUNMAP,
@@ -140,28 +188,38 @@ func (t *syscallThread) destroy() {
 	if t.stubAddr != 0 {
 		_, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, unix.SYS_MUNMAP,
 			arch.SyscallArgument{Value: t.stubAddr},
-			arch.SyscallArgument{Value: uintptr(syscallThreadMessageSize)})
+			arch.SyscallArgument{Value: syscallThreadMessageSize})
 		if err != nil {
-			t.thread.Warningf("munmap failed: %v", err)
+			t.thread.Warningf("Cannot unmap the syscall thread message from the stub, keeping %v and stack ID %d out of use: %v", t.stackRange, t.thread.sysmsgStackID, err)
+			return
 		}
 	}
 	t.subproc.memoryFile.DecRef(t.stackRange)
 	t.subproc.sysmsgStackPool.Put(t.thread.sysmsgStackID)
 }
 
-func (t *syscallThread) installSeccompNotify() (*os.File, error) {
+var seccompNotifySyncWakeUpLogOnce sync.Once
+
+func (t *syscallThread) installSeccompNotify() error {
 	fd, err := t.thread.syscallIgnoreInterrupt(&t.thread.initRegs, seccomp.SYS_SECCOMP,
 		arch.SyscallArgument{Value: uintptr(linux.SECCOMP_SET_MODE_FILTER)},
 		arch.SyscallArgument{Value: uintptr(linux.SECCOMP_FILTER_FLAG_NEW_LISTENER)},
 		arch.SyscallArgument{Value: stubSyscallRules})
 	if err != nil {
-		return nil, err
+		return err
 	}
-	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, fd, linux.SECCOMP_IOCTL_NOTIF_SET_FLAGS, linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
+	owned, err := ownSeccompNotifyFD(fd)
+	if err != nil {
+		return err
+	}
+	t.seccompNotify.Store(owned)
+	errno := hostsyscall.RawSyscallErrno(unix.SYS_IOCTL, uintptr(owned), linux.SECCOMP_IOCTL_NOTIF_SET_FLAGS, linux.SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP)
 	if errno != 0 {
-		t.thread.Debugf("failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP")
+		seccompNotifySyncWakeUpLogOnce.Do(func() {
+			log.Infof("PERF: failed to set SECCOMP_USER_NOTIF_FD_SYNC_WAKE_UP: %v", errno)
+		})
 	}
-	return os.NewFile(fd, "seccomp_notify"), nil
+	return nil
 }
 
 // mapMessageIntoStub maps the syscall message into the stub process address space.
@@ -184,7 +242,7 @@ func (t *syscallThread) mapMessageIntoStub() error {
 		arch.SyscallArgument{Value: uintptr(unix.PROT_READ | unix.PROT_WRITE)},
 		arch.SyscallArgument{Value: unix.MAP_SHARED | unix.MAP_FILE | unix.MAP_FIXED},
 		arch.SyscallArgument{Value: uintptr(t.subproc.memoryFile.FD())},
-		arch.SyscallArgument{Value: uintptr(t.stackRange.Start + hostarch.PageSize)})
+		arch.SyscallArgument{Value: uintptr(t.stackRange.Start + uint64(hostarch.PageSize))})
 	return err
 }
 
@@ -217,7 +275,7 @@ func (t *syscallThread) syscall(sysno uintptr, args ...arch.SyscallArgument) (ui
 		}
 	}
 
-	if t.seccompNotify != nil {
+	if t.seccompNotify.Load() >= 0 {
 		if err := t.notifySeccompThread(); err != nil {
 			t.thread.Warningf("%s", err)
 			return 0, errDeadSubprocess

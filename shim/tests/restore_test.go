@@ -26,7 +26,7 @@ import (
 	"testing"
 	"time"
 
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	runctypes "github.com/containerd/containerd/api/types/runc/options"
 	tasktype "github.com/containerd/containerd/api/types/task"
 	typeurl "github.com/containerd/typeurl/v2"
@@ -199,7 +199,7 @@ func TestRestoreSandbox(t *testing.T) {
 					Id:        sandbox.ID(),
 					ImagePath: imagePath,
 				}
-				if err := gvisorClient.Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
+				if err := gvisorClient.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
 					t.Fatalf("failed to checkpoint sandbox: %v", err)
 				}
 			}
@@ -366,7 +366,7 @@ func testRestorePaused(t *testing.T, resume bool) {
 		Id:        sandbox.ID(),
 		ImagePath: imagePath,
 	}
-	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
+	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
 		t.Fatalf("failed to checkpoint sandbox: %v", err)
 	}
 
@@ -621,7 +621,7 @@ func testRestoreAbsentContainer(t *testing.T, prepare func(imagePath string)) st
 		Id:        sandbox.ID(),
 		ImagePath: imagePath,
 	}
-	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
+	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
 		t.Fatalf("failed to checkpoint sandbox: %v", err)
 	}
 
@@ -738,7 +738,7 @@ func TestRestoreSubcontainerBeforeRoot(t *testing.T) {
 		Id:        sandbox.ID(),
 		ImagePath: imagePath,
 	}
-	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
+	if err := containerd.GetTTRPCClient(t).Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", checkpointReq, &pb.CheckpointResponse{}); err != nil {
 		t.Fatalf("failed to checkpoint sandbox: %v", err)
 	}
 
@@ -826,7 +826,7 @@ func TestRestoreIncremental(t *testing.T) {
 	gvisorClient := containerd.GetTTRPCClient(t)
 	checkpoint := func(req *pb.CheckpointRequest) {
 		t.Helper()
-		if err := gvisorClient.Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", req, &pb.CheckpointResponse{}); err != nil {
+		if err := gvisorClient.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", req, &pb.CheckpointResponse{}); err != nil {
 			t.Fatalf("failed to checkpoint sandbox: %v", err)
 		}
 	}

@@ -16,8 +16,10 @@ package vfs
 
 import (
 	"fmt"
+	"math"
 	"runtime"
 	"testing"
+	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
@@ -27,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sync"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 func TestMountTableLookupEmpty(t *testing.T) {
@@ -37,6 +40,19 @@ func TestMountTableLookupEmpty(t *testing.T) {
 	point := &Dentry{}
 	if m := mt.Lookup(parent, point); m != nil {
 		t.Errorf("Empty mountTable lookup: got %p, wanted nil", m)
+	}
+}
+
+func TestEmptyMountTableRestoreInsert(t *testing.T) {
+	var before, after VirtualFilesystem
+	before.mounts.Init()
+	after.loadMounts(context.Background(), before.saveMounts())
+
+	mount := &Mount{}
+	mount.setKey(VirtualDentry{&Mount{}, &Dentry{}})
+	after.mounts.Insert(mount)
+	if got := after.mounts.Lookup(mount.parent(), mount.point()); got != mount {
+		t.Fatalf("restored mount lookup: got %p, want %p", got, mount)
 	}
 }
 
@@ -158,6 +174,11 @@ func (d *mountTestDentry) Watches() *Watches {
 // OnZeroWatches implements DentryImpl.OnZeroWatches.
 func (d *mountTestDentry) OnZeroWatches(context.Context) {}
 
+// LandlockSlot implements DentryImpl.LandlockSlot.
+func (d *mountTestDentry) LandlockSlot() LandlockSlot {
+	return nil
+}
+
 // mountTestSystem is a VirtualFilesystem with a single mount namespace whose
 // root mount is a mountTestFilesystem.
 type mountTestSystem struct {
@@ -233,6 +254,32 @@ func (s *mountTestSystem) mountState(mnt *Mount) (bool, *Mount) {
 	s.vfs.lockMounts()
 	defer s.vfs.unlockMounts(s.ctx)
 	return mnt.umounted, mnt.parent()
+}
+
+func TestMountPromiseResolvedAfterRegister(t *testing.T) {
+	s := newMountTestSystem(t)
+	defer s.destroy()
+	point := newMountTestDentry()
+	defer point.DecRef(s.ctx)
+	mnt := s.mount(s.root.Mount(), point, false /* locked */)
+	rp := s.vfs.getResolvingPath(s.creds, s.popAt(s.root.Mount(), point))
+	defer rp.Release(s.ctx)
+
+	var mp mountPromise
+	e, ch := waiter.NewChannelEntry(waiter.EventOut)
+	mp.wq.EventRegister(&e)
+	defer mp.wq.EventUnregister(&e)
+	// The resolver publishes the mount before notifying registered waiters.
+	mp.resolved.Store(true)
+	if err := s.vfs.waitOnMountPromise(s.ctx, rp, &mp, ch); err != nil {
+		t.Fatal(err)
+	}
+	if got := rp.Mount(); got != mnt {
+		t.Errorf("rp.Mount() = %p, want %p", got, mnt)
+	}
+	if got := rp.Start(); got != mnt.root {
+		t.Errorf("rp.Start() = %p, want %p", got, mnt.root)
+	}
 }
 
 // TestPartlyUmountedMountKeepsMountpointRef tests that VFS holds a reference
@@ -735,5 +782,85 @@ func BenchmarkMountSyncMapRemove(b *testing.B) {
 	for i := range mounts {
 		mount := mounts[i]
 		ms.Delete(mount.saveKey())
+	}
+}
+
+func BenchmarkSaveMounts(b *testing.B) {
+	for _, count := range []int{0, 1, 16} {
+		b.Run(fmt.Sprintf("mounts=%d", count), func(b *testing.B) {
+			var vfs VirtualFilesystem
+			vfs.mounts.Init()
+			for i := 0; i < count; i++ {
+				mount := &Mount{}
+				mount.setKey(VirtualDentry{&Mount{}, &Dentry{}})
+				vfs.mounts.Insert(mount)
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				runtime.KeepAlive(vfs.saveMounts())
+			}
+		})
+	}
+}
+
+// TestCheckBeginWriteWaitsForUndoableReadOnly checks that a writer that finds a
+// mount read-only while SetMountAttrAt may still undo the change waits until
+// the change is kept or undone.
+func TestCheckBeginWriteWaitsForUndoableReadOnly(t *testing.T) {
+	for _, undo := range []bool{false, true} {
+		t.Run(fmt.Sprintf("undo=%t", undo), func(t *testing.T) {
+			var mnt Mount
+			mnt.readOnlySeq.BeginWrite()
+			if err := mnt.setReadOnlyLocked(true); err != nil {
+				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			}
+			errc := make(chan error, 1)
+			go func() {
+				errc <- mnt.CheckBeginWrite()
+			}()
+			// Wait until the writer has found mnt read-only. A writer that
+			// returns without waiting may undo its increment of mnt.writers
+			// before this loop sees it, so also check errc.
+			deadline := time.Now().Add(10 * time.Second)
+			for mnt.writers.Load() != math.MinInt64+1 {
+				select {
+				case err := <-errc:
+					t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
+				default:
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("writer did not find mnt read-only: writers = %#x", mnt.writers.Load())
+				}
+				runtime.Gosched()
+			}
+			select {
+			case err := <-errc:
+				t.Fatalf("CheckBeginWrite returned %v before the change was kept or undone", err)
+			case <-time.After(10 * time.Millisecond):
+			}
+			// Writers of other read-only mounts do not wait.
+			var other Mount
+			if err := other.setReadOnlyLocked(true); err != nil {
+				t.Fatalf("setReadOnlyLocked(true) failed: %v", err)
+			}
+			if err := other.CheckBeginWrite(); err != linuxerr.EROFS {
+				t.Fatalf("CheckBeginWrite of another mount: got %v, want %v", err, linuxerr.EROFS)
+			}
+			var want error = linuxerr.EROFS
+			wantWriters := int64(math.MinInt64)
+			if undo {
+				mnt.setReadOnlyLocked(false)
+				want = nil
+				wantWriters = 1
+			}
+			mnt.readOnlySeq.EndWrite()
+			if err := <-errc; err != want {
+				t.Fatalf("CheckBeginWrite: got %v, want %v", err, want)
+			}
+			if got := mnt.writers.Load(); got != wantWriters {
+				t.Errorf("writers: got %#x, want %#x", got, wantWriters)
+			}
+		})
 	}
 }

@@ -32,7 +32,7 @@ import (
 	"syscall"
 	"time"
 
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	"github.com/containerd/log"
 	"golang.org/x/sys/unix"
 

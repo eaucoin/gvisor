@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/netip"
 	"os"
 	"runtime"
 	runtimedebug "runtime/debug"
@@ -41,7 +42,6 @@ import (
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/metric"
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/rdma"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -53,8 +53,8 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/rdmaproxy/genericproxy"
 	"gvisor.dev/gvisor/pkg/sentry/fdimport"
 	cgroup2fs "gvisor.dev/gvisor/pkg/sentry/fsimpl/cgroup2fs"
+	"gvisor.dev/gvisor/pkg/sentry/fsimpl/gofer"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/host"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/tmpfs"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/user"
 	"gvisor.dev/gvisor/pkg/sentry/inet"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
@@ -77,6 +77,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack" // Top-level inet provider.
 	"gvisor.dev/gvisor/pkg/sentry/socket/plugin"
 	_ "gvisor.dev/gvisor/pkg/sentry/socket/unix"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
 	"gvisor.dev/gvisor/pkg/sentry/time"
 	"gvisor.dev/gvisor/pkg/sentry/uniqueid"
@@ -142,8 +143,7 @@ type containerInfo struct {
 	goferFilestoreFDs []*fd.FD
 
 	// goferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	goferMountConfs []specutils.GoferMountConf
 
 	// nvidiaHostSettings holds information on the Nvidia GPU driver.
@@ -237,6 +237,9 @@ type Loader struct {
 	// thus before `runsc start` returns).
 	PostStartCallback func()
 
+	// procSelfFD is initialized from Args.ProcSelfFD, or -1 once closed.
+	procSelfFD int
+
 	// restoreDone is used to wait for restore to complete. Note that this may be
 	// much after the sandbox has started because under some configurations, the
 	// restore is allowed to proceed in the background while the sandbox runs.
@@ -286,12 +289,6 @@ type Loader struct {
 	//
 	// Lock order: saveMu is taken before mu.
 	saveMu sync.Mutex
-
-	// resuming, if not nil, is closed once the post-resume work of the last
-	// save that left the sandbox running has ended, which runs once the
-	// save's caller has been answered (Loader.postResume): the next save
-	// waits for it. resuming is protected by saveMu.
-	resuming chan struct{}
 
 	// mu guards the fields below.
 	mu sync.Mutex
@@ -343,6 +340,12 @@ type Loader struct {
 	// +checklocks:mu
 	failedToStart map[string]struct{}
 
+	// hostFS is the access to the host filesystem that the seccomp filters
+	// allow.
+	//
+	// +checklocks:mu
+	hostFS filter.HostFSAccess
+
 	// portForwardProxies is a list of active port forwarding connections.
 	//
 	// +checklocks:mu
@@ -359,6 +362,21 @@ type Loader struct {
 	//
 	// +checklocks:mu
 	restoreErr error
+
+	// postRestored, if not nil, is closed once the work that follows a restore
+	// (doPostRestore) has ended: the first save waits for it. It is nil if the
+	// kernel was restored paused, as it then does that work as it is resumed.
+	// +checklocks:mu
+	postRestored chan struct{}
+
+	// resumeOp tracks the active or most recent checkpoint resume attempt.
+	// While holding saveMu, each save waits for the previous resume to finish,
+	// so at most one resumeOp is active.
+	// +checklocks:mu
+	resumeOp *resumeOp
+	// resumeDisabled stops new checkpoint resume work during Destroy.
+	// +checklocks:mu
+	resumeDisabled bool
 
 	// savings contains the restore savings (eg CPU and wall time saved).
 	//
@@ -385,9 +403,9 @@ type Loader struct {
 	// +checklocks:mu
 	networkArgs *sentryapi.CreateLinksAndRoutesArgs
 
-	// pinRing accumulates host FDs to pin before seccomp filters are
-	// installed.
-	pinRing pinring.PinRing
+	// parkedFDs accumulates host FDs to send to the FD parking sidecar before
+	// seccomp filters are installed.
+	parkedFDs parkedFDs
 
 	// fsSaveFDs are FDs used for user-triggered filesystem checkpoint saving.
 	//
@@ -519,10 +537,6 @@ type Args struct {
 	// ControllerFD is the FD to the URPC controller. The Loader takes ownership
 	// of this FD and may close it at any time.
 	ControllerFD int
-	// PinRingFD is the FD of the donated pin ring where the sentry registers
-	// its expensive-to-release files into. See `//pkg/pinring`.
-	// -1 if there is no ring.
-	PinRingFD int
 	// CPUDMALatencyFD is an FD for /dev/cpu_dma_latency that the boot
 	// process opened to cap host CPU idle states. The Loader takes
 	// ownership of it. -1 if unset.
@@ -544,12 +558,15 @@ type Args struct {
 	PassFDs []sentryapi.FDMapping
 	// ExecFD is the host file descriptor used for program execution.
 	ExecFD int
+	// ProcSelfFD is a directory FD to procfs' self/fd. Required with directfs,
+	// -1 otherwise. It must stay open for the lifetime of the sandbox unless
+	// the Loader closes it when no directfs access is needed.
+	ProcSelfFD int
 	// GoferFilestoreFDs are FDs to the regular files that will back the tmpfs or
 	// overlayfs mount for certain gofer mounts.
 	GoferFilestoreFDs []int
 	// GoferMountConfs contains information about how the gofer mounts have been
-	// configured. The first entry is for rootfs and the following entries are
-	// for bind mounts in Spec.Mounts (in the same order).
+	// configured, in the order that [specutils.MountConfs] takes them.
 	GoferMountConfs []specutils.GoferMountConf
 	// NumCPU is the number of CPUs to create inside the sandbox.
 	NumCPU int
@@ -563,8 +580,6 @@ type Args struct {
 	// TotalMem is the initial amount of total memory to report back to the
 	// container.
 	TotalMem uint64
-	// TotalHostMem is the total memory reported by host /proc/meminfo.
-	TotalHostMem uint64
 	// UserLogFD is the file descriptor to write user logs to.
 	UserLogFD int
 	// ProductName is the value to show in
@@ -834,6 +849,13 @@ func New(args Args) (*Loader, error) {
 	if args.ExecFD >= 0 {
 		l.root.execFD = fd.New(args.ExecFD)
 	}
+	if args.Conf.DirectFS {
+		if args.ProcSelfFD < 0 {
+			return nil, fmt.Errorf("directfs requires ProcSelfFD")
+		}
+		gofer.SetProcSelfFD(args.ProcSelfFD)
+	}
+	l.procSelfFD = args.ProcSelfFD
 
 	for _, customFD := range args.PassFDs {
 		l.root.passFDs = append(l.root.passFDs, fdMapping{
@@ -850,20 +872,16 @@ func New(args Args) (*Loader, error) {
 		l.root.rootfsUpperTarFD = fd.New(args.RootfsUpperTarFD)
 	}
 
-	// Create kernel and platform.
 	if err := l.setUpDirtyTracking(args.Conf); err != nil {
 		return nil, err
 	}
-	l.pinRing.FD = args.PinRingFD
 	if args.CPUDMALatencyFD >= 0 {
-		if l.pinRing.Exists() {
-			l.pinRing.Add(args.CPUDMALatencyFD)
-		} else {
-			log.Infof("No pin ring to hold /dev/cpu_dma_latency; not capping host CPU idle states")
-		}
+		l.parkedFDs.add(args.CPUDMALatencyFD)
 		unix.Close(args.CPUDMALatencyFD)
 	}
-	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, &l.pinRing, 0 /* tscOffset */, l.writeTrackingProcFS)
+
+	// Create kernel and platform.
+	p, err := createPlatform(args.Conf, args.NumCPU, args.Device, args.ID, args.StartupTimer, l.parkedFDs.add, 0 /* tscOffset */, l.writeTrackingProcFS)
 	if err != nil {
 		return nil, fmt.Errorf("creating platform: %w", err)
 	}
@@ -878,6 +896,7 @@ func New(args Args) (*Loader, error) {
 		NvidiaDriverVersion: args.NvidiaDriverVersion,
 		AllowSUID:           args.Conf.AllowSUID,
 		IOUringEnabled:      args.Conf.IOUring,
+		LandlockEnabled:     args.Conf.Landlock == config.LandlockEnabled,
 	}
 	tracker, err := l.writeTracker(p)
 	if err != nil {
@@ -909,7 +928,7 @@ func New(args Args) (*Loader, error) {
 
 	// Create timekeeper.
 	tk := kernel.NewTimekeeper()
-	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamPage.FileRange())
+	params := kernel.NewVDSOParamPage(l.k.MemoryFile(), vdso.ParamsFileRange())
 	tk.SetClocks(time.NewCalibratedClocks(shouldEnableClockMonotonicRaw(args.Spec, args.Conf)), params)
 	args.StartupTimer.Reached("timekeeper configured")
 
@@ -925,17 +944,6 @@ func New(args Args) (*Loader, error) {
 			return nil, fmt.Errorf("getting root credentials")
 		}
 	}
-	// Create root network namespace/stack.
-	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
-	if err != nil {
-		return nil, fmt.Errorf("creating network: %w", err)
-	}
-	args.StartupTimer.Reached("network stack created")
-
-	if args.TotalHostMem > 0 {
-		// tmpfs needs to know the amount of total physical RAM to calculate size limits.
-		tmpfs.SetTotalHostMem(args.TotalHostMem)
-	}
 
 	if args.TotalMem > 0 {
 		// Adjust the total memory returned by the Sentry so that applications that
@@ -944,6 +952,13 @@ func New(args Args) (*Loader, error) {
 		usage.MaximumTotalMemoryBytes = args.TotalMem
 		log.Infof("Setting total memory to %.2f GB", float64(args.TotalMem)/(1<<30))
 	}
+
+	// Create root network namespace/stack.
+	netns, err := newRootNetworkNamespace(args.Conf, tk, rootUserNs, l.k)
+	if err != nil {
+		return nil, fmt.Errorf("creating network: %w", err)
+	}
+	args.StartupTimer.Reached("network stack created")
 
 	cpufs := cpuid.HostFeatureSet()
 	if value, ok := args.Spec.Annotations[specutils.AnnotationCPUFeatures]; ok {
@@ -1061,7 +1076,7 @@ func New(args Args) (*Loader, error) {
 		return nil, fmt.Errorf("failed to create hostfs filesystem: %w", err)
 	}
 	defer hostFilesystem.DecRef(l.k.SupervisorContext())
-	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{}))
+	l.k.SetHostMount(l.k.VFS().NewDisconnectedMount(hostFilesystem, nil, &vfs.MountOptions{Internal: true}))
 	args.StartupTimer.Reached("host FS mount created")
 
 	if args.PodInitConfigFD >= 0 {
@@ -1125,6 +1140,14 @@ func (l *Loader) ConfigureNetwork(s inet.Stack) error {
 			l.hostinetPortRange = nil
 		}
 		return nil
+	}
+
+	if eps, ok := s.(*netstack.Stack); ok {
+		// A stack restored from a checkpoint has the setting it was saved
+		// with.
+		if err := setTCPDelayedACK(eps.Stack, l.root.conf.TCPDelayedACK); err != nil {
+			return err
+		}
 	}
 
 	if l.networkArgs == nil {
@@ -1230,17 +1253,27 @@ func (l *Loader) Destroy() {
 		l.cgroup2Mount.DecRef(ctx)
 		l.cgroup2Mount = nil
 	}
+	// Stop new checkpoint resumes, so that lastResume stays the last one.
+	l.resumeDisabled = true
+	lastResume := l.resumeOp
 	l.mu.Unlock()
 
 	// Wake up all checkpoint waiters. This must be done before the controller
 	// is stopped, since its stop sequence requires all pending RPCs to complete.
-	l.k.SignalAllCheckpointWaiters(fmt.Errorf("Loader destroyed"))
-	l.k.SignalAllFSSaveWaiters(fmt.Errorf("Loader destroyed"))
+	l.k.SignalAllCheckpointWaiters(errLoaderDestroyed)
+	l.k.SignalAllFSSaveWaiters(errLoaderDestroyed)
 
 	// Stop the control server. This will indirectly stop any
 	// long-running control operations that are in flight, e.g.
 	// profiling operations.
 	l.ctrl.stop()
+
+	// Wait for the last checkpoint resume to stop using the kernel before
+	// releasing it. Resume hooks run as sandbox tasks, so they have already
+	// exited if all tasks have.
+	if lastResume != nil {
+		<-lastResume.done
+	}
 
 	// Release all kernel resources. This is only safe after we can no longer
 	// save/restore.
@@ -1273,7 +1306,7 @@ func (l *Loader) Destroy() {
 	refs.OnExit()
 }
 
-func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, pinRing *pinring.PinRing, tscOffset uint64, writeTrackingProcFS *fd.FD) (platform.Platform, error) {
+func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxID string, startupTimer *timing.Timer, parkFD func(hostFD int), tscOffset uint64, writeTrackingProcFS *fd.FD) (platform.Platform, error) {
 	platformName := conf.Platform
 	p, err := platform.Lookup(conf.Platform)
 	if err != nil {
@@ -1290,7 +1323,7 @@ func createPlatform(conf *config.Config, numCPU int, deviceFile *fd.FD, sandboxI
 		TSCOffset:              tscOffset,
 		SandboxID:              sandboxID,
 		StartupTimer:           startupTimer,
-		PinRing:                pinRing,
+		ParkFD:                 parkFD,
 		WriteTrackingProcFS:    writeTrackingProcFS,
 	})
 	if err != nil {
@@ -1326,13 +1359,13 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 	if appHugePages {
 		switch hostTHP.ShmemEnabled {
 		case "":
-			log.Infof("Disabling application huge pages: host shmem_enabled is unknown")
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is unknown")
 		case "never", "deny":
-			log.Infof("Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
+			log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
 		case "advise":
 			switch hostTHP.Defrag {
 			case "":
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown", hostTHP.ShmemEnabled)
 			case "always", "defer", "never":
 				// Allocations on MADV_HUGEPAGE pages will invoke direct
 				// compaction ("always"), wake kcompactd ("defer"), or do
@@ -1347,9 +1380,9 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 				// compaction whereas allocations on host private anonymous
 				// memory mappings will not, so using MADV_HUGEPAGE may degrade
 				// performance.
-				log.Infof("Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Infof("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			default:
-				log.Warningf("Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
+				log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is %q, host defrag is unknown value %q", hostTHP.ShmemEnabled, hostTHP.Defrag)
 			}
 		case "always", "within_size":
 			log.Infof("Enabling application huge pages: host shmem_enabled is %q", hostTHP.ShmemEnabled)
@@ -1362,7 +1395,7 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 			// The kernel will ignore MADV_NOHUGEPAGE, so don't bother.
 			mfopts.ExpectHugepages = true
 		default:
-			log.Warningf("Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
+			log.Warningf("PERF: Disabling application huge pages: host shmem_enabled is unknown value %q", hostTHP.ShmemEnabled)
 		}
 	}
 
@@ -1381,6 +1414,9 @@ func createMemoryFile(appHugePages bool, hostTHP HostTHP) (*pgalloc.MemoryFile, 
 func configureDirtyTracking(k *kernel.Kernel, conf *config.Config, uffd bool, tracker platform.WriteTracker) error {
 	if conf.DirtyTracking == config.DirtyTrackingOff {
 		return nil
+	}
+	if size := os.Getpagesize(); size != checkpointimage.PageSize {
+		return fmt.Errorf("dirty tracking needs pages of %d bytes, as checkpoint images have; the host's are %d bytes", checkpointimage.PageSize, size)
 	}
 	var source kernel.DirtySource
 	switch {
@@ -1498,11 +1534,189 @@ var dirtyMarkPaths = map[config.DirtyTrackingBreak]pgalloc.DirtyMarkPath{
 	config.DirtyTrackingBreakUffdUnmap:    pgalloc.DirtyMarkUffdUnmap,
 }
 
-// installSeccompFilters installs sandbox seccomp filters with the host.
-func (l *Loader) installSeccompFilters() error {
+// hostFSAccess returns the host filesystem seccomp level to install for
+// containers, starting from at least minAccess when directfs is enabled.
+func (l *Loader) hostFSAccess(minAccess filter.HostFSAccess, containers []*containerInfo) filter.HostFSAccess {
+	if !l.root.conf.DirectFS {
+		return filter.HostFSNone
+	}
+	// The seccomp filters cannot change after the sandbox starts, and the
+	// mounts of the containers that start later are not known yet.
+	if l.noRootContainer.enabled || specutils.SpecContainerType(l.root.spec) != specutils.ContainerTypeUnspecified {
+		return filter.HostFSReadWrite
+	}
+	access := max(minAccess, filter.HostFSNone)
+	if access >= filter.HostFSReadWrite {
+		return filter.HostFSReadWrite
+	}
+	for _, cont := range containers {
+		need, err := containerHostFSAccess(cont.conf, cont.spec, cont.goferMountConfs, l.mountHints, cont.devGoferFD != nil)
+		if err != nil {
+			return filter.HostFSReadWrite
+		}
+		access = max(access, need)
+		if access >= filter.HostFSReadWrite {
+			return filter.HostFSReadWrite
+		}
+	}
+	if access > filter.HostFSNone && access < filter.HostFSReadWrite {
+		// Precompiled seccomp programs only exist for HostFSNone and
+		// HostFSReadWrite when a device proxy is enabled.
+		hasDeviceProxy := specutils.NVProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.TPUProxyEnabled(l.root.spec, l.root.conf) ||
+			specutils.RDMAEnabled(l.root.spec, l.root.conf)
+		if hasDeviceProxy {
+			return filter.HostFSReadWrite
+		}
+	}
+	return access
+}
+
+func (l *Loader) rootHostFSAccess() filter.HostFSAccess {
+	return l.hostFSAccess(filter.HostFSNone, []*containerInfo{&l.root})
+}
+
+// restoreHostFSAccess returns the host filesystem seccomp level to install
+// when restoring containers from a checkpoint with the given metadata.
+func (l *Loader) restoreHostFSAccess(containers []*containerInfo, metadata map[string]string) (filter.HostFSAccess, error) {
+	// The restored mounts are those of the checkpointed sandbox. They can
+	// need more access than the mounts of the given containers if the
+	// configuration changed after the checkpoint.
+	saved, err := savedHostFSAccess(metadata)
+	if err != nil {
+		return filter.HostFSNone, err
+	}
+	return l.hostFSAccess(saved, containers), nil
+}
+
+// savedHostFSAccess returns the access to the host filesystem that the seccomp
+// filters of a checkpointed sandbox allowed, from the metadata of its
+// checkpoint. Missing or unrecognized metadata returns an error.
+func savedHostFSAccess(metadata map[string]string) (filter.HostFSAccess, error) {
+	saved, ok := metadata[hostFSKey]
+	if !ok {
+		return filter.HostFSNone, fmt.Errorf("missing %q checkpoint metadata", hostFSKey)
+	}
+	for access := filter.HostFSNone; access <= filter.HostFSReadWrite; access++ {
+		if access.String() == saved {
+			return access, nil
+		}
+	}
+	return filter.HostFSNone, fmt.Errorf("invalid %q checkpoint metadata value %q", hostFSKey, saved)
+}
+
+// hostFSAccessForSave returns the host filesystem seccomp level to record in
+// checkpoint metadata. It returns an error if the sandbox has not yet installed
+// seccomp filters.
+//
+// +checklocksexclude:l.mu
+func (l *Loader) hostFSAccessForSave() (filter.HostFSAccess, error) {
+	l.mu.Lock()
+	state := l.state
+	hostFS := l.hostFS
+	l.mu.Unlock()
+	switch state {
+	case started, restoringStarted, restored:
+	default:
+		return filter.HostFSNone, fmt.Errorf("cannot checkpoint sandbox in state %s", state)
+	}
+	if l.root.conf.DisableSeccomp && l.root.conf.DirectFS {
+		return filter.HostFSReadWrite, nil
+	}
+	return hostFS, nil
+}
+
+// +checklocksexclude:l.mu
+func (l *Loader) checkDirectFSMount() error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.root.conf.DisableSeccomp && l.hostFS < filter.HostFSReadWrite {
+		return fmt.Errorf("cannot mount a directfs filesystem: the seccomp filters of the sandbox only allow %v access to the host filesystem", l.hostFS)
+	}
+	return nil
+}
+
+// containerHostFSAccess returns the access to the host filesystem that the
+// Sentry needs for the gofer mounts and the device gofer of a container.
+func containerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, mountHints *sentryapi.PodMountHints, hasDevGofer bool) (filter.HostFSAccess, error) {
+	if !conf.DirectFS {
+		return filter.HostFSNone, nil
+	}
+	if len(mountConfs) == 0 {
+		return filter.HostFSNone, fmt.Errorf("missing root gofer mount config")
+	}
+	if err := checkRootfsConf(mountConfs[0]); err != nil {
+		return filter.HostFSNone, err
+	}
+	if hasDevGofer {
+		return filter.HostFSReadWrite, nil
+	}
+	need := hostFSAccess(conf, mountConfs[0], mountConfs[0].ShouldUseOverlayfs())
+	if need == filter.HostFSReadWrite {
+		return need, nil
+	}
+	mounts, err := mountInfos(compileMounts(spec, conf), mountConfs, mountHints)
+	if err != nil {
+		return filter.HostFSNone, err
+	}
+	for i := range mounts {
+		m := &mounts[i]
+		// Shared master mounts have no overlay.
+		need = max(need, hostFSAccess(conf, m.goferMountConf, m.goferMountConf.ShouldUseOverlayfs() && !m.shared()))
+	}
+	return need, nil
+}
+
+// +checklocks:l.mu
+func (l *Loader) checkSubcontainerHostFSAccess(conf *config.Config, spec *specs.Spec, mountConfs []specutils.GoferMountConf, hasDevGofer bool, cid string) error {
+	if l.root.conf.DisableSeccomp {
+		return nil
+	}
+	need, err := containerHostFSAccess(conf, spec, mountConfs, l.mountHints, hasDevGofer)
+	if err != nil {
+		return err
+	}
+	if need <= l.hostFS {
+		return nil
+	}
+	if !l.root.conf.DirectFS {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but directfs is disabled for the sandbox", cid, need)
+	}
+	if !l.noRootContainer.enabled && specutils.SpecContainerType(l.root.spec) == specutils.ContainerTypeUnspecified {
+		return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v (annotate the root container as a sandbox or use --no-root-container for multi-container sandboxes)", cid, need, l.hostFS)
+	}
+	return fmt.Errorf("container %q needs %v access to the host filesystem, but the seccomp filters of the sandbox only allow %v", cid, need, l.hostFS)
+}
+
+func (l *Loader) prepareSeccompFilters(hostFS filter.HostFSAccess) error {
+	if hostFS < filter.HostFSNone || hostFS > filter.HostFSReadWrite {
+		return fmt.Errorf("invalid host filesystem access level: %v", hostFS)
+	}
+	if l.procSelfFD == 0 {
+		return fmt.Errorf("invalid procSelfFD: 0")
+	}
+	if !l.root.conf.DisableSeccomp && hostFS != filter.HostFSNone && l.procSelfFD < 0 {
+		return fmt.Errorf("host filesystem access level %v requires procSelfFD", hostFS)
+	}
 	if l.PreSeccompCallback != nil {
 		l.PreSeccompCallback()
 		l.startupTimer.Reached("pre-seccomp callback done")
+	}
+	if !l.root.conf.DisableSeccomp && hostFS == filter.HostFSNone && l.procSelfFD > 0 {
+		gofer.SetProcSelfFD(-1)
+		if err := unix.Close(l.procSelfFD); err != nil {
+			return fmt.Errorf("closing procSelfFD: %w", err)
+		}
+		l.procSelfFD = -1
+	}
+	return nil
+}
+
+func (l *Loader) installSeccompFilters(hostFS filter.HostFSAccess) error {
+	// The FD parking sidecar gets the parked FDs before the filters apply.
+	l.parkedFDs.send()
+	if err := l.prepareSeccompFilters(hostFS); err != nil {
+		return err
 	}
 	if l.root.conf.DisableSeccomp {
 		log.Warningf("*** SECCOMP WARNING: syscall filter is DISABLED. Running in less secure mode.")
@@ -1526,7 +1740,8 @@ func (l *Loader) installSeccompFilters() error {
 			Platform:              l.k.Platform.SeccompInfo(),
 			HostNetwork:           hostnet,
 			HostNetworkRawSockets: hostnet && l.root.conf.EnableRaw,
-			HostFilesystem:        l.root.conf.DirectFS,
+			HostFS:                hostFS,
+			ProcSelfFD:            uint32(l.procSelfFD),
 			ProfileEnable:         l.root.conf.ProfileEnable,
 			NVProxy:               nvproxyEnabled,
 			NVProxyCaps:           nvproxyCaps,
@@ -1619,15 +1834,13 @@ func (l *Loader) run() error {
 			l.startupTimer.Reached("network configured")
 		}
 
-		if err := l.pinRing.Finalize(); err != nil {
-			log.Warningf("Cannot pin files to the pin ring: %v. This slows down gVisor sandbox teardown.", err)
-		}
-
 		// Finally done with all configuration. Setup filters before user code
 		// is loaded.
-		if err := l.installSeccompFilters(); err != nil {
+		hostFS := l.rootHostFSAccess()
+		if err := l.installSeccompFilters(hostFS); err != nil {
 			return err
 		}
+		l.hostFS = hostFS
 		l.startupTimer.Reached("seccomp filters installed")
 
 		if !l.noRootContainer.enabled {
@@ -1728,7 +1941,9 @@ func (l *Loader) run() error {
 	if err := l.k.Start(); err != nil {
 		return err
 	}
+	// LINT.IfChange
 	l.startupTimer.Reached("kernel started")
+	// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 	l.root.procArgs.StartupTimeline.End()
 	l.root.procArgs.StartupTimeline = nil
 	switch l.state {
@@ -1779,6 +1994,10 @@ func (l *Loader) startSubcontainer(spec *specs.Spec, conf *config.Config, cid st
 		return fmt.Errorf("trying to start a deleted container %q", cid)
 	}
 	if err := checkCoWDevices(spec, conf); err != nil {
+		return err
+	}
+
+	if err := l.checkSubcontainerHostFSAccess(conf, spec, goferMountConfs, devGoferFD != nil, cid); err != nil {
 		return err
 	}
 
@@ -1908,9 +2127,9 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	if err != nil {
 		return nil, nil, fmt.Errorf("importing fds: %w", err)
 	}
+	// CreateProcess takes its own reference if it succeeds.
+	defer fdTable.DecRef(ctx)
 	info.procArgs.StartupTimeline.Reached("FD table created")
-	// CreateProcess takes a reference on fdTable if successful. We won't need
-	// ours either way.
 	info.procArgs.FDTable = fdTable
 
 	if ttyFile != nil {
@@ -1987,23 +2206,29 @@ func (l *Loader) createContainerProcess(info *containerInfo) (*kernel.ThreadGrou
 	}
 	info.procArgs.StartupTimeline.Reached("exec user home resolved")
 
+	if ttyFile != nil {
+		if exposed, err := fdimport.ExposeConsole(ctx, info.procArgs.MountNamespace, info.procArgs.FDTable, ttyFile); err != nil {
+			log.Warningf("Console is not exposed in devpts: %v", err)
+		} else {
+			ttyFile = exposed
+		}
+	}
+
 	// Create and start the new process.
 	tg, _, err := l.k.CreateProcess(info.procArgs)
 	if err != nil {
 		return nil, nil, fmt.Errorf("creating process: %w", err)
 	}
-	// CreateProcess takes a reference on FDTable if successful.
-	info.procArgs.FDTable.DecRef(ctx)
 
 	// Install seccomp filters with the new task if there are any.
-	program, err := buildOCISeccompProgram(info.conf, info.spec)
+	filter, err := buildOCISeccompFilter(info.conf, info.spec)
 	if err != nil {
 		return nil, nil, err
 	}
-	if program != nil {
+	if filter != nil {
 		task := tg.Leader()
 		// NOTE: It seems Flags are ignored by runc so we ignore them too.
-		if err := task.AppendSyscallFilter(*program, true); err != nil {
+		if err := task.AppendSyscallFilter(*filter, true); err != nil {
 			return nil, nil, fmt.Errorf("appending seccomp filters: %w", err)
 		}
 		info.procArgs.StartupTimeline.Reached("OCI seccomp filters applied")
@@ -2032,32 +2257,43 @@ func (l *Loader) startGoferMonitor(info *containerInfo) {
 		log.Warningf("could not find a suitable gofer FD to monitor")
 		return
 	}
-	go func() {
-		log.Debugf("Monitoring gofer health for container %q", info.cid)
-		events := []unix.PollFd{
-			{
-				Fd:     int32(goferFD),
-				Events: unix.POLLHUP | unix.POLLRDHUP,
-			},
-		}
-		_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
-			// Use ppoll instead of poll because it's already allowed in seccomp.
-			n, err := unix.Ppoll(events, nil, nil)
-			return uintptr(n), 0, err
-		})
-		if err != nil {
-			panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
-		}
+	go l.monitorGofer(info.cid, goferFD)
+}
 
-		tg, _ := l.threadGroupFromID(execID{cid: info.cid})
-		if tg == nil {
-			return
-		}
-		log.Infof("Gofer socket disconnected, killing container %q", info.cid)
-		if err := l.signalAllProcesses(info.cid, int32(linux.SIGKILL)); err != nil {
-			log.Warningf("Error killing container %q after gofer stopped: %s", info.cid, err)
-		}
-	}()
+// monitorGofer waits for goferFD to disconnect and kills cid's processes if
+// any task in cid has not yet begun exiting. It returns true if SIGKILL was
+// sent (for testing).
+func (l *Loader) monitorGofer(cid string, goferFD int) bool {
+	log.Debugf("Monitoring gofer health for container %q", cid)
+	events := []unix.PollFd{
+		{
+			Fd:     int32(goferFD),
+			Events: unix.POLLHUP | unix.POLLRDHUP,
+		},
+	}
+	_, _, err := specutils.RetryEintr(func() (uintptr, uintptr, error) {
+		// Use ppoll instead of poll because it's already allowed in seccomp.
+		n, err := unix.Ppoll(events, nil, nil)
+		return uintptr(n), 0, err
+	})
+	if err != nil {
+		panic(fmt.Sprintf("Error monitoring gofer FDs: %s", err))
+	}
+
+	tg, err := l.threadGroupFromID(execID{cid: cid})
+	if tg == nil {
+		log.Debugf("Gofer socket disconnected for container %q, no running thread group (%v); skipping SIGKILL", cid, err)
+		return false
+	}
+	if !l.k.HasNonExitingContainerTasks(cid) {
+		log.Debugf("Gofer socket disconnected for container %q, but all tasks are exiting; skipping SIGKILL", cid)
+		return false
+	}
+	log.Infof("Gofer socket disconnected, killing container %q", cid)
+	if err := l.signalAllProcesses(cid, int32(linux.SIGKILL)); err != nil {
+		log.Warningf("Error killing container %q after gofer stopped: %s", cid, err)
+	}
+	return true
 }
 
 // destroySubcontainer stops a container if it is still running and cleans up
@@ -2171,11 +2407,11 @@ func (l *Loader) executeAsync(args *control.ExecArgs) (kernel.ThreadID, error) {
 		return 0, fmt.Errorf("creating limits: %w", err)
 	}
 
-	seccompProgram, err := buildOCISeccompProgram(l.root.conf, spec)
+	seccompFilter, err := buildOCISeccompFilter(l.root.conf, spec)
 	if err != nil {
 		return 0, err
 	}
-	args.SeccompProgram = seccompProgram
+	args.SeccompFilter = seccompFilter
 
 	// Start the process.
 	proc := control.Proc{Kernel: l.k}
@@ -2270,15 +2506,146 @@ func (l *Loader) waitContainer(cid string, waitStatus *uint32) error {
 func (l *Loader) waitRestore() error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.state == restored || l.state == restoreFailed {
-		return l.restoreErr
-	}
-	if l.state != restoringUnstarted && l.state != restoringStarted {
+	if l.state == created || l.state == started {
 		return fmt.Errorf("sandbox is not being restored, cannot wait for restore: state=%s", l.state)
 	}
-	log.Infof("Waiting for the sandbox to restore")
-	l.restoreDone.Wait()
+	return l.waitRestoreLocked()
+}
+
+// waitRestoreLocked waits until no restore is in progress and returns the
+// restore error, if any.
+//
+// +checklocks:l.mu
+func (l *Loader) waitRestoreLocked() error {
+	for l.state == restoringUnstarted || l.state == restoringStarted {
+		log.Infof("Waiting for the sandbox to restore")
+		l.restoreDone.Wait()
+	}
 	return l.restoreErr
+}
+
+var errLoaderDestroyed = errors.New("Loader destroyed")
+
+// resumeOp tracks one asynchronous checkpoint resume attempt.
+type resumeOp struct {
+	// done is closed when the resume no longer uses the kernel.
+	done chan struct{}
+	err  error
+}
+
+// finish records op's result and wakes its waiters. Must be called once.
+func (op *resumeOp) finish(err error) {
+	op.err = err
+	close(op.done)
+}
+
+// waitClosed waits until done is closed, until deadline if it is not zero,
+// after which it fails with pgalloc.ErrLoadWaitExpired, naming what did not
+// end.
+func waitClosed(done <-chan struct{}, deadline gtime.Time, what string) error {
+	if deadline.IsZero() {
+		<-done
+		return nil
+	}
+	// If done is closed at the deadline, or was before, the wait succeeded.
+	select {
+	case <-done:
+		return nil
+	default:
+	}
+	t := gtime.NewTimer(gtime.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-t.C:
+		return fmt.Errorf("%s, which a save may not race, is still running: %w", what, pgalloc.ErrLoadWaitExpired)
+	}
+}
+
+// waitPostRestoreForSave waits for the work that follows a restore, if the
+// sandbox was restored, before saving, until deadline if it is not zero, and
+// returns the restore's failure. It does not wait for the pages that the
+// restore still loads: the save waits for them itself (state.SaveOpts).
+// +checklocksexclude:l.mu
+func (l *Loader) waitPostRestoreForSave(deadline gtime.Time) error {
+	l.mu.Lock()
+	// Fail fast before restore starts under l.mu to avoid racing restoringStarted.
+	if l.state == created || l.state == restoringUnstarted {
+		defer l.mu.Unlock()
+		return fmt.Errorf("cannot checkpoint sandbox in state %s", l.state)
+	}
+	postRestored, err := l.postRestored, l.restoreErr
+	l.mu.Unlock()
+	if err != nil || postRestored == nil {
+		return err
+	}
+	if err := waitClosed(postRestored, deadline, "the work that follows the sandbox's restore"); err != nil {
+		return err
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.restoreErr
+}
+
+// startAsyncResume starts a background goroutine that runs a save's
+// post-resume work, work, and completes the save's checkpoint attempt, which
+// ended with saveErr (Loader.resume).
+//
+// Preconditions: The previous resume, if any, has finished.
+//
+// +checklocks:l.saveMu
+// +checklocksexclude:l.mu
+func (l *Loader) startAsyncResume(work func() error, saveErr error) error {
+	l.mu.Lock()
+	if l.resumeDisabled {
+		l.mu.Unlock()
+		return errLoaderDestroyed
+	}
+	op := &resumeOp{done: make(chan struct{})}
+	l.resumeOp = op
+	l.mu.Unlock()
+	go l.resume(op, work, saveErr)
+	return nil
+}
+
+// waitResumeForSave waits for an active checkpoint resume before saving, until
+// deadline if it is not zero.
+// +checklocksexclude:l.mu
+func (l *Loader) waitResumeForSave(deadline gtime.Time) error {
+	l.mu.Lock()
+	op := l.resumeOp
+	disabled := l.resumeDisabled
+	l.mu.Unlock()
+	if op != nil {
+		if err := waitClosed(op.done, deadline, "the save/restore binary's resume after the save before"); err != nil {
+			return err
+		}
+		if op.err != nil {
+			return op.err
+		}
+		// Recheck resumeDisabled in case Destroy ran while waiting.
+		l.mu.Lock()
+		disabled = l.resumeDisabled
+		l.mu.Unlock()
+	}
+	if disabled {
+		return errLoaderDestroyed
+	}
+	return nil
+}
+
+// waitResume waits for the latest checkpoint resume at call time to finish.
+// +checklocksexclude:l.mu
+func (l *Loader) waitResume() error {
+	l.mu.Lock()
+	op := l.resumeOp
+	l.mu.Unlock()
+	if op == nil {
+		return nil
+	}
+	<-op.done
+	return op.err
 }
 
 // +checklocksexclude:l.mu
@@ -2364,16 +2731,17 @@ func newRootNetworkNamespace(conf *config.Config, clock tcpip.Clock, userns *aut
 		if conf.EnableRaw && !specutils.HasCapabilities(capability.CAP_NET_RAW) {
 			return nil, fmt.Errorf("configuring network=host with raw sockets requires CAP_NET_RAW capability")
 		}
-		// No network namespacing support for hostinet yet, hence creator is nil.
-		return inet.NewRootNamespace(hostinet.NewStack(), nil, userns), nil
+		// The root namespace is backed by the host network stack. A child
+		// network namespace (unshare(CLONE_NEWNET)) cannot share it, and with a
+		// nil creator it gets no stack at all: no loopback device and
+		// EAFNOSUPPORT from socket(AF_INET). Give children the same
+		// loopback-only netstack that network=none uses instead: a working
+		// 127.0.0.1, and no device that reaches the host network.
+		creator := newSandboxNetstackCreator(conf, clock, uid)
+		return inet.NewRootNamespace(hostinet.NewStack(), creator, userns), nil
 
 	case config.NetworkNone, config.NetworkSandbox:
-		creator := &sandboxNetstackCreator{
-			clock:                    clock,
-			allowPacketEndpointWrite: conf.AllowPacketEndpointWrite,
-			allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
-			uid:                      uid,
-		}
+		creator := newSandboxNetstackCreator(conf, clock, uid)
 		s, err := creator.newEmptySandboxNetworkStack()
 		if err != nil {
 			return nil, err
@@ -2441,21 +2809,89 @@ func (c *sandboxNetstackCreator) newEmptySandboxNetworkStack() (*netstack.Stack,
 		}
 	}
 
+	// Like Linux's tcp_init(), limit receive buffers to 1/128 of memory, but
+	// not below the send buffer limit.
+	if mem := usage.MaximumTotalMemoryBytes; mem > 0 {
+		var opt tcpip.TCPReceiveBufferSizeRangeOption
+		if err := s.Stack.TransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, opt, err)
+		}
+		opt.Max = int(min(max(mem/128, tcp.MaxBufferSize), uint64(opt.Max)))
+		if err := s.Stack.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+			return nil, fmt.Errorf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+		}
+	}
+
+	if err := setTCPDelayedACK(s.Stack, c.tcpDelayedACK); err != nil {
+		return nil, err
+	}
+
 	return s, nil
 }
 
-// sandboxNetstackCreator implements kernel.NetworkStackCreator.
+// setTCPDelayedACK sets tcpip.TCPDelayedACKEnabled on s.
+func setTCPDelayedACK(s *stack.Stack, mode config.TCPDelayedACK) error {
+	opt := tcpip.TCPDelayedACKEnabled(mode == config.TCPDelayedACKEnabled)
+	if err := s.SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		return fmt.Errorf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, opt, opt, err)
+	}
+	return nil
+}
+
+// sandboxNetstackCreator implements inet.NetworkStackCreator and
+// inet.RestoreNetworkStackCreator.
 //
 // +stateify savable
 type sandboxNetstackCreator struct {
 	clock                    tcpip.Clock
 	allowPacketEndpointWrite bool
 	allowLiveTCPMigration    bool
+	tcpDelayedACK            config.TCPDelayedACK
 	uid                      uniqueid.Provider
 }
 
-// CreateStack implements kernel.NetworkStackCreator.CreateStack.
+var _ inet.RestoreNetworkStackCreator = (*sandboxNetstackCreator)(nil)
+
+func newSandboxNetstackCreator(conf *config.Config, clock tcpip.Clock, uid uniqueid.Provider) *sandboxNetstackCreator {
+	return &sandboxNetstackCreator{
+		clock:                    clock,
+		allowPacketEndpointWrite: conf.AllowPacketEndpointWrite,
+		allowLiveTCPMigration:    conf.AllowLiveTCPMigration,
+		tcpDelayedACK:            conf.TCPDelayedACK,
+		uid:                      uid,
+	}
+}
+
+// CreateStack implements inet.NetworkStackCreator.CreateStack.
+//
+// Like Linux, it creates the loopback interface administratively DOWN and with
+// no addresses. The application brings it up with RTM_NEWLINK (IFF_UP), at
+// which point netstack assigns the default loopback addresses, just as the
+// Linux kernel does. The initial network namespace is configured separately in
+// Network.CreateLinksAndRoutes and keeps its addresses and UP state.
+//
+// Without SIOCSIFFLAGS support, applications such as nsjail fail to bring
+// the loopback interface up with ioctl(2). See
+// https://github.com/google/gvisor/pull/15559.
 func (c *sandboxNetstackCreator) CreateStack() (inet.Stack, error) {
+	return c.createStack(false /* loopbackUp */)
+}
+
+// CreateStackForRestore implements
+// inet.RestoreNetworkStackCreator.CreateStackForRestore.
+//
+// TODO(gvisor.dev/issue/4595): Restore non-root network namespaces from their
+// saved state. Until then, the loopback interface of a restored namespace is
+// UP and has the default loopback addresses, which is the state that
+// applications usually leave it in.
+func (c *sandboxNetstackCreator) CreateStackForRestore() (inet.Stack, error) {
+	return c.createStack(true /* loopbackUp */)
+}
+
+// createStack creates a network stack with a loopback interface. If loopbackUp
+// is true, the loopback interface is UP and has the default loopback
+// addresses. Otherwise, it is DOWN and has no addresses.
+func (c *sandboxNetstackCreator) createStack(loopbackUp bool) (inet.Stack, error) {
 	s, err := c.newEmptySandboxNetworkStack()
 	if err != nil {
 		return nil, err
@@ -2468,13 +2904,18 @@ func (c *sandboxNetstackCreator) CreateStack() (inet.Stack, error) {
 		return nil, fmt.Errorf("loopback device should always have index %d, got %d", linux.LOOPBACK_IFINDEX, nicID)
 	}
 	link := sentryapi.DefaultLoopbackLink
-	linkEP := ethernet.New(loopback.New())
+	linkEP := ethernet.NewWithNetworkMTU(loopback.New())
 	opts := stack.NICOptions{
 		Name:               link.Name,
 		DeliverLinkPackets: true,
+		Disabled:           !loopbackUp,
+	}
+	var addrs []netip.Prefix
+	if loopbackUp {
+		addrs = link.Addresses
 	}
 
-	if err := n.createNICWithAddrs(nicID, linkEP, opts, link.Addresses); err != nil {
+	if err := n.createNICWithAddrs(nicID, linkEP, opts, addrs); err != nil {
 		return nil, err
 	}
 
@@ -2603,18 +3044,12 @@ func (l *Loader) signalForegrondProcessGroup(cid string, tgid kernel.ThreadID, s
 // signalAllProcesses that belong to specified container. It's a noop if the
 // container hasn't started or has exited.
 func (l *Loader) signalAllProcesses(cid string, signo int32) error {
-	if signo == int32(linux.SIGKILL) {
-		// Kill first: the pause below waits for every task to stop, which
-		// a task waiting for pages being loaded does only once it is
-		// killed (kernel.Task.killLocked), however long their reads take.
-		// Processes created meanwhile are killed below.
-		_ = l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
-	}
-	// Pause the kernel to prevent new processes from being created while
-	// the signal is delivered. This prevents process leaks when SIGKILL is
-	// sent to the entire container.
-	l.k.Pause()
-	defer l.k.Unpause()
+	// Avoid Kernel.Pause() here: pausing the whole sandbox can deadlock if a
+	// task is blocked in an uninterruptible syscall (e.g., a FUSE flush to an
+	// in-sandbox server). Fork safety for SIGKILL is enforced via TaskSet.mu
+	// (SendContainerSignal vs. TaskSet.newTask) and exec serialization via
+	// Kernel.extMu. Non-SIGKILL signals (e.g., SIGTERM, SIGSTOP) are
+	// best-effort against concurrent forks (gvisor.dev/issue/18360).
 	return l.k.SendContainerSignal(cid, &linux.SignalInfo{Signo: signo})
 }
 

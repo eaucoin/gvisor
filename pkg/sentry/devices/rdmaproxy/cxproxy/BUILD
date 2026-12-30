@@ -9,6 +9,7 @@ go_library(
     name = "cxproxy",
     srcs = [
         "cxproxy.go",
+        "geometry.go",
     ],
     visibility = [
         "//pkg/sentry:internal",
@@ -17,7 +18,9 @@ go_library(
     deps = [
         "//pkg/abi/ib",
         "//pkg/cleanup",
+        "//pkg/errors/linuxerr",
         "//pkg/hostarch",
+        "//pkg/log",
         "//pkg/sentry/devices/rdmaproxy",
         "//pkg/sentry/kernel",
     ],

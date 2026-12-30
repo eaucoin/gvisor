@@ -123,7 +123,7 @@ func (mm *MemoryManager) ArmDirtyTrackingInSteps(unit, step uint64) (steps int, 
 
 // checkDirtyTrackingUnit panics if unit is not a valid dirty tracking unit.
 func checkDirtyTrackingUnit(unit uint64) {
-	if unit < hostarch.PageSize || unit&(unit-1) != 0 {
+	if unit < uint64(hostarch.PageSize) || unit&(unit-1) != 0 {
 		panic(fmt.Sprintf("invalid dirty tracking unit %d", unit))
 	}
 }
@@ -248,7 +248,7 @@ func (pma *pma) armDirtyIfTracked() {
 func (mm *MemoryManager) disarmDirtyLocked(vseg vmaIterator, pseg pmaIterator, ar hostarch.AddrRange) pmaIterator {
 	unit := mm.dirtyUnit
 	if pseg.ValuePtr().huge {
-		unit = hostarch.HugePageSize
+		unit = hostarch.Addr(hostarch.HugePageSize)
 	} else if unit == 0 {
 		unit = DefaultDirtyTrackingUnit
 	}

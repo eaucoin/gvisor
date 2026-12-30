@@ -15,5 +15,5 @@ go_test(
     name = "summary_test",
     size = "small",
     srcs = ["summary_test.go"],
-    library = ":summary",
+    embed = [":summary"],
 )

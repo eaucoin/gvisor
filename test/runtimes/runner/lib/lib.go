@@ -191,20 +191,7 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 	if err != nil {
 		return nil, fmt.Errorf("TestsForShard() failed: %v", err)
 	}
-	indicesMap := make(map[int]struct{}, len(indices))
-	for _, i := range indices {
-		indicesMap[i] = struct{}{}
-	}
-	var testsNotInShard []string
-	for i, tc := range tests {
-		if _, found := indicesMap[i]; !found {
-			testsNotInShard = append(testsNotInShard, tc)
-		}
-	}
-	if len(testsNotInShard) > 0 {
-		log.Infof("Tests not in this shard: %s", strings.Join(testsNotInShard, ","))
-	}
-
+	selected := 0
 	var itests []testing.InternalTest
 	for i := 0; i < len(indices); i += batchSize {
 		var tcs []string
@@ -215,7 +202,6 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 		for _, tc := range indices[i:end] {
 			// Add test if not filtered.
 			if filter != nil && !filter(tests[tc]) {
-				log.Infof("Skipping test case %s\n", tests[tc])
 				continue
 			}
 			tcs = append(tcs, tests[tc])
@@ -224,6 +210,7 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 			// No tests to add to this batch.
 			continue
 		}
+		selected += len(tcs)
 		itests = append(itests, testing.InternalTest{
 			Name: fmt.Sprintf("batch_%d", len(itests)),
 			F: func(t *testing.T) {
@@ -257,6 +244,7 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 				select {
 				case <-done:
 					if err == nil {
+						t.Logf("%s", output)
 						fmt.Printf("PASS: (%v) %d tests passed\n", time.Since(now), len(tcs))
 						return
 					}
@@ -269,6 +257,7 @@ func getTests(ctx context.Context, d *dockerutil.Container, lang, image string, 
 		})
 	}
 
+	log.Infof("Selected %d of %d tests in this shard (%d tests across all shards)", selected, len(indices), len(tests))
 	return itests, nil
 }
 

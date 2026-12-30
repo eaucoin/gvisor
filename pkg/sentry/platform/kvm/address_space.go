@@ -193,8 +193,8 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 	mt := f.MemoryType()
 
 	// See block in mapLocked.
-	as.pageTables.Allocator.(*allocator).cpu = as.machine.Get()
-	defer as.machine.Put(as.pageTables.Allocator.(*allocator).cpu)
+	as.pageTables.Allocator.(*allocator).cpu = as.machine.getForPageTables()
+	defer as.machine.putForPageTables(as.pageTables.Allocator.(*allocator).cpu)
 
 	// Map the mappings in the sentry's address space (guest physical memory)
 	// into the application's address space (guest virtual memory).
@@ -206,7 +206,8 @@ func (as *addressSpace) MapFile(addr hostarch.Addr, f memmap.File, fr memmap.Fil
 		// lookup in our host page tables for this translation.
 		if precommit {
 			s := b.ToSlice()
-			for i := 0; i < len(s); i += hostarch.PageSize {
+			pageSize := int(hostarch.PageSize)
+			for i := 0; i < len(s); i += pageSize {
 				_ = s[i] // Touch to commit.
 			}
 		}
@@ -245,8 +246,8 @@ func (as *addressSpace) Unmap(addr hostarch.Addr, length uint64) {
 	defer as.mu.Unlock()
 
 	// See above & bluepill_allocator.go.
-	as.pageTables.Allocator.(*allocator).cpu = as.machine.Get()
-	defer as.machine.Put(as.pageTables.Allocator.(*allocator).cpu)
+	as.pageTables.Allocator.(*allocator).cpu = as.machine.getForPageTables()
+	defer as.machine.putForPageTables(as.pageTables.Allocator.(*allocator).cpu)
 	bluepill(as.pageTables.Allocator.(*allocator).cpu)
 
 	if prev := as.unmapLocked(addr, length); prev {
@@ -274,6 +275,11 @@ func (as *addressSpace) PreFork() {}
 
 // PostFork implements platform.AddressSpace.PostFork.
 func (as *addressSpace) PostFork() {}
+
+// PrepareForPtrace implements platform.AddressSpace.PrepareForPtrace.
+func (as *addressSpace) PrepareForPtrace(ctx context.Context, mm platform.MemoryManager) error {
+	return nil
+}
 
 // UserModifiedGS implements platform.AddressSpace.UserModifiedGS.
 func (as *addressSpace) UserModifiedGS(ctx context.Context, mm platform.MemoryManager) error {

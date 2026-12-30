@@ -22,11 +22,11 @@ import (
 	"debug/elf"
 	"encoding/base32"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"io"
 	"log"
-	"math"
 	"net/http"
 	"os"
 	"os/exec"
@@ -36,12 +36,14 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/runsc/config"
@@ -300,27 +302,35 @@ func isCgroupV2() bool {
 
 // ConfigForBenchmark returns the default configuration to use in benchmarks.
 // Debugging, tracing, and logging are disabled, and GKE production flags are
-// enabled to ensure accurate performance measurements.
+// enabled to ensure accurate performance measurements. Flags are applied
+// through the FlagSet so Config.IsFlagExplicitlySet retains them even when a
+// value matches the compiled default.
 func ConfigForBenchmark(b *testing.B) *config.Config {
 	testFlags := flag.NewFlagSet("bench", flag.ContinueOnError)
 	config.RegisterFlags(testFlags)
+	for _, kv := range []struct{ name, val string }{
+		{"allow-packet-socket-write", "true"},
+		{"allow-suid", "true"},
+		{"debug", "false"},
+		{"host-settings", config.HostSettingsEnforce.String()},
+		{"log-packets", "false"},
+		{"net-raw", "true"},
+		{"network", config.NetworkNone.String()},
+		{"oci-seccomp", "true"},
+		{"strace", "false"},
+		{"systemd-cgroup", strconv.FormatBool(isCgroupV2())},
+		// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
+		{"TESTONLY-unsafe-nonroot", "true"},
+		{"watchdog-action", "panic"},
+	} {
+		if err := testFlags.Set(kv.name, kv.val); err != nil {
+			b.Fatalf("error setting benchmark flag %s=%q: %v", kv.name, kv.val, err)
+		}
+	}
 	conf, err := config.NewFromFlags(testFlags)
 	if err != nil {
 		b.Fatalf("error loading configuration from flags: %v", err)
 	}
-	conf.AllowPacketEndpointWrite = true
-	conf.AllowSUID = true
-	conf.Debug = false
-	conf.EnableRaw = true
-	conf.HostSettings = config.HostSettingsEnforce
-	conf.LogPackets = false
-	conf.Network = config.NetworkNone
-	conf.OCISeccomp = true
-	conf.Strace = false
-	conf.SystemdCgroup = isCgroupV2()
-	// TODO: b/567596480 - Investigate running benchmarks with TestOnlyAllowRunAsCurrentUserWithoutChroot = false
-	conf.TestOnlyAllowRunAsCurrentUserWithoutChroot = true
-	conf.WatchdogAction = "panic"
 	return conf
 }
 
@@ -629,6 +639,56 @@ func RunCmd(cmd *exec.Cmd) error {
 	return WaitCmd(cmd)
 }
 
+// RunTestsAsRoot runs the named tests of the current test binary as root in a
+// new user namespace, and fails unless each of them passes. It skips when the
+// caller is already root, because the tests then run directly, and when the
+// host does not allow unprivileged user namespaces.
+func RunTestsAsRoot(t *testing.T, tests ...string) {
+	t.Helper()
+	if len(tests) == 0 {
+		t.Fatal("RunTestsAsRoot needs at least one test name")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("already root: the tests run directly")
+	}
+	cmd := exec.Command("/proc/self/exe", "-test.run=^("+strings.Join(tests, "|")+")$", "-test.v")
+	for _, env := range os.Environ() {
+		// Don't let the subprocess write the parent's test output files, or
+		// apply test sharding or test filters.
+		name, _, _ := strings.Cut(env, "=")
+		switch name {
+		case "TEST_PREMATURE_EXIT_FILE", "XML_OUTPUT_FILE", "GUNIT_OUTPUT", "TEST_TOTAL_SHARDS", "TEST_SHARD_INDEX", "TEST_SHARD_STATUS_FILE", "TESTBRIDGE_TEST_ONLY":
+			continue
+		}
+		cmd.Env = append(cmd.Env, env)
+	}
+	cmd.SysProcAttr = &unix.SysProcAttr{
+		Cloneflags:  unix.CLONE_NEWUSER,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+	var out strings.Builder
+	cmd.Stdout = &out
+	cmd.Stderr = &out
+	if err := StartCmd(cmd); err != nil {
+		if errors.Is(err, unix.EPERM) || errors.Is(err, unix.EACCES) || errors.Is(err, unix.ENOSPC) {
+			t.Skipf("unprivileged user namespaces are not available: %v", err)
+		}
+		t.Fatalf("failed to start the tests as root: %v", err)
+	}
+	if err := WaitCmd(cmd); err != nil {
+		t.Fatalf("tests as root failed: %v\n%s", err, out.String())
+	}
+	if strings.Contains(out.String(), "--- SKIP: ") {
+		t.Errorf("tests as root skipped a test:\n%s", out.String())
+	}
+	for _, name := range tests {
+		if !strings.Contains(out.String(), "--- PASS: "+name+" (") {
+			t.Errorf("%s did not pass as root:\n%s", name, out.String())
+		}
+	}
+}
+
 // Reaper reaps child processes, except those started by StartCmd.
 type Reaper struct {
 	// mu protects ch, which will be nil if the reaper is not running.
@@ -870,13 +930,16 @@ func TestIndicesForShard(numTests int) ([]int, error) {
 	shardIndex = partitionSize*(*partition-1) + shardIndex
 
 	// Calculate!
+	offset := 0
+	if target, ok := os.LookupEnv("TEST_TARGET"); ok {
+		h := fnv.New32a()
+		h.Write([]byte(target))
+		offset = int(h.Sum32() % uint32(shardTotal))
+	}
+
 	var indices []int
-	numBlocks := int(math.Ceil(float64(numTests) / float64(shardTotal)))
-	for i := 0; i < numBlocks; i++ {
-		pick := i*shardTotal + shardIndex
-		if pick < numTests {
-			indices = append(indices, pick)
-		}
+	for i := (shardIndex - offset + shardTotal) % shardTotal; i < numTests; i += shardTotal {
+		indices = append(indices, i)
 	}
 	return indices, nil
 }

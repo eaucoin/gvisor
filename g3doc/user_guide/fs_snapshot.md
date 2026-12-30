@@ -83,7 +83,7 @@ runsc create --fs-restore-image-path=<path> <container ID>
 gVisor also lets the workload *inside* the sandbox trigger filesystem
 checkpoints, without any external call to `runsc`.
 
-This functionality is configured entirely through OCI runtime spec
+This functionality is configured through OCI runtime spec
 **annotations** and is exposed to the workload through files under
 `/proc/gvisor/`.
 

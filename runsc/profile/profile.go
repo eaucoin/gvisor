@@ -90,8 +90,15 @@ type Opts struct {
 
 // Enabled returns true if any profile type is enabled.
 func (opts Opts) Enabled() bool {
-	for _, fd := range opts.FDs {
-		if fd != 0 {
+	return len(opts.FDs) > 0
+}
+
+// PprofEnabled returns true if any pprof profile type (Block, CPU, Heap, or
+// Mutex) is enabled. Execution tracing (Trace) does not use runtime/pprof.
+func (opts Opts) PprofEnabled() bool {
+	for kind := range opts.FDs {
+		switch kind {
+		case Block, CPU, Heap, Mutex:
 			return true
 		}
 	}
@@ -126,6 +133,9 @@ func MakeOpts(fds *FDArgs, gcInterval time.Duration) Opts {
 // data to the corresponding FDs in opts. It returns a function which will stop
 // profiling.
 func Start(opts Opts) func() {
+	if !opts.Enabled() {
+		return func() {}
+	}
 	var onStopProfiling []func()
 	stopProfiling := func() {
 		for _, f := range onStopProfiling {
@@ -196,6 +206,7 @@ func Start(opts Opts) func() {
 		file := os.NewFile(fd, "profile-heap")
 
 		onStopProfiling = append(onStopProfiling, func() {
+			runtime.GC()
 			if err := pprof.Lookup("heap").WriteTo(file, 0); err != nil {
 				log.Warningf("Error writing heap profile: %v", err)
 			}
@@ -269,12 +280,14 @@ func updatePath(path string, suffix string, isGofer bool) string {
 		//
 		// TODO(b/243183772): Merge gofer profile data with sentry profile data
 		// into a single file.
+		// LINT.IfChange
 		path += ".gofer"
 		if !strings.Contains(path, "%CID%") {
 			// Add the container ID to the path to avoid collisions with profile
 			// files from other gofers in multi-container sandboxes.
 			path += ".%CID%"
 		}
+		// LINT.ThenChange(../../tools/bootprofile/bootoutput/bootoutput.go)
 	}
 	return path
 }

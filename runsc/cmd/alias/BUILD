@@ -20,5 +20,5 @@ go_test(
     name = "alias_test",
     size = "small",
     srcs = ["aliases_test.go"],
-    library = ":alias",
+    embed = [":alias"],
 )

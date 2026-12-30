@@ -17,6 +17,7 @@ package control
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path"
 	"strings"
@@ -38,6 +39,11 @@ import (
 // Fs includes fs-related functions.
 type Fs struct {
 	Kernel *kernel.Kernel
+
+	// CheckDirectFSMount, if non-nil, is called before mounting a gofer
+	// filesystem with the "directfs" option. If nil, directfs mounts are
+	// rejected.
+	CheckDirectFSMount func() error
 }
 
 // Returns a referenced mount namespace for the given container ID,
@@ -125,6 +131,12 @@ func (f *fdReader) Read(p []byte) (int, error) {
 
 	// PRead reads from the explicit byte offset f.offset without modifying the
 	// file description's internal offset.
+	if f.offset == math.MaxInt64 {
+		return 0, io.EOF
+	}
+	if rem := math.MaxInt64 - f.offset; int64(len(p)) > rem {
+		p = p[:rem]
+	}
 	n, err := f.fd.PRead(f.ctx, usermem.BytesIOSequence(p), f.offset, vfs.ReadOptions{})
 	f.offset += n
 	return int(n), err
@@ -164,6 +176,12 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 	if len(o.FilePayload.Files) != 1 {
 		return ErrInvalidFiles
 	}
+	if o.Offset < 0 {
+		return fmt.Errorf("offset must be non-negative: %d", o.Offset)
+	}
+	if o.Size < 0 {
+		return fmt.Errorf("size must be non-negative: %d", o.Size)
+	}
 
 	output := o.FilePayload.Files[0]
 	ctx := f.Kernel.SupervisorContext()
@@ -175,17 +193,42 @@ func (f *Fs) Read(o *ReadOpts, _ *struct{}) error {
 
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)
+	if !root.Ok() {
+		return fmt.Errorf("cannot read file %s: mount namespace has no root", o.Path)
+	}
 	defer root.DecRef(ctx)
 
-	fd, err := f.Kernel.VFS().OpenAt(ctx, creds, &vfs.PathOperation{
-		Root:  root,
-		Start: root,
-		Path:  fspath.Parse(o.Path),
-	}, &vfs.OpenOptions{
-		Flags: linux.O_RDONLY,
+	vd, err := f.Kernel.VFS().GetDentryAt(ctx, creds, &vfs.PathOperation{
+		Root:         root,
+		Start:        root,
+		Path:         fspath.Parse(o.Path),
+		ResolveFlags: linux.RESOLVE_NO_MAGICLINKS,
+	}, &vfs.GetDentryOptions{})
+	if err != nil {
+		return fmt.Errorf("failed to resolve file %s: %w", o.Path, err)
+	}
+	defer vd.DecRef(ctx)
+
+	vdPop := &vfs.PathOperation{
+		Root:  vd,
+		Start: vd,
+	}
+	stat, err := f.Kernel.VFS().StatAt(ctx, creds, vdPop, &vfs.StatOptions{
+		Mask: linux.STATX_TYPE,
+		Sync: linux.AT_STATX_DONT_SYNC,
 	})
 	if err != nil {
-		return fmt.Errorf("failed to open file %s: %v", o.Path, err)
+		return fmt.Errorf("failed to stat file %s: %w", o.Path, err)
+	}
+	if stat.Mask&linux.STATX_TYPE == 0 || stat.Mode&linux.FileTypeMask != linux.ModeRegular {
+		return fmt.Errorf("file %s is not a regular file", o.Path)
+	}
+
+	fd, err := f.Kernel.VFS().OpenAt(ctx, creds, vdPop, &vfs.OpenOptions{
+		Flags: linux.O_RDONLY | linux.O_NONBLOCK | linux.O_NOCTTY | linux.O_LARGEFILE,
+	})
+	if err != nil {
+		return fmt.Errorf("failed to open file %s: %w", o.Path, err)
 	}
 	defer fd.DecRef(ctx)
 
@@ -223,6 +266,15 @@ type MountOpts struct {
 	urpc.FilePayload
 }
 
+func isDirectFSMount(fsType, data string) bool {
+	base, _, _ := strings.Cut(fsType, ".")
+	if base != "9p" && base != "gofer" {
+		return false
+	}
+	_, ok := vfs.GenericParseMountOptions(data)["directfs"]
+	return ok
+}
+
 // Mount is a RPC stub which mounts a filesystem into a container's mount namespace.
 func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	target := path.Clean(o.Target)
@@ -242,6 +294,19 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 		}
 	}()
 
+	fsType := o.FSType
+	if fsType == "gofer" {
+		fsType = "9p"
+	}
+	if isDirectFSMount(fsType, o.Data) {
+		if f.CheckDirectFSMount == nil {
+			return fmt.Errorf("directfs mounts are not permitted")
+		}
+		if err := f.CheckDirectFSMount(); err != nil {
+			return err
+		}
+	}
+
 	var cu cleanup.Cleanup
 	defer cu.Clean()
 
@@ -255,11 +320,6 @@ func (f *Fs) Mount(o *MountOpts, _ *struct{}) error {
 	creds := auth.NewRootCredentials(f.Kernel.RootUserNamespace())
 	root := mntns.Root(ctx)
 	defer root.DecRef(ctx)
-
-	fsType := o.FSType
-	if fsType == "gofer" {
-		fsType = "9p"
-	}
 
 	data := o.Data
 	goferFD := -1

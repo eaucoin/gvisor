@@ -21,6 +21,7 @@
 #include <stdio.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -32,7 +33,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
-#include "absl/memory/memory.h"
+#include "absl/strings/string_view.h"
 #include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "test/util/file_descriptor.h"
@@ -54,6 +55,95 @@ constexpr int kPositiveTimeoutMs = 60 * 1000;
 
 // The amount of time to wait for something unexpected to not occur.
 constexpr int kNegativeTimeoutMs = 3 * 1000;
+
+TEST(TcpConnectTest, RefusalIsReportedOnce) {
+  // A bound port without a listener refuses every connection attempt.
+  auto server = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  ASSERT_THAT(bind(server.get(), AsSockAddr(&addr), sizeof(addr)),
+              SyscallSucceeds());
+  socklen_t len = sizeof(addr);
+  ASSERT_THAT(getsockname(server.get(), AsSockAddr(&addr), &len),
+              SyscallSucceeds());
+
+  for (const bool nonblocking : {false, true}) {
+    SCOPED_TRACE(nonblocking);
+    auto client = ASSERT_NO_ERRNO_AND_VALUE(
+        Socket(AF_INET, SOCK_STREAM | (nonblocking ? SOCK_NONBLOCK : 0), 0));
+    ASSERT_THAT(
+        RetryEINTR(connect)(client.get(), AsSockAddr(&addr), len),
+        SyscallFailsWithErrno(nonblocking ? EINPROGRESS : ECONNREFUSED));
+    if (nonblocking) {
+      pollfd failed = {client.get(), POLLERR, 0};
+      ASSERT_THAT(RetryEINTR(poll)(&failed, 1, kPositiveTimeoutMs),
+                  SyscallSucceedsWithValue(1));
+      ASSERT_NE(failed.revents & POLLERR, 0);
+      int err;
+      socklen_t size = sizeof(err);
+      ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &size),
+                  SyscallSucceeds());
+      EXPECT_EQ(err, ECONNREFUSED) << strerror(err);
+    }
+    int err;
+    socklen_t size = sizeof(err);
+    ASSERT_THAT(getsockopt(client.get(), SOL_SOCKET, SO_ERROR, &err, &size),
+                SyscallSucceeds());
+    EXPECT_EQ(err, 0) << strerror(err);
+  }
+}
+
+TEST(TcpConnectTest, RefusalPreservesOnlyRequestedSourcePort) {
+  sockaddr_in server_addr = {};
+  server_addr.sin_family = AF_INET;
+  server_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  auto server = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+  socklen_t n = sizeof(server_addr);
+  ASSERT_THAT(bind(server.get(), AsSockAddr(&server_addr), n),
+              SyscallSucceeds());
+  ASSERT_THAT(getsockname(server.get(), AsSockAddr(&server_addr), &n),
+              SyscallSucceeds());
+  for (bool wildcard : {true, false}) {
+    for (bool fixed : {true, false}) {
+      SCOPED_TRACE(wildcard);
+      SCOPED_TRACE(fixed);
+      sockaddr_in local = {};
+      local.sin_family = AF_INET;
+      local.sin_addr.s_addr = htonl(wildcard ? INADDR_ANY : INADDR_LOOPBACK);
+      if (fixed) {
+        auto port = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_THAT(bind(port.get(), AsSockAddr(&local), sizeof(local)),
+                    SyscallSucceeds());
+        ASSERT_THAT(getsockname(port.get(), AsSockAddr(&local), &n),
+                    SyscallSucceeds());
+      }
+      {
+        auto client =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        ASSERT_THAT(bind(client.get(), AsSockAddr(&local), sizeof(local)),
+                    SyscallSucceeds());
+        ASSERT_THAT(getsockname(client.get(), AsSockAddr(&local), &n),
+                    SyscallSucceeds());
+        ASSERT_THAT(RetryEINTR(connect)(client.get(), AsSockAddr(&server_addr),
+                                        sizeof(server_addr)),
+                    SyscallFailsWithErrno(ECONNREFUSED));
+        auto contender =
+            ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+        if (fixed) {
+          EXPECT_THAT(bind(contender.get(), AsSockAddr(&local), sizeof(local)),
+                      SyscallFailsWithErrno(EADDRINUSE));
+        } else {
+          EXPECT_THAT(bind(contender.get(), AsSockAddr(&local), sizeof(local)),
+                      SyscallSucceeds());
+        }
+      }
+      auto after = ASSERT_NO_ERRNO_AND_VALUE(Socket(AF_INET, SOCK_STREAM, 0));
+      EXPECT_THAT(bind(after.get(), AsSockAddr(&local), sizeof(local)),
+                  SyscallSucceeds());
+    }
+  }
+}
 
 TEST_P(TCPSocketPairTest, TcpInfoSucceeds) {
   auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
@@ -776,6 +866,64 @@ TEST_P(TCPSocketPairTest, MsgTruncMsgPeek) {
   EXPECT_EQ(0, memcmp(received_data2, sent_data, sizeof(sent_data)));
 }
 
+// SO_PEEK_OFF is either rejected with EOPNOTSUPP (Linux before 6.10, or 6.12
+// for IPv6) or makes MSG_PEEK read from the peek offset and move it (later
+// Linux). Applications like pasta trust a successful setsockopt, so accepting
+// the option without honoring it corrupts the data they forward.
+TEST_P(TCPSocketPairTest, PeekOffRejectedOrHonored) {
+  // Hostinet ignores SO_PEEK_OFF instead of forwarding it to the host or
+  // failing.
+  SKIP_IF(IsRunningWithHostinet());
+
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  constexpr char kData[] = "0123456789";
+  constexpr int kDataLen = sizeof(kData) - 1;
+  ASSERT_THAT(RetryEINTR(send)(sockets->first_fd(), kData, kDataLen, 0),
+              SyscallSucceedsWithValue(kDataLen));
+
+  int off = 0;
+  EXPECT_THAT(setsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &off,
+                         sizeof(off) - 1),
+              SyscallFailsWithErrno(EINVAL));
+
+  int ret = setsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &off,
+                       sizeof(off));
+  const int err = errno;
+  int get = -1;
+  socklen_t get_len = sizeof(get);
+  if (ret != 0) {
+    EXPECT_EQ(ret, -1);
+    EXPECT_EQ(err, EOPNOTSUPP);
+    EXPECT_THAT(getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get,
+                           &get_len),
+                SyscallFailsWithErrno(EOPNOTSUPP));
+    return;
+  }
+
+  char buf[4] = {};
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 4, MSG_PEEK),
+              SyscallSucceedsWithValue(4));
+  EXPECT_EQ(absl::string_view(buf, 4), "0123");
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 4, MSG_PEEK),
+              SyscallSucceedsWithValue(4));
+  EXPECT_EQ(absl::string_view(buf, 4), "4567");
+  ASSERT_THAT(
+      getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get, &get_len),
+      SyscallSucceeds());
+  EXPECT_EQ(get, 8);
+
+  // A normal read consumes data from the start of the queue and moves the
+  // peek offset back by the same amount.
+  ASSERT_THAT(RetryEINTR(recv)(sockets->second_fd(), buf, 3, 0),
+              SyscallSucceedsWithValue(3));
+  EXPECT_EQ(absl::string_view(buf, 3), "012");
+  ASSERT_THAT(
+      getsockopt(sockets->second_fd(), SOL_SOCKET, SO_PEEK_OFF, &get, &get_len),
+      SyscallSucceeds());
+  EXPECT_EQ(get, 5);
+}
+
 TEST_P(TCPSocketPairTest, SetCongestionControlSucceedsForSupported) {
   // This is Linux's net/tcp.h TCP_CA_NAME_MAX.
   const int kTcpCaNameMax = 16;
@@ -897,6 +1045,46 @@ TEST_P(TCPSocketPairTest, TCPLingerTimeoutDefault) {
       SyscallSucceedsWithValue(0));
   EXPECT_EQ(get_len, sizeof(get));
   EXPECT_EQ(get, kDefaultTCPLingerTimeout);
+}
+
+TEST_P(TCPSocketPairTest, ReceiveAfterShutdownWrite) {
+  DisableSave setup;
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+  const int fd = sockets->first_fd();
+  const int peer = sockets->second_fd();
+  const struct timeval timeout = {.tv_sec = 10};
+  for (int sock : {fd, peer}) {
+    ASSERT_THAT(
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)),
+        SyscallSucceeds());
+  }
+  const int linger2 = -1;
+  ASSERT_THAT(
+      setsockopt(fd, IPPROTO_TCP, TCP_LINGER2, &linger2, sizeof(linger2)),
+      SyscallSucceeds());
+  ASSERT_THAT(shutdown(fd, SHUT_WR), SyscallSucceeds());
+
+  // The peer has received our FIN. Its reply acknowledges the FIN, so we
+  // enter FIN-WAIT-2 with a descriptor that is still open for reading.
+  char byte;
+  ASSERT_THAT(RetryEINTR(recv)(peer, &byte, 1, 0), SyscallSucceedsWithValue(0));
+  ASSERT_THAT(RetryEINTR(send)(peer, "a", 1, MSG_NOSIGNAL),
+              SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(recv)(fd, &byte, 1, 0), SyscallSucceedsWithValue(1));
+  ASSERT_EQ(byte, 'a');
+  struct tcp_info info = {};
+  socklen_t len = sizeof(info);
+  ASSERT_THAT(getsockopt(fd, IPPROTO_TCP, TCP_INFO, &info, &len),
+              SyscallSucceeds());
+  ASSERT_EQ(info.tcpi_state, TCP_FIN_WAIT2);
+
+  setup.reset();
+  MaybeSave();
+  const DisableSave after;
+  ASSERT_THAT(RetryEINTR(send)(peer, "b", 1, MSG_NOSIGNAL),
+              SyscallSucceedsWithValue(1));
+  ASSERT_THAT(RetryEINTR(recv)(fd, &byte, 1, 0), SyscallSucceedsWithValue(1));
+  EXPECT_EQ(byte, 'b');
 }
 
 TEST_P(TCPSocketPairTest, SetTCPLingerTimeoutLessThanZero) {
@@ -1412,11 +1600,58 @@ TEST_P(TCPSocketPairTest, CloseWithLingerOption) {
   ASSERT_THAT(RetryEINTR(write)(sockets->first_fd(), buf, sizeof(buf)),
               SyscallFailsWithErrno(EBADF));
 
-  // Close the socket.
+  // Close the socket. The peer is still open, but close() returns once the
+  // peer acknowledges the FIN, long before the linger timeout.
+  const DisableSave disable_save;  // Timing-related.
+  const absl::Time start = absl::Now();
   dupFd.reset();
+  EXPECT_LT(absl::Now() - start, absl::Seconds(sl.l_linger) / 2);
   // Write on dupFd should fail as all references for socket are removed.
   ASSERT_THAT(RetryEINTR(write)(dupFd.get(), buf, sizeof(buf)),
               SyscallFailsWithErrno(EBADF));
+
+  // The peer received the data and the FIN.
+  char got[sizeof(buf)];
+  ASSERT_THAT(RetryEINTR(read)(sockets->second_fd(), got, sizeof(got)),
+              SyscallSucceedsWithValue(sizeof(buf)));
+  EXPECT_THAT(RetryEINTR(read)(sockets->second_fd(), got, sizeof(got)),
+              SyscallSucceedsWithValue(0));
+}
+
+// Test that close does not linger in FIN-WAIT-2, after the peer acknowledged
+// the FIN that shutdown(SHUT_WR) sent.
+TEST_P(TCPSocketPairTest, CloseWithLingerOptionInFinWait2) {
+  auto sockets = ASSERT_NO_ERRNO_AND_VALUE(NewSocketPair());
+
+  struct linger sl = {
+      .l_onoff = 1,
+      .l_linger = 5,
+  };
+  ASSERT_THAT(
+      setsockopt(sockets->first_fd(), SOL_SOCKET, SO_LINGER, &sl, sizeof(sl)),
+      SyscallSucceeds());
+
+  // Send the FIN and wait until the peer acknowledges it.
+  ASSERT_THAT(shutdown(sockets->first_fd(), SHUT_WR), SyscallSucceeds());
+  const absl::Time deadline =
+      absl::Now() + absl::Milliseconds(kPositiveTimeoutMs);
+  int state;
+  do {
+    absl::SleepFor(absl::Milliseconds(10));
+    struct tcp_info info = {};
+    socklen_t info_len = sizeof(info);
+    ASSERT_THAT(getsockopt(sockets->first_fd(), IPPROTO_TCP, TCP_INFO, &info,
+                           &info_len),
+                SyscallSucceeds());
+    state = info.tcpi_state;
+  } while (state != TCP_FIN_WAIT2 && absl::Now() < deadline);
+  ASSERT_EQ(state, TCP_FIN_WAIT2);
+
+  // The peer is still open, but close() returns at once.
+  const DisableSave disable_save;  // Timing-related.
+  const absl::Time start = absl::Now();
+  ASSERT_THAT(close(sockets->release_first_fd()), SyscallSucceeds());
+  EXPECT_LT(absl::Now() - start, absl::Seconds(sl.l_linger) / 2);
 }
 
 TEST_P(TCPSocketPairTest, ResetWithSoLingerZeroTimeoutOption) {

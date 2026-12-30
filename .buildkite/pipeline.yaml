@@ -81,36 +81,30 @@ env:
 
 priority: ${PRIORITY:-0}
 steps:
-  # Run basic AMD64 smoke tests before preceding to other tests.
+  # PR builds run first-pass.yaml in a separate pipeline.
+  # For branch builds, make sure we run them here too.
   - <<: *common
-    <<: *source_test
-    label: ":fire: Smoke tests (AMD64)"
-    command: make smoke-tests
-    agents:
-      arch: "amd64"
-      queue: "default"
-  - <<: *common
-    <<: *source_test
-    env:
-      GLIBC_TUNABLES: glibc.pthread.rseq=0
-    label: ":fire: Smoke race tests"
-    command: make smoke-race-tests
+    label: ":buildkite: Upload first-pass steps"
+    if: build.pull_request.id == null
+    command: buildkite-agent pipeline upload .buildkite/first-pass.yaml
     agents:
       queue: "default"
 
-  # Run the remaining tests only if the smoke tests pass, so that a change
-  # that does not build or start does not use the other agents (presubmits
-  # only).
-  - wait: ~
-    if: build.branch != "master"
-
-  # Run ARM64 smoke tests alongside the other tests. Ideally, we would
-  # run this before the rest of the tests as with AMD64 smoke tests, but
-  # we are severely limited in ARM64 agent capacity.
+  # Run ARM64 smoke tests alongside the other tests. Ideally, this would run
+  # in first-pass.yaml with the AMD64 smoke tests, but ARM64 agent capacity is
+  # severely limited.
   - <<: *common
     <<: *source_test
     label: ":fire: Smoke tests (ARM64)"
     command: make smoke-tests
+    agents:
+      arch: "arm64"
+      queue: "arm64"
+
+  - <<: *common
+    <<: *source_test
+    label: ":soap: Lint (C++, ARM64)"
+    command: make lint-cc
     agents:
       arch: "arm64"
       queue: "arm64"
@@ -140,6 +134,25 @@ steps:
     commands:
       - "make build TARGETS=//pkg/..."
       - "make build OPTIONS='--build_tag_filters=-network_plugins' TARGETS='//runsc/...'"
+    agents:
+      arch: "arm64"
+      queue: "arm64"
+
+  # Build the coverage-instrumented binaries (which are tagged `manual`).
+  - <<: *common
+    <<: *source_test
+    label: ":world_map: Build coverage binaries (AMD64)"
+    commands:
+      - "make build TARGETS='//runsc:runsc_coverage //runsc:runsc_race_coverage //runsc/cmd/sentry:gvisor_sentry_coverage //runsc/cmd/sentry:gvisor_sentry_race_coverage'"
+    agents:
+      arch: "amd64"
+      queue: "default"
+
+  - <<: *common
+    <<: *source_test
+    label: ":world_map: Build coverage binaries (ARM64)"
+    commands:
+      - "make build TARGETS='//runsc:runsc_coverage //runsc:runsc_race_coverage //runsc/cmd/sentry:gvisor_sentry_coverage //runsc/cmd/sentry:gvisor_sentry_race_coverage'"
     agents:
       arch: "arm64"
       queue: "arm64"
@@ -240,6 +253,7 @@ steps:
     retry:
       <<: *retry_settings
     label: ":screwdriver: GPU Tests"
+    parallelism: 2
     commands:
       - make sudo TARGETS=//tools/gpu:main ARGS="install --latest"
       - make gpu-all-tests
@@ -256,6 +270,7 @@ steps:
   - <<: *common
     <<: *gpu_test
     label: ":female_supervillain: COS GPU Tests"
+    parallelism: 2
     commands:
       - make cos-gpu-all-tests
     agents:
@@ -287,8 +302,7 @@ steps:
     <<: *source_test
     label: ":ship: Release tests"
     commands:
-      - make BAZEL_OPTIONS=--config=x86_64 artifacts/x86_64
-      - make BAZEL_OPTIONS=--config=aarch64 artifacts/aarch64
+      - make artifacts-all
       - make release
     agents:
       arch: "amd64"
@@ -299,6 +313,8 @@ steps:
   - <<: *common
     label: ":package: Staged binaries consistency check"
     if: build.env("STAGED_BINARIES") != null
+    env:
+      DOCKER_BUILD: "false"
     commands:
       - make staged-binaries-check
     agents:
@@ -338,44 +354,8 @@ steps:
     agents:
       arch: "arm64"
       queue: "arm64"
-  - <<: *common
-    <<: *source_test
-    label: ":broom: Lint"
-    command: make lint
-    agents:
-      arch: "amd64"
-  - <<: *common
-    <<: *source_test
-    label: ":soap: Lint (C++)"
-    command: make lint-cc
-    agents:
-      arch: "amd64"
-  - <<: *common
-    <<: *source_test
-    label: ":scroll: Governance file sync check"
-    command: make governance-check
-    agents:
-      arch: "amd64"
-  - <<: *common
-    <<: *source_test
-    label: ":building_construction: Gazelle BUILD file check"
-    command: make gazelle-check
-    agents:
-      arch: "amd64"
-  - <<: *common
-    <<: *source_test
-    label: ":scales: Dependency license check"
-    command: make license-check
-    agents:
-      arch: "amd64"
 
   # Basic unit tests.
-  - <<: *common
-    <<: *source_test
-    label: ":golang: Nogo tests"
-    command: make nogo-tests
-    agents:
-      queue: "default"
   - <<: *common
     <<: *source_test
     label: ":test_tube: Unit tests (cgroupv1)"
@@ -386,10 +366,9 @@ steps:
       queue: "cgroupv1"
   - <<: *common
     <<: *source_test
-    label: ":test_tube: Unit tests (cgroupv2)"
-    command: make unit-tests
+    label: ":lock: Unit tests (lockdep, AMD64)"
+    command: make BAZEL_OPTIONS=--config=lockdep unit-tests
     agents:
-      cgroup: "v2"
       arch: "amd64"
       queue: "default"
   - <<: *common
@@ -409,28 +388,14 @@ steps:
       cgroup: "v1"
       arch: "amd64"
       queue: "cgroupv1"
-  - <<: *common
-    <<: *docker
-    # This variant is not really a source test, but we annotate it as such to
-    # avoid running binary-only tests for all variants of cgroups. It is
-    # sufficient to run cgroupv2 variants only for source changes.
-    <<: *source_test
-    label: ":test_tube: Container tests (cgroupv2)"
-    command: make container-tests
-    agents:
-      <<: *kvm_agents
-      cgroup: "v2"
-      arch: "amd64"
-      queue: "default"
 
   # All system call tests.
   - <<: *common
-    label: ":toolbox: System call tests (AMD64)"
-    command: make OPTIONS=--config=syscalls-amd64 syscall-tests
+    <<: *source_test
+    label: ":lock: System call tests (lockdep, AMD64)"
+    command: make BAZEL_OPTIONS=--config=lockdep OPTIONS=--config=syscalls-amd64-lockdep syscall-tests
     parallelism: 20
     agents:
-      <<: *platform_specific_agents
-      <<: *kvm_agents
       arch: "amd64"
       queue: "default"
   - <<: *common
@@ -444,7 +409,7 @@ steps:
   - <<: *common
     <<: *source_test_continuous
     label: ":muscle: System call tests (ARM64 64K)"
-    command: make BAZEL_OPTIONS=--config=syscalls-arm64-64k syscall-tests
+    command: make OPTIONS=--config=syscalls-arm64-64k syscall-tests
     parallelism: 10
     agents:
       arch: "arm64"
@@ -472,7 +437,7 @@ steps:
   - <<: *common
     <<: *source_test_continuous
     label: ":muscle: System call save restore tests (AMD64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=save_restore syscall-tests
+    command: make TARGETS=//test/syscalls:save_restore syscall-tests
     parallelism: 20
     agents:
       arch: "amd64"
@@ -481,7 +446,7 @@ steps:
   - <<: *common
     <<: *source_test_continuous
     label: ":muscle: System call save resume tests (ARM64)"
-    command: make BAZEL_OPTIONS=--test_tag_filters=save_resume syscall-tests
+    command: make TARGETS=//test/syscalls:save_resume syscall-tests
     parallelism: 10
     agents:
       arch: "arm64"
@@ -513,7 +478,9 @@ steps:
       queue: "cgroupv1"
   - <<: *common
     <<: *docker
-    # See above: not truly a source test.
+    # This variant is not really a source test, but we annotate it as such to
+    # avoid running binary-only tests for all variants of cgroups. It is
+    # sufficient to run cgroupv2 variants only for source changes.
     <<: *source_test
     label: ":docker: Docker tests (cgroupv2)"
     parallelism: 8
@@ -586,13 +553,6 @@ steps:
       arch: "amd64"
       queue: "default"
   - <<: *common
-    <<: *source_test
-    label: ":coffee: Do tests"
-    command: make do-tests
-    agents:
-      arch: "amd64"
-      queue: "default"
-  - <<: *common
     <<: *docker
     <<: *source_test
     label: ":person_in_lotus_position: KVM tests"
@@ -608,15 +568,6 @@ steps:
     <<: *source_test
     label: ":lock: Sandbox posture tests"
     command: make sandbox-posture-tests
-    agents:
-      arch: "amd64"
-      kernel: "modern"
-      queue: "default"
-  - <<: *common
-    <<: *docker
-    <<: *source_test
-    label: ":lock: Root tests"
-    command: make root-tests
     agents:
       arch: "amd64"
       kernel: "modern"
@@ -645,8 +596,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 1.7.31 tests"
-    command: make containerd-test-1.7.31
+    label: ":docker: Containerd 2.0.14 tests"
+    command: make containerd-test-2.0.14
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -654,8 +605,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 2.0.8 tests"
-    command: make containerd-test-2.0.8
+    label: ":docker: Containerd 2.3.7 tests"
+    command: make containerd-test-2.3.7
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -663,17 +614,8 @@ steps:
   - <<: *common
     <<: *docker
     <<: *source_test
-    label: ":docker: Containerd 2.1.7 tests"
-    command: make containerd-test-2.1.7
-    agents:
-      <<: *ubuntu_agents
-      <<: *containerd_agents
-      queue: "default"
-  - <<: *common
-    <<: *docker
-    <<: *source_test
-    label: ":docker: Containerd 2.2.3 tests"
-    command: make containerd-test-2.2.3
+    label: ":docker: Containerd 2.4.2 tests"
+    command: make containerd-test-2.4.2
     agents:
       <<: *ubuntu_agents
       <<: *containerd_agents
@@ -805,7 +747,6 @@ steps:
 
   # Bwrap tests.
   - <<: *common
-    <<: *docker
     <<: *source_test
     label: ":package: bwrap tests (AMD64)"
     command: make bwrap-tests
@@ -813,7 +754,6 @@ steps:
       arch: "amd64"
       queue: "default"
   - <<: *common
-    <<: *docker
     <<: *source_test
     label: ":package: bwrap tests (ARM64)"
     command: make bwrap-tests

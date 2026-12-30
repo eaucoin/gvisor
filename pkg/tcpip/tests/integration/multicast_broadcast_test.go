@@ -16,9 +16,11 @@ package multicast_broadcast_test
 
 import (
 	"bytes"
+	"net/netip"
 	"testing"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/checker"
@@ -31,7 +33,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/prependable"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
 	"gvisor.dev/gvisor/pkg/tcpip/tests/utils"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/udp"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -44,7 +45,7 @@ const (
 
 // TestPingMulticastBroadcast tests that responding to an Echo Request destined
 // to a multicast or broadcast address uses a unicast source address for the
-// reply.
+// reply, except for IPv4 where multicast/broadcast echo requests are ignored.
 func TestPingMulticastBroadcast(t *testing.T) {
 	const (
 		nicID = 1
@@ -54,50 +55,47 @@ func TestPingMulticastBroadcast(t *testing.T) {
 	tests := []struct {
 		name        string
 		protoNum    tcpip.NetworkProtocolNumber
-		rxICMP      func(*channel.Endpoint, tcpip.Address, tcpip.Address, uint8)
-		srcAddr     tcpip.Address
-		dstAddr     tcpip.Address
-		expectedSrc tcpip.Address
+		rxICMP      func(*channel.Endpoint, netip.Addr, netip.Addr, uint8)
+		srcAddr     netip.Addr
+		dstAddr     netip.Addr
+		expectedSrc netip.Addr
 	}{
 		{
 			name:        "IPv4 unicast",
 			protoNum:    header.IPv4ProtocolNumber,
-			dstAddr:     utils.Ipv4Addr.Address,
+			dstAddr:     utils.Ipv4Addr.Addr(),
 			srcAddr:     utils.RemoteIPv4Addr,
 			rxICMP:      utils.RxICMPv4EchoRequest,
-			expectedSrc: utils.Ipv4Addr.Address,
+			expectedSrc: utils.Ipv4Addr.Addr(),
 		},
 		{
-			name:        "IPv4 directed broadcast",
-			protoNum:    header.IPv4ProtocolNumber,
-			rxICMP:      utils.RxICMPv4EchoRequest,
-			srcAddr:     utils.RemoteIPv4Addr,
-			dstAddr:     utils.Ipv4SubnetBcast,
-			expectedSrc: utils.Ipv4Addr.Address,
+			name:     "IPv4 directed broadcast",
+			protoNum: header.IPv4ProtocolNumber,
+			rxICMP:   utils.RxICMPv4EchoRequest,
+			srcAddr:  utils.RemoteIPv4Addr,
+			dstAddr:  utils.Ipv4SubnetBcast,
 		},
 		{
-			name:        "IPv4 broadcast",
-			protoNum:    header.IPv4ProtocolNumber,
-			rxICMP:      utils.RxICMPv4EchoRequest,
-			srcAddr:     utils.RemoteIPv4Addr,
-			dstAddr:     header.IPv4Broadcast,
-			expectedSrc: utils.Ipv4Addr.Address,
+			name:     "IPv4 broadcast",
+			protoNum: header.IPv4ProtocolNumber,
+			rxICMP:   utils.RxICMPv4EchoRequest,
+			srcAddr:  utils.RemoteIPv4Addr,
+			dstAddr:  header.IPv4Broadcast,
 		},
 		{
-			name:        "IPv4 all-systems multicast",
-			protoNum:    header.IPv4ProtocolNumber,
-			rxICMP:      utils.RxICMPv4EchoRequest,
-			srcAddr:     utils.RemoteIPv4Addr,
-			dstAddr:     header.IPv4AllSystems,
-			expectedSrc: utils.Ipv4Addr.Address,
+			name:     "IPv4 all-systems multicast",
+			protoNum: header.IPv4ProtocolNumber,
+			rxICMP:   utils.RxICMPv4EchoRequest,
+			srcAddr:  utils.RemoteIPv4Addr,
+			dstAddr:  header.IPv4AllSystems,
 		},
 		{
 			name:        "IPv6 unicast",
 			protoNum:    header.IPv6ProtocolNumber,
 			rxICMP:      utils.RxICMPv6EchoRequest,
 			srcAddr:     utils.RemoteIPv6Addr,
-			dstAddr:     utils.Ipv6Addr.Address,
-			expectedSrc: utils.Ipv6Addr.Address,
+			dstAddr:     utils.Ipv6Addr.Addr(),
+			expectedSrc: utils.Ipv6Addr.Addr(),
 		},
 		{
 			name:        "IPv6 all-nodes multicast",
@@ -105,7 +103,7 @@ func TestPingMulticastBroadcast(t *testing.T) {
 			rxICMP:      utils.RxICMPv6EchoRequest,
 			srcAddr:     utils.RemoteIPv6Addr,
 			dstAddr:     header.IPv6AllNodesMulticastAddress,
-			expectedSrc: utils.Ipv6Addr.Address,
+			expectedSrc: utils.Ipv6Addr.Addr(),
 		},
 	}
 
@@ -145,6 +143,13 @@ func TestPingMulticastBroadcast(t *testing.T) {
 
 			test.rxICMP(e, test.srcAddr, test.dstAddr, ttl)
 			pkt := e.Read()
+			if !test.expectedSrc.IsValid() {
+				if pkt != nil {
+					defer pkt.DecRef()
+					t.Fatalf("unexpected ICMP response: %#v", pkt)
+				}
+				return
+			}
 			if pkt == nil {
 				t.Fatal("expected ICMP response")
 			}
@@ -175,7 +180,7 @@ func TestPingMulticastBroadcast(t *testing.T) {
 
 }
 
-func rxIPv4UDP(e *channel.Endpoint, src, dst tcpip.Address, data []byte) {
+func rxIPv4UDP(e *channel.Endpoint, src, dst netip.Addr, data []byte) {
 	payloadLen := header.UDPMinimumSize + len(data)
 	totalLen := header.IPv4MinimumSize + payloadLen
 	hdr := prependable.New(totalLen)
@@ -205,7 +210,7 @@ func rxIPv4UDP(e *channel.Endpoint, src, dst tcpip.Address, data []byte) {
 	}))
 }
 
-func rxIPv6UDP(e *channel.Endpoint, src, dst tcpip.Address, data []byte) {
+func rxIPv6UDP(e *channel.Endpoint, src, dst netip.Addr, data []byte) {
 	payloadLen := header.UDPMinimumSize + len(data)
 	hdr := prependable.New(header.IPv6MinimumSize + payloadLen)
 	u := header.UDP(hdr.Prepend(payloadLen))
@@ -243,11 +248,11 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 	tests := []struct {
 		name       string
 		proto      tcpip.NetworkProtocolNumber
-		remoteAddr tcpip.Address
-		localAddr  tcpip.AddressWithPrefix
-		rxUDP      func(*channel.Endpoint, tcpip.Address, tcpip.Address, []byte)
-		bindAddr   tcpip.Address
-		dstAddr    tcpip.Address
+		remoteAddr netip.Addr
+		localAddr  netip.Prefix
+		rxUDP      func(*channel.Endpoint, netip.Addr, netip.Addr, []byte)
+		bindAddr   netip.Addr
+		dstAddr    netip.Addr
 		expectRx   bool
 	}{
 		{
@@ -256,8 +261,8 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 			remoteAddr: utils.RemoteIPv4Addr,
 			localAddr:  utils.Ipv4Addr,
 			rxUDP:      rxIPv4UDP,
-			bindAddr:   utils.Ipv4Addr.Address,
-			dstAddr:    utils.Ipv4Addr.Address,
+			bindAddr:   utils.Ipv4Addr.Addr(),
+			dstAddr:    utils.Ipv4Addr.Addr(),
 			expectRx:   true,
 		},
 		{
@@ -267,7 +272,7 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 			localAddr:  utils.Ipv4Addr,
 			rxUDP:      rxIPv4UDP,
 			bindAddr:   header.IPv4Broadcast,
-			dstAddr:    utils.Ipv4Addr.Address,
+			dstAddr:    utils.Ipv4Addr.Addr(),
 			expectRx:   false,
 		},
 		{
@@ -276,7 +281,7 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 			remoteAddr: utils.RemoteIPv4Addr,
 			localAddr:  utils.Ipv4Addr,
 			rxUDP:      rxIPv4UDP,
-			dstAddr:    utils.Ipv4Addr.Address,
+			dstAddr:    utils.Ipv4Addr.Addr(),
 			expectRx:   true,
 		},
 
@@ -365,7 +370,7 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 			remoteAddr: utils.RemoteIPv4Addr,
 			localAddr:  utils.Ipv4Addr,
 			rxUDP:      rxIPv4UDP,
-			bindAddr:   utils.Ipv4Addr.Address,
+			bindAddr:   utils.Ipv4Addr.Addr(),
 			dstAddr:    header.IPv4AllSystems,
 			expectRx:   false,
 		},
@@ -373,7 +378,7 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 		// IPv6 has no notion of a broadcast.
 		{
 			name:       "IPv6 unicast binding to wildcard",
-			dstAddr:    utils.Ipv6Addr.Address,
+			dstAddr:    utils.Ipv6Addr.Addr(),
 			proto:      header.IPv6ProtocolNumber,
 			remoteAddr: utils.RemoteIPv6Addr,
 			localAddr:  utils.Ipv6Addr,
@@ -429,7 +434,7 @@ func TestIncomingMulticastAndBroadcast(t *testing.T) {
 				if diff := cmp.Diff(tcpip.ReadResult{
 					Count: buf.Len(),
 					Total: buf.Len(),
-				}, res, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+				}, res, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 					t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
 				}
 				if diff := cmp.Diff(data, buf.Bytes()); diff != "" {
@@ -449,11 +454,11 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 		nicID     = 1
 		localPort = 9000
 	)
-	loopbackBroadcast := testutil.MustParse4("127.255.255.255")
+	loopbackBroadcast := netip.AddrFrom4([4]byte{127, 255, 255, 255})
 
 	tests := []struct {
 		name          string
-		broadcastAddr tcpip.Address
+		broadcastAddr netip.Addr
 	}{
 		{
 			name:          "Subnet directed broadcast",
@@ -475,11 +480,8 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 				t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
 			}
 			protoAddr := tcpip.ProtocolAddress{
-				Protocol: header.IPv4ProtocolNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   tcpip.AddrFromSlice([]byte("\x7f\x00\x00\x01")),
-					PrefixLen: 8,
-				},
+				Protocol:          header.IPv4ProtocolNumber,
+				AddressWithPrefix: netip.MustParsePrefix("127.0.0.1/8"),
 			}
 			if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protoAddr, err)
@@ -564,7 +566,7 @@ func TestReuseAddrAndBroadcast(t *testing.T) {
 					if diff := cmp.Diff(tcpip.ReadResult{
 						Count: buf.Len(),
 						Total: buf.Len(),
-					}, result, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+					}, result, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 						t.Errorf("(eps[%d] write) eps[%d].Read: unexpected result (-want +got):\n%s", i, j, diff)
 					}
 					if diff := cmp.Diff([]byte(data), buf.Bytes()); diff != "" {
@@ -586,14 +588,15 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 	tests := []struct {
 		name          string
 		proto         tcpip.NetworkProtocolNumber
-		remoteAddr    tcpip.Address
-		localAddr     tcpip.AddressWithPrefix
-		rxUDP         func(*channel.Endpoint, tcpip.Address, tcpip.Address, []byte)
-		multicastAddr tcpip.Address
+		remoteAddr    netip.Addr
+		localAddr     netip.Prefix
+		rxUDP         func(*channel.Endpoint, netip.Addr, netip.Addr, []byte)
+		multicastAddr netip.Addr
+		withoutRoute  bool
 	}{
 		{
 			name:          "IPv4 unicast binding to unicast",
-			multicastAddr: tcpip.AddrFromSlice([]byte("\xe0\x01\x02\x03")),
+			multicastAddr: netip.AddrFrom4([4]byte{224, 1, 2, 3}),
 			proto:         header.IPv4ProtocolNumber,
 			remoteAddr:    utils.RemoteIPv4Addr,
 			localAddr:     utils.Ipv4Addr,
@@ -601,11 +604,20 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 		},
 		{
 			name:          "IPv6 broadcast-like address binding to wildcard",
-			multicastAddr: tcpip.AddrFromSlice([]byte("\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04")),
+			multicastAddr: netip.MustParseAddr("ff02::102:304"),
 			proto:         header.IPv6ProtocolNumber,
 			remoteAddr:    utils.RemoteIPv6Addr,
 			localAddr:     utils.Ipv6Addr,
 			rxUDP:         rxIPv6UDP,
+		},
+		{
+			name:          "IPv6 without route",
+			multicastAddr: netip.MustParseAddr("ff02::1234"),
+			proto:         header.IPv6ProtocolNumber,
+			remoteAddr:    netip.MustParseAddr("fe80::2"),
+			localAddr:     netip.MustParsePrefix("fe80::1/64"),
+			rxUDP:         rxIPv6UDP,
+			withoutRoute:  true,
 		},
 	}
 
@@ -656,7 +668,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 
 					// Set the route table so that UDP can find a NIC that is
 					// routable to the multicast address when the NIC isn't specified.
-					if !subTest.specifyNICID && !subTest.specifyNICAddr {
+					if !test.withoutRoute && !subTest.specifyNICID && !subTest.specifyNICAddr {
 						s.SetRouteTable([]tcpip.Route{
 							{
 								Destination: header.IPv6EmptySubnet,
@@ -686,7 +698,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 						memOpt.NIC = nicID
 					}
 					if subTest.specifyNICAddr {
-						memOpt.InterfaceAddr = test.localAddr.Address
+						memOpt.InterfaceAddr = test.localAddr.Addr()
 					}
 
 					// We should receive UDP packets to the group once we join the
@@ -704,7 +716,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 						if diff := cmp.Diff(tcpip.ReadResult{
 							Count: buf.Len(),
 							Total: buf.Len(),
-						}, result, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+						}, result, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 							t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
 						}
 						if diff := cmp.Diff(data, buf.Bytes()); diff != "" {
@@ -718,6 +730,7 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 					if err := ep.SetSockOpt(&removeOpt); err != nil {
 						t.Fatalf("ep.SetSockOpt(&%#v): %s", removeOpt, err)
 					}
+					test.rxUDP(e, test.remoteAddr, test.multicastAddr, data)
 					{
 						_, err := ep.Read(&buf, tcpip.ReadOptions{})
 						if _, ok := err.(*tcpip.ErrWouldBlock); !ok {
@@ -730,17 +743,61 @@ func TestUDPAddRemoveMembershipSocketOption(t *testing.T) {
 	}
 }
 
+func TestFindNICForMulticast(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		nicCount tcpip.NICID
+		want     tcpip.NICID
+	}{
+		{name: "eligible NICs", nicCount: 4, want: 3},
+		{name: "no eligible NIC", nicCount: 2, want: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv6.NewProtocol},
+			})
+			defer s.Close()
+
+			// The lowest IDs belong to loopback and a disabled interface.
+			for nicID := tcpip.NICID(1); nicID <= test.nicCount; nicID++ {
+				var ep stack.LinkEndpoint
+				addr := netip.PrefixFrom(utils.Ipv6Addr.Addr(), 64)
+				if nicID == 1 {
+					ep = loopback.New()
+					addr = netip.MustParsePrefix("::1/128")
+				} else {
+					channelEP := channel.New(0, defaultMTU, "")
+					defer channelEP.Close()
+					ep = channelEP
+				}
+				if err := s.CreateNIC(nicID, ep); err != nil {
+					t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
+				}
+				protoAddr := tcpip.ProtocolAddress{Protocol: header.IPv6ProtocolNumber, AddressWithPrefix: addr}
+				if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
+					t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protoAddr, err)
+				}
+			}
+			if err := s.DisableNIC(2); err != nil {
+				t.Fatalf("DisableNIC(2): %s", err)
+			}
+
+			if got := s.FindNICForMulticast(header.IPv6ProtocolNumber); got != test.want {
+				t.Errorf("FindNICForMulticast(IPv6) = %d, want %d", got, test.want)
+			}
+		})
+	}
+}
+
 func TestAddMembershipInterfacePrecedence(t *testing.T) {
 	const nicID = 1
-	multicastAddr := tcpip.AddrFromSlice([]byte("\xe0\x01\x02\x03"))
+	multicastAddr := netip.AddrFrom4([4]byte{224, 1, 2, 3})
 	proto := header.IPv4ProtocolNumber
 	// This address is nonsensical. If the precedence is correct, this should not
 	// matter, because ADD_IP_MEMBERSHIP should consider the interface index
 	// and use that before checking the address.
-	localAddr := tcpip.AddressWithPrefix{
-		Address:   testutil.MustParse4("8.0.8.0"),
-		PrefixLen: 24,
-	}
+	localAddr := netip.MustParsePrefix("8.0.8.0/24")
+
 	s := stack.New(stack.Options{
 		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
 		TransportProtocols: []stack.TransportProtocolFactory{udp.NewProtocol},
@@ -769,7 +826,7 @@ func TestAddMembershipInterfacePrecedence(t *testing.T) {
 
 	memOpt := tcpip.MembershipOption{MulticastAddr: multicastAddr}
 	memOpt.NIC = nicID
-	memOpt.InterfaceAddr = localAddr.Address
+	memOpt.InterfaceAddr = localAddr.Addr()
 
 	// Add membership should succeed when the interface index is specified,
 	// even if a bad interface address is specified.

@@ -333,10 +333,12 @@ func TestFSCheckpointCommand(t *testing.T) {
 		lostPath       string
 		all            bool
 		multipaths     bool
+		direct         bool
 		modifyManifest func(t *testing.T, imagePath string)
 	}{
 		{name: "root", savePath: "/", lostPath: "/homedir"},
 		{name: "all", savePath: "/", lostPath: "/homedir", all: true},
+		{name: "all_direct", savePath: "/", lostPath: "/homedir", all: true, direct: true},
 		{name: "homedir", savePath: "/homedir", lostPath: "/lost-dir"},
 		{name: "multipath", multipaths: true},
 		{
@@ -521,6 +523,9 @@ func TestFSCheckpointCommand(t *testing.T) {
 				t.Fatalf("Error creating temp dir: %v", err)
 			}
 			defer os.RemoveAll(imagePath)
+			if tc.direct {
+				skipUnlessDirectIO(t, imagePath)
+			}
 
 			fsSavePathArg := tc.savePath
 			if tc.all {
@@ -536,6 +541,7 @@ func TestFSCheckpointCommand(t *testing.T) {
 				paths = []string{fsSavePathArg}
 			}
 			if err := conts[0].FSSave(conf, imagePath, sandbox.FSSaveOpts{
+				Direct:          tc.direct,
 				ExitAfterSaving: true,
 				Paths:           paths,
 			}); err != nil {
@@ -689,6 +695,14 @@ func TestFSCheckpointCommand(t *testing.T) {
 // trigger a checkpoint. The workload resumes after checkpoint is triggered. Also checks that the
 // procfs checkpoint file blocks reads until checkpoint/restore completes.
 func TestCheckpointRestoreAnnotation(t *testing.T) {
+	for _, direct := range []bool{false, true} {
+		t.Run(fmt.Sprintf("direct=%t", direct), func(t *testing.T) {
+			testCheckpointRestoreAnnotation(t, direct)
+		})
+	}
+}
+
+func testCheckpointRestoreAnnotation(t *testing.T, direct bool) {
 	conf := testutil.TestConfig(t)
 
 	rootDir, cleanup, err := testutil.SetupRootDir()
@@ -717,6 +731,9 @@ func TestCheckpointRestoreAnnotation(t *testing.T) {
 		t.Fatalf("os.MkdirTemp() failed: %v", err)
 	}
 	defer os.RemoveAll(dir)
+	if direct {
+		skipUnlessDirectIO(t, dir)
+	}
 	if err := os.Chmod(dir, 0777); err != nil {
 		t.Fatalf("error chmoding file: %q, %v", dir, err)
 	}
@@ -727,6 +744,9 @@ func TestCheckpointRestoreAnnotation(t *testing.T) {
 	testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.resume"] = "true"
 	// Use compression=none to force the creation of multiple files.
 	testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.compression"] = "none"
+	if direct {
+		testSpecs[0].Annotations["dev.gvisor.internal.checkpoint.direct"] = "true"
+	}
 
 	// Expose procfs files in the second container.
 	testSpecs[1].Annotations["dev.gvisor.internal.checkpoint.enable"] = "true"
@@ -818,8 +838,10 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 		path       string
 		lostPath   string
 		multipaths bool
+		direct     bool
 	}{
 		{name: "root", path: "/", lostPath: "/homedir"},
+		{name: "root_direct", path: "/", lostPath: "/homedir", direct: true},
 		{name: "homedir", path: "/homedir", lostPath: "/lost-dir"},
 		{name: "multipaths", path: "/homedir", lostPath: "/lost-dir", multipaths: true},
 	} {
@@ -868,6 +890,9 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 				t.Fatalf("Error creating temp dir: %v", err)
 			}
 			defer os.RemoveAll(imagePath)
+			if tc.direct {
+				skipUnlessDirectIO(t, imagePath)
+			}
 
 			// Start containers which sleep.
 			testAppSleepArgv := []string{"/app", "reaper"}
@@ -949,6 +974,9 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 			// options, but files in /proc/gvisor are enabled on a per-container basis.
 			saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.path"] = imagePath
 			saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.resume"] = "true"
+			if tc.direct {
+				saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.direct"] = "true"
+			}
 			if tc.multipaths {
 				saveSpecs[0].Annotations["dev.gvisor.internal.fscheckpoint.paths"] = fmt.Sprintf("%s:%s,%s:%s", rootName, tc.path, subName, tc.path)
 			} else if tc.path != "/" {
@@ -991,8 +1019,8 @@ func TestFSCheckpointAnnotation(t *testing.T) {
 				t.Fatalf("Error saving filesystem checkpoint from container 1, ws: %v, err: %v", ws, err)
 			}
 
-			// The annotation resumes execution after saving. Destroy the whole
-			// sandbox instead of signaling sub-containers after the root exits.
+			// The annotation resumes execution after saving, so stop and reap the
+			// sandbox before restoring it.
 			if err := conts[0].Destroy(); err != nil {
 				t.Fatalf("Error destroying checkpointed sandbox: %v", err)
 			}
@@ -1788,6 +1816,105 @@ func TestMultiContainerCheckpointRestoreJoinCgroupNamespace(t *testing.T) {
 	}
 }
 
+// TestMultiContainerCheckpointRestoreStartSubcontainer checks that `runsc start`
+// on a sub-container of a restoring sandbox restores that sub-container.
+func TestMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T) {
+	for name, conf := range configs(t, true /* noOverlay */) {
+		t.Run(name+"/start", func(t *testing.T) {
+			testMultiContainerCheckpointRestoreStartSubcontainer(t, conf, false /* explicitRestore */)
+		})
+		t.Run(name+"/restore", func(t *testing.T) {
+			testMultiContainerCheckpointRestoreStartSubcontainer(t, conf, true /* explicitRestore */)
+		})
+	}
+}
+
+func testMultiContainerCheckpointRestoreStartSubcontainer(t *testing.T, conf *config.Config, explicitRestore bool) {
+	setupTestRootDir(t, conf)
+
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "checkpoint-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding file: %q, %v", dir, err)
+	}
+
+	podSpecs, ids := createSpecs(sleepCmd, sleepCmd)
+	conts, cleanup, err := startContainers(conf, podSpecs, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+	if err := conts[0].Checkpoint(conf, dir, sandbox.CheckpointOpts{}); err != nil {
+		t.Fatalf("error checkpointing: %v", err)
+	}
+
+	newIDs := []string{testutil.RandomContainerID(), testutil.RandomContainerID()}
+	podSpecs[1].Annotations[specutils.ContainerdSandboxIDAnnotation] = newIDs[0]
+	cgroupPath := "/" + newIDs[0]
+	subtreeControlErr := unix.Access("/sys/fs/cgroup/cgroup.subtree_control", unix.W_OK)
+	if subtreeControlErr == nil {
+		// Give the restored sandbox a CPU limit below its lifecycle CPU limit.
+		podSpecs[0].Linux = &specs.Linux{
+			CgroupsPath: cgroupPath,
+			Resources: &specs.LinuxResources{
+				CPU: &specs.LinuxCPU{Quota: new(int64(25000)), Period: new(uint64(100000))},
+			},
+		}
+	}
+	restored := make([]*Container, 0, len(podSpecs))
+	for i, spec := range podSpecs {
+		bundle, cleanupBundle, err := testutil.SetupBundleDir(spec)
+		if err != nil {
+			t.Fatalf("error setting up bundle: %v", err)
+		}
+		defer cleanupBundle()
+		c, err := New(conf, Args{ID: newIDs[i], Spec: spec, BundleDir: bundle, CheckpointDirPath: dir})
+		if err != nil {
+			t.Fatalf("error creating container %q: %v", newIDs[i], err)
+		}
+		defer c.Destroy()
+		restored = append(restored, c)
+	}
+	if subtreeControlErr == nil {
+		// The subcontainer was created with a copy of the original limit.
+		res := &specs.LinuxResources{CPU: &specs.LinuxCPU{Quota: new(int64(50000)), Period: new(uint64(100000))}}
+		if err := restored[0].Update(conf, res); err != nil {
+			t.Fatalf("error updating the root container's CPU limit: %v", err)
+		}
+	}
+	if err := restored[0].Restore(conf, dir, sandbox.RestoreOpts{DirectIO: sandbox.DirectIOOff}); err != nil {
+		t.Fatalf("error restoring the root container: %v", err)
+	}
+	if explicitRestore {
+		err = restored[1].Restore(conf, dir, sandbox.RestoreOpts{DirectIO: sandbox.DirectIOOff})
+	} else {
+		err = restored[1].Start(conf)
+	}
+	if err != nil {
+		t.Fatalf("error starting the sub-container in a restoring sandbox: %v", err)
+	}
+	if err := restored[0].WaitRestore(); err != nil {
+		t.Fatalf("error waiting for restore: %v", err)
+	}
+	if _, err := executeCombinedOutput(conf, restored[1], nil, "/bin/true"); err != nil {
+		t.Errorf("error executing in the restored sub-container: %v", err)
+	}
+	if subtreeControlErr != nil {
+		t.Logf("Skipping cpu.max check: cgroup.subtree_control is unavailable: %v", subtreeControlErr)
+		return
+	}
+	cpuMax, err := os.ReadFile(filepath.Join("/sys/fs/cgroup", cgroupPath, "cpu.max"))
+	if err != nil {
+		t.Fatalf("error reading the sandbox CPU limit: %v", err)
+	}
+	if got, want := strings.TrimSpace(string(cpuMax)), "50000 100000"; got != want {
+		t.Errorf("sandbox cpu.max is %q after the last container was restored, want %q", got, want)
+	}
+}
+
 // restoreNoRootContainer restores imagePath into a new sandbox sbID with no root
 // container, then restores subSpecs in checkpoint order.
 func restoreNoRootContainer(t *testing.T, conf *config.Config, imagePath, sbID string, subSpecs []*specs.Spec) (*Container, []*Container) {
@@ -1837,13 +1964,8 @@ func checkpointNoRootContainer(t *testing.T, conf *config.Config, sb *Container,
 		t.Fatalf("error checkpointing sandbox: %v", err)
 	}
 	// The sandbox exits without waiting for `runsc delete`.
-	if err := testutil.Poll(func() error {
-		if sandboxRunning(t, sb) {
-			return fmt.Errorf("sandbox %q still running", sb.ID)
-		}
-		return nil
-	}, 10*time.Second); err != nil {
-		t.Fatalf("sandbox did not exit after checkpoint: %v", err)
+	if sandboxRunning(t, sb) {
+		t.Fatalf("sandbox %q still running after checkpoint", sb.ID)
 	}
 }
 

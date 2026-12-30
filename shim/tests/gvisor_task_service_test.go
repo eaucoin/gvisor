@@ -24,7 +24,7 @@ import (
 	"testing"
 	"time"
 
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	"github.com/containerd/ttrpc"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	pb "gvisor.dev/gvisor/pkg/shim/v1/taskserver/task_server_go_proto"
@@ -108,7 +108,7 @@ func TestGvisorTaskService(t *testing.T) {
 			t.Run("Version", func(t *testing.T) {
 				req := &pb.VersionRequest{}
 				resp := &pb.VersionResponse{}
-				if err := client.Call(t.Context(), "gvisor.task.TaskService", "Version", req, resp); err != nil {
+				if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Version", req, resp); err != nil {
 					t.Fatalf("Version failed: %v", err)
 				}
 				if resp.GetVersion() == "" {
@@ -123,7 +123,7 @@ func TestGvisorTaskService(t *testing.T) {
 					Id: id,
 				}
 				resp := &pb.StateResponse{}
-				if err := client.Call(t.Context(), "gvisor.task.TaskService", "State", req, resp); err != nil {
+				if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "State", req, resp); err != nil {
 					t.Fatalf("State failed: %v", err)
 				}
 				if resp.GetId() != id {
@@ -144,7 +144,7 @@ func TestGvisorTaskService(t *testing.T) {
 					},
 				}
 				resp := &pb.StateResponse{}
-				if err := client.Call(t.Context(), "gvisor.task.TaskService", "State", req, resp); err != nil {
+				if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "State", req, resp); err != nil {
 					t.Fatalf("State failed: %v", err)
 				}
 
@@ -174,7 +174,7 @@ func TestGvisorTaskService(t *testing.T) {
 				initialFileCount := len(files)
 				reqNoDebug := &pb.StateRequest{Id: id}
 				respNoDebug := &pb.StateResponse{}
-				if err := client.Call(t.Context(), "gvisor.task.TaskService", "State", reqNoDebug, respNoDebug); err != nil {
+				if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "State", reqNoDebug, respNoDebug); err != nil {
 					t.Fatalf("State without debug failed: %v", err)
 				}
 				filesAfter, err := os.ReadDir(logDir)
@@ -199,7 +199,7 @@ func TestGvisorTaskService(t *testing.T) {
 					LeaveRunning: leaveRunning,
 				}
 				resp := &pb.CheckpointResponse{}
-				err = client.Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", req, resp)
+				err = client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", req, resp)
 				if err != nil {
 					t.Fatalf("Checkpoint failed: %v", err)
 				}
@@ -221,7 +221,7 @@ func TestGvisorTaskService(t *testing.T) {
 					FsPath:       "all-tmpfs",
 				}
 				resp := &pb.CheckpointResponse{}
-				err = client.Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", req, resp)
+				err = client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", req, resp)
 				if err != nil {
 					t.Fatalf("FSCheckpoint failed: %v", err)
 				}
@@ -247,7 +247,7 @@ func TestGvisorTaskService(t *testing.T) {
 						WaitType: wt.val,
 					}
 					resp := &pb.WaitResponse{}
-					err := client.Call(ctx, "gvisor.task.TaskService", "Wait", req, resp)
+					err := client.Call(ctx, "gvisor.task.TTRPCTaskService", "Wait", req, resp)
 					if wt.expectTimeout {
 						if err != nil {
 							if !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "context deadline exceeded") && !strings.Contains(err.Error(), "did not terminate successfully") {
@@ -270,7 +270,7 @@ func TestGvisorTaskService(t *testing.T) {
 	}
 }
 
-func setupSandboxWithSpec(t *testing.T, containerd *shimutils.MockContainerd, spec *specs.Spec) (*shimutils.Container, task.TaskService) {
+func setupSandboxWithSpec(t *testing.T, containerd *shimutils.MockContainerd, spec *specs.Spec) (*shimutils.Container, task.TTRPCTaskService) {
 	t.Helper()
 	sandbox, err := shimutils.NewContainer(spec, containerd)
 	if err != nil {

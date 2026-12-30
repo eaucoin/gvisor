@@ -60,18 +60,24 @@ Next, build and run the container:
 
 ```bash
 # Clone the gVisor repository
-$ git clone https://github.com/google/gvisor.git
+$ git clone https://github.com/gvisor/gvisor.git
 $ cd gvisor
 
 # Build & run the systemd-ubuntu container in gVisor
 $ docker build -t systemd-ubuntu images/systemd-user/systemd-ubuntu
-$ docker run --runtime=runsc --tmpfs /run --tmpfs /home:exec --privileged -d --name dev --hostname dev -p 127.0.0.1:2222:22 systemd-ubuntu
+$ docker run --runtime=runsc --tmpfs /run --tmpfs /home:exec \
+      --security-opt writable-cgroups=true \
+      --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+      -d --name dev --hostname dev -p 127.0.0.1:2222:22 systemd-ubuntu
 ```
 
-It is important to note that when used with gVisor, `--privileged` does *not*
-give any extra host privilege to the application running in the sandbox; gVisor
-*simulates* the extra privileges (such as capabilities) that are observed by the
-sandboxed application.
+It is important to note that when used with gVisor, these flags do *not* give
+any extra host privilege to the application running in the sandbox.
+`--security-opt writable-cgroups=true` mounts `/sys/fs/cgroup` read-write, so
+that systemd can create a cgroup for each service; this is gVisor's own cgroup
+filesystem, not the host's. `--cap-add SYS_ADMIN` and `--cap-add NET_ADMIN` let
+systemd isolate services in their own mount and network namespaces; gVisor
+*simulates* these capabilities for the sandboxed application.
 
 Inside the container:
 
@@ -209,7 +215,10 @@ repository we cloned earlier:
 $ docker build -t systemd-debian-gnome \
       -f images/systemd-user/systemd-debian-gnome/Dockerfile.x86_64 \
       images/systemd-user/systemd-debian-gnome
-$ docker run -d --name gnome --runtime=runsc --shm-size=1g --privileged -p 127.0.0.1:3389:3389 systemd-debian-gnome
+$ docker run -d --name gnome --runtime=runsc --shm-size=1g \
+      --security-opt writable-cgroups=true \
+      --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+      -p 127.0.0.1:3389:3389 systemd-debian-gnome
 ```
 
 The sandboxed GNOME workstation is exposed through RDP on port 3389, which can
@@ -238,7 +247,10 @@ In addition to Debian-based distributions, RHEL-based images work too. For
 example:
 
 ```bash
-$ docker run -d --runtime=runsc --privileged --name dev-rhel --hostname dev-rhel registry.access.redhat.com/ubi10/ubi-init
+$ docker run -d --runtime=runsc \
+      --security-opt writable-cgroups=true \
+      --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+      --name dev-rhel --hostname dev-rhel registry.access.redhat.com/ubi10/ubi-init
 $ docker exec -it dev-rhel bash
 [root@dev-rhel /]# uname -r
 4.19.0-gvisor
@@ -435,7 +447,7 @@ chert@dev:~$
 A number of other popular services, including Apache, PostgreSQL, MariaDB,
 Redis, and Docker, have been tested to work under systemd in gVisor. These
 services are now a part of gVisor's
-[integration test suite](https://github.com/google/gvisor/blob/master/test/e2e/systemd_test.go).
+[integration test suite](https://github.com/gvisor/gvisor/blob/master/test/e2e/systemd_test.go).
 
 ## Sandboxed agentic desktop access
 
@@ -478,14 +490,17 @@ Build and run the GNOME image on the GPU instance:
 
 ```bash
 # Clone the gVisor repository
-$ git clone https://github.com/google/gvisor.git
+$ git clone https://github.com/gvisor/gvisor.git
 $ cd gvisor
 
 # Build & run the systemd-debian-gnome container in gVisor
 $ docker build -t systemd-debian-gnome \
       -f images/systemd-user/systemd-debian-gnome/Dockerfile.x86_64 \
       images/systemd-user/systemd-debian-gnome
-$ docker run -d --name gnome --runtime=runsc --shm-size=1g --privileged -p 127.0.0.1:3389:3389 systemd-debian-gnome
+$ docker run -d --name gnome --runtime=runsc --shm-size=1g \
+      --security-opt writable-cgroups=true \
+      --cap-add SYS_ADMIN --cap-add NET_ADMIN \
+      -p 127.0.0.1:3389:3389 systemd-debian-gnome
 ```
 
 At this point, it is a good idea to use an RDP client to access the container as

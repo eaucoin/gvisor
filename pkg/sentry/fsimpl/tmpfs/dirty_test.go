@@ -24,10 +24,10 @@ import (
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fspath"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -129,7 +129,7 @@ func TestDirtyTrackingDiskBackedWrite(t *testing.T) {
 				pgalloc.TestOnlyDisableDirtyMarkPath(pgalloc.DirtyMarkTmpfsWrite)
 				t.Cleanup(func() { pgalloc.TestOnlyDisableDirtyMarkPath(pgalloc.DirtyMarkNone) })
 			}
-			write(0, bytes.Repeat([]byte{'a'}, 3*hostarch.PageSize))
+			write(0, bytes.Repeat([]byte{'a'}, 3*checkpointimage.PageSize))
 			want := uint64(0)
 			if disabled {
 				want = 3
@@ -137,7 +137,7 @@ func TestDirtyTrackingDiskBackedWrite(t *testing.T) {
 			if v := endEpoch(); v.Escapes != want {
 				t.Errorf("first write: %d escapes %v, want %d", v.Escapes, v.First, want)
 			}
-			write(hostarch.PageSize+10, []byte("rewritten"))
+			write(checkpointimage.PageSize+10, []byte("rewritten"))
 			if disabled {
 				want = 1
 			}

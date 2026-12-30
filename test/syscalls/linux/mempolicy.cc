@@ -24,7 +24,9 @@
 #include "gtest/gtest.h"
 #include "absl/memory/memory.h"
 #include "test/util/cleanup.h"
+#include "test/util/logging.h"
 #include "test/util/memory_util.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -292,6 +294,77 @@ TEST(MempolicyTest, Mbind) {
   ASSERT_THAT(get_mempolicy(&mode, nullptr, 0, mapping.ptr(), MPOL_F_ADDR),
               SyscallSucceeds());
   EXPECT_EQ(mode, MPOL_PREFERRED);
+}
+
+TEST(MempolicyTest, InheritedAcrossFork) {
+  uint64_t nodemask = 0x1;
+  constexpr int kParentPolicy = MPOL_PREFERRED | MPOL_F_STATIC_NODES;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(ScopedSetMempolicy(
+      kParentPolicy, &nodemask, sizeof(nodemask) * BITS_PER_BYTE));
+
+  EXPECT_THAT(InForkedProcess([&] {
+                int child_mode = -1;
+                uint64_t child_nodemask = 0;
+                TEST_CHECK_SUCCESS(get_mempolicy(
+                    &child_mode, &child_nodemask,
+                    sizeof(child_nodemask) * BITS_PER_BYTE, nullptr, 0));
+                TEST_CHECK(child_mode == kParentPolicy);
+                TEST_CHECK(child_nodemask == nodemask);
+
+                TEST_CHECK_SUCCESS(set_mempolicy(
+                    MPOL_BIND, &nodemask, sizeof(nodemask) * BITS_PER_BYTE));
+                TEST_CHECK_SUCCESS(get_mempolicy(
+                    &child_mode, &child_nodemask,
+                    sizeof(child_nodemask) * BITS_PER_BYTE, nullptr, 0));
+                TEST_CHECK(child_mode == MPOL_BIND);
+                TEST_CHECK(child_nodemask == nodemask);
+              }),
+              IsPosixErrorOkAndHolds(0));
+
+  int mode = -1;
+  uint64_t nodemask_after = 0;
+  ASSERT_THAT(get_mempolicy(&mode, &nodemask_after,
+                            sizeof(nodemask_after) * BITS_PER_BYTE, nullptr, 0),
+              SyscallSucceeds());
+  EXPECT_EQ(mode, kParentPolicy);
+  EXPECT_EQ(nodemask_after, nodemask);
+}
+
+TEST(MempolicyTest, InheritedAcrossCloneThread) {
+  uint64_t nodemask = 0x1;
+  constexpr int kParentPolicy = MPOL_PREFERRED | MPOL_F_STATIC_NODES;
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(ScopedSetMempolicy(
+      kParentPolicy, &nodemask, sizeof(nodemask) * BITS_PER_BYTE));
+
+  ScopedThread th([&] {
+    int child_mode = -1;
+    uint64_t child_nodemask = 0;
+    ASSERT_THAT(
+        get_mempolicy(&child_mode, &child_nodemask,
+                      sizeof(child_nodemask) * BITS_PER_BYTE, nullptr, 0),
+        SyscallSucceeds());
+    EXPECT_EQ(child_mode, kParentPolicy);
+    EXPECT_EQ(child_nodemask, nodemask);
+
+    ASSERT_THAT(
+        set_mempolicy(MPOL_BIND, &nodemask, sizeof(nodemask) * BITS_PER_BYTE),
+        SyscallSucceeds());
+    ASSERT_THAT(
+        get_mempolicy(&child_mode, &child_nodemask,
+                      sizeof(child_nodemask) * BITS_PER_BYTE, nullptr, 0),
+        SyscallSucceeds());
+    EXPECT_EQ(child_mode, MPOL_BIND);
+    EXPECT_EQ(child_nodemask, nodemask);
+  });
+  th.Join();
+
+  int mode = -1;
+  uint64_t nodemask_after = 0;
+  ASSERT_THAT(get_mempolicy(&mode, &nodemask_after,
+                            sizeof(nodemask_after) * BITS_PER_BYTE, nullptr, 0),
+              SyscallSucceeds());
+  EXPECT_EQ(mode, kParentPolicy);
+  EXPECT_EQ(nodemask_after, nodemask);
 }
 
 }  // namespace

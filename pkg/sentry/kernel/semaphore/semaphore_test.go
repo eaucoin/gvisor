@@ -139,10 +139,45 @@ func TestNoWait(t *testing.T) {
 	}
 }
 
+func TestWaitMinInt16(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 1)}
+	ops := []linux.Sembuf{
+		{SemOp: valueMax},
+	}
+	executeOps(ctx, t, set, ops, false)
+
+	ops[0].SemOp = -32768
+	ops[0].SemFlg = linux.IPC_NOWAIT
+	set.mu.Lock()
+	_, _, err := set.executeOps(ctx, ops, 123)
+	set.mu.Unlock()
+	if err != linuxerr.ErrWouldBlock {
+		t.Fatalf("ExecuteOps(ops) wrong result, got: %v, expected: %v", err, linuxerr.ErrWouldBlock)
+	}
+	if got := set.sems[0].value; got != valueMax {
+		t.Fatalf("semaphore value got: %d, expected: %d", got, valueMax)
+	}
+
+	ops[0].SemFlg = 0
+	executeOps(ctx, t, set, ops, true)
+}
+
+func TestWaitMinInt16NotWoken(t *testing.T) {
+	ctx := contexttest.Context(t)
+	set := &Set{obj: &ipc.Object{ID: 123}, sems: make([]sem, 1)}
+	ch := executeOps(ctx, t, set, []linux.Sembuf{{SemOp: -32768}}, true)
+
+	executeOps(ctx, t, set, []linux.Sembuf{{SemOp: 1}}, false)
+	if signalled(ch) {
+		t.Fatalf("ExecuteOps(ops) channel should not have been signalled")
+	}
+}
+
 func TestUnregister(t *testing.T) {
 	ctx := contexttest.Context(t)
 	r := NewRegistry(auth.NewRootUserNamespace())
-	set, err := r.FindOrCreate(ctx, 123, 2, linux.FileMode(0x600), true, true, true)
+	set, err := r.FindOrCreate(ctx, 123, 2, linux.FileMode(0600), true, true, true)
 
 	if err != nil {
 		t.Fatalf("FindOrCreate() failed, err: %v", err)
@@ -166,12 +201,19 @@ func TestUnregister(t *testing.T) {
 	}
 	set.mu.Lock()
 	dead := set.dead
+	waitersEmpty := set.sems[0].waiters.Front() == nil
 	set.mu.Unlock()
 	if !dead {
 		t.Fatalf("set is not dead: %+v", set)
 	}
 	if got := r.FindByID(set.obj.ID); got != nil {
 		t.Fatalf("FindById(%d) failed, got: %+v, expected: nil", set.obj.ID, got)
+	}
+	if !waitersEmpty {
+		t.Error("semaphore still has waiters after removal")
+	}
+	if _, err := set.CountNegativeWaiters(0, creds); err != linuxerr.EIDRM {
+		t.Errorf("CountNegativeWaiters after removal: got %v, want EIDRM", err)
 	}
 	for i, ch := range chs {
 		if !signalled(ch) {

@@ -182,10 +182,11 @@ const (
 	SA_ONESHOT   = SA_RESETHAND
 )
 
-// Signal stack flags for signalstack(2), from include/uapi/linux/signal.h.
+// Signal stack flags for sigaltstack(2), from include/uapi/linux/signal.h.
 const (
-	SS_ONSTACK = 1
-	SS_DISABLE = 2
+	SS_ONSTACK    = 1
+	SS_DISABLE    = 2
+	SS_AUTODISARM = 1 << 31
 )
 
 // SIGPOLL si_codes.
@@ -243,6 +244,15 @@ const (
 
 	// SI_ASYNCNL is sent by glibc async name lookup completion.
 	SI_ASYNCNL = -60
+)
+
+// SEGV_* codes are only meaningful for SIGSEGV.
+const (
+	// SEGV_MAPERR indicates that no mapping covers the faulting address.
+	SEGV_MAPERR = 1
+
+	// SEGV_ACCERR indicates that the mapping forbids the access.
+	SEGV_ACCERR = 2
 )
 
 // CLD_* codes are only meaningful for SIGCHLD.

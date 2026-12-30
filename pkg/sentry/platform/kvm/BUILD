@@ -1,5 +1,5 @@
 load("//pkg/seccomp/precompiledseccomp:defs.bzl", "precompiled_seccomp_rules")
-load("//tools:defs.bzl", "go_library", "go_test")
+load("//tools:defs.bzl", "cc_objcopy", "cc_objdump", "go_library", "go_test")
 load("//tools/go_generics:defs.bzl", "go_template_instance")
 
 package(
@@ -103,7 +103,6 @@ go_library(
         "//pkg/hosttid",
         "//pkg/log",
         "//pkg/metric",
-        "//pkg/pinring",
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/safemem",
@@ -148,6 +147,7 @@ go_test(
     ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/cpuid",
         "//pkg/eventfd",
         "//pkg/hostarch",
@@ -156,6 +156,7 @@ go_test(
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/safecopy",
+        "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/arch/fpu",
         "//pkg/sentry/hostmm",
@@ -167,6 +168,7 @@ go_test(
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/time",
         "//pkg/sentry/usage",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )
@@ -183,6 +185,25 @@ go_test(
         "vdso_stub_test.go",
         "vdso_test.go",
     ],
+    args = [
+        "--objcopy=$(rootpath {})".format(cc_objcopy),
+        "--objdump=$(rootpath {})".format(cc_objdump),
+    ],
+    data = [
+        cc_objcopy,
+        cc_objdump,
+    ],
+    embed = [":kvm"],
+    nogo = False,
+    pure = True,
+    rundir = ".",
+    tags = ["nogotsan"],
+)
+
+# setVCPUCounts is pure arithmetic and needs no KVM.
+go_test(
+    name = "vcpu_counts_test",
+    srcs = ["vcpu_counts_test.go"],
     embed = [":kvm"],
     nogo = False,
     pure = True,
@@ -210,6 +231,7 @@ go_test(
     ],
     deps = [
         "//pkg/abi/linux",
+        "//pkg/atomicbitops",
         "//pkg/cpuid",
         "//pkg/eventfd",
         "//pkg/hostarch",
@@ -218,6 +240,7 @@ go_test(
         "//pkg/ring0",
         "//pkg/ring0/pagetables",
         "//pkg/safecopy",
+        "//pkg/safemem",
         "//pkg/sentry/arch",
         "//pkg/sentry/arch/fpu",
         "//pkg/sentry/hostmm",
@@ -229,6 +252,7 @@ go_test(
         "//pkg/sentry/platform/platformdesc",
         "//pkg/sentry/time",
         "//pkg/sentry/usage",
+        "//pkg/sync",
         "@org_golang_x_sys//unix:go_default_library",
     ],
 )

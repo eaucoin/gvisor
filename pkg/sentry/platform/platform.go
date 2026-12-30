@@ -22,11 +22,11 @@ import (
 	"sort"
 
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/fd"
 	"gvisor.dev/gvisor/pkg/hostarch"
-	"gvisor.dev/gvisor/pkg/pinring"
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
@@ -248,6 +248,8 @@ type Context interface {
 	//		concurrent call to Switch().
 	//
 	//	- ErrContextCPUPreempted: See the definition of that error for details.
+	//
+	// Preconditions: The caller must be running on the task goroutine.
 	Switch(ctx context.Context, mm MemoryManager, ac *arch.Context64, cpu int32) (*linux.SignalInfo, hostarch.AccessType, error)
 
 	// PullFullState() pulls a full state of the application thread.
@@ -406,6 +408,14 @@ type AddressSpace interface {
 	// PostFork() is called after creating a copy of AddressSpace.
 	PostFork()
 
+	// PrepareForPtrace removes and disables transformations incompatible with
+	// ptrace instruction inspection and modification. It must tolerate repeated
+	// calls and concurrently running application contexts. On error, the
+	// implementation must prevent further execution in this address space.
+	//
+	// Preconditions: The ptrace relationship is already visible.
+	PrepareForPtrace(ctx context.Context, mm MemoryManager) error
+
 	// UserModifiedGS notifies the address space that the user has modified the GS
 	// register.
 	UserModifiedGS(ctx context.Context, mm MemoryManager) error
@@ -421,10 +431,8 @@ type AddressSpaceOptions struct {
 	// DisableSyscallPatching is used by systrap to indicate that the platform must not patch
 	// application syscall instructions in this address space.
 	//
-	// It is set when the application in the corresponding MemoryManager has
-	// decided to use the GS register, meaning we can no longer patch system calls.
 	// Since a MemoryManager acquires a fresh AddressSpace on fork() and after
-	// restore, it must be initialized to match the parent's state.
+	// restore, it must be initialized to match the MemoryManager's state.
 	DisableSyscallPatching bool
 }
 
@@ -649,10 +657,12 @@ type Options struct {
 	// Platform constructors should record any relevant midpoints on it.
 	StartupTimer *timing.Timer
 
-	// PinRing is as an accumulator for host FDs that are expensive to release.
-	// It allows releasing them asynchronously.
-	// See `//pkg/pinring`.
-	PinRing *pinring.PinRing
+	// ParkFD should be called for host FDs that are slow to release,
+	// such that their release doesn't delay sandbox teardown.
+	// Does *not* take ownership of `hostFD`. May be nil.
+	// Platforms may call it only during construction. If they do,
+	// they must also set `platformdesc.Requirements.ParkedFDPredicate`.
+	ParkFD func(hostFD int)
 
 	// TSCOffset is an offset to apply to the guest TSC counter (currently KVM only).
 	TSCOffset uint64

@@ -16,10 +16,12 @@
 #include <fcntl.h>
 #include <linux/capability.h>
 #include <linux/limits.h>
+#include <linux/memfd.h>
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/statfs.h>
+#include <sys/syscall.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -629,6 +631,32 @@ TEST_F(StatTest, LstatELOOPPath) {
   ASSERT_THAT(lstat(path.c_str(), &s), SyscallFailsWithErrno(ELOOP));
 }
 
+TEST_F(StatTest, ChownClearsSetuidWithOpenFD) {
+  ASSERT_THAT(fchmod(test_file_fd_.get(), S_ISUID | 0755), SyscallSucceeds());
+  struct stat st;
+  ASSERT_THAT(fstat(test_file_fd_.get(), &st), SyscallSucceeds());
+  ASSERT_EQ(st.st_mode & 07777, S_ISUID | 0755);
+
+  // Even a chown(2) to the current owner clears the setuid bit.
+  ASSERT_THAT(chown(test_file_name_.c_str(), st.st_uid, st.st_gid),
+              SyscallSucceeds());
+
+  ASSERT_THAT(stat(test_file_name_.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 07777, 0755);
+}
+
+TEST_F(StatTest, TruncateClearsSetuidWithOpenFD) {
+  // truncate(2) leaves the setuid bit alone for callers with CAP_FSETID.
+  AutoCapability cap(CAP_FSETID, false);
+  ASSERT_THAT(fchmod(test_file_fd_.get(), S_ISUID | 0755), SyscallSucceeds());
+
+  ASSERT_THAT(truncate(test_file_name_.c_str(), 1), SyscallSucceeds());
+
+  struct stat st;
+  ASSERT_THAT(stat(test_file_name_.c_str(), &st), SyscallSucceeds());
+  EXPECT_EQ(st.st_mode & 07777, 0755);
+}
+
 TEST(SimpleStatTest, DifferentFilesHaveDifferentDeviceInodeNumberPairs) {
   TempPath file1 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
   TempPath file2 = ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFile());
@@ -689,6 +717,10 @@ TEST(SimpleStatTest, AnonDeviceAllocatesUniqueInodesAcrossSaveRestore) {
 #ifndef STATX_TYPE
 #define STATX_TYPE 0x00000001U
 #endif  // STATX_TYPE
+
+#ifndef STATX_BLOCKS
+#define STATX_BLOCKS 0x00000400U
+#endif  // STATX_BLOCKS
 
 #ifndef STATX_ALL
 #define STATX_ALL 0x00000fffU
@@ -1119,6 +1151,125 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<MountRootBackend>& info) -> std::string {
       return info.param.name;
     });
+
+TEST(StatSparseTest, TmpfsSparseBlocks) {
+  const TempPath path =
+      ASSERT_NO_ERRNO_AND_VALUE(TempPath::CreateFileIn("/dev/shm"));
+  SKIP_IF(!ASSERT_NO_ERRNO_AND_VALUE(IsTmpfs(path.path())));
+
+  const FileDescriptor fd =
+      ASSERT_NO_ERRNO_AND_VALUE(Open(path.path(), O_RDWR));
+  const blkcnt_t kBlocksPerPage = kPageSize / 512;
+
+  auto expect_blocks = [&](const char* step, blkcnt_t want) {
+    SCOPED_TRACE(step);
+    struct stat st;
+    ASSERT_THAT(fstat(fd.get(), &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_blocks, want);
+    struct kernel_statx stx;
+    int ret = statx(fd.get(), "", AT_EMPTY_PATH, STATX_BLOCKS, &stx);
+    if (!IsRunningOnGvisor() && ret < 0 && errno == ENOSYS) {
+      return;
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(stx.stx_blocks, static_cast<uint64_t>(want));
+  };
+
+  expect_blocks("empty", 0);
+
+  // Sparse truncate allocates no blocks.
+  ASSERT_THAT(ftruncate(fd.get(), 16 * kPageSize), SyscallSucceeds());
+  struct stat grown_st;
+  ASSERT_THAT(fstat(fd.get(), &grown_st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          grown_st.st_blksize != static_cast<blksize_t>(kPageSize));
+  expect_blocks("sparse grow", 0);
+
+  // Writing one byte allocates one page.
+  const char kByte = 'A';
+  ASSERT_THAT(pwrite(fd.get(), &kByte, 1, 8 * kPageSize),
+              SyscallSucceedsWithValue(1));
+  expect_blocks("write page 8", kBlocksPerPage);
+
+  ASSERT_THAT(pwrite(fd.get(), &kByte, 1, 0), SyscallSucceedsWithValue(1));
+  expect_blocks("write page 0", 2 * kBlocksPerPage);
+
+  // fallocate allocates blocks for the requested range.
+  ASSERT_THAT(RetryEINTR(fallocate)(fd.get(), 0, 2 * kPageSize, 4 * kPageSize),
+              SyscallSucceeds());
+  expect_blocks("fallocate 4 pages", 6 * kBlocksPerPage);
+
+  // Shrinking frees pages past the new EOF.
+  ASSERT_THAT(ftruncate(fd.get(), kPageSize), SyscallSucceeds());
+  expect_blocks("shrink to 1 page", kBlocksPerPage);
+
+  ASSERT_THAT(ftruncate(fd.get(), 0), SyscallSucceeds());
+  expect_blocks("shrink to 0", 0);
+}
+
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif  // F_ADD_SEALS
+
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif  // F_SEAL_GROW
+
+TEST(StatSparseTest, MemfdGrowSealedFallocateNoBlocks) {
+  auto expect_size_and_blocks = [](int fd, const char* step, off_t want_size,
+                                   blkcnt_t want_blocks) {
+    SCOPED_TRACE(step);
+    struct stat st;
+    ASSERT_THAT(fstat(fd, &st), SyscallSucceeds());
+    EXPECT_EQ(st.st_size, want_size);
+    EXPECT_EQ(st.st_blocks, want_blocks);
+    struct kernel_statx stx;
+    int ret = statx(fd, "", AT_EMPTY_PATH, STATX_BLOCKS, &stx);
+    if (!IsRunningOnGvisor() && ret < 0 && errno == ENOSYS) {
+      return;
+    }
+    ASSERT_THAT(ret, SyscallSucceeds());
+    EXPECT_EQ(stx.stx_blocks, static_cast<uint64_t>(want_blocks));
+  };
+
+  // Empty memfd with F_SEAL_GROW: fallocate past EOF fails with EPERM and
+  // allocates no blocks.
+  int raw_fd;
+  ASSERT_THAT(raw_fd = syscall(SYS_memfd_create, "stat_sealed_empty",
+                               MFD_ALLOW_SEALING),
+              SyscallSucceeds());
+  const FileDescriptor empty_fd(raw_fd);
+  ASSERT_THAT(fcntl(empty_fd.get(), F_ADD_SEALS, F_SEAL_GROW),
+              SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(fallocate)(empty_fd.get(), 0, 0, kPageSize),
+              SyscallFailsWithErrno(EPERM));
+  expect_size_and_blocks(empty_fd.get(), "empty grow-sealed fallocate", 0, 0);
+
+  // Non-empty sparse memfd with F_SEAL_GROW: fallocate extending past EOF fails
+  // without allocating blocks for the in-bounds prefix, while an in-bounds
+  // fallocate still allocates blocks.
+  ASSERT_THAT(raw_fd = syscall(SYS_memfd_create, "stat_sealed_sparse",
+                               MFD_ALLOW_SEALING),
+              SyscallSucceeds());
+  const FileDescriptor sparse_fd(raw_fd);
+  const off_t kInitialSize = 2 * kPageSize;
+  ASSERT_THAT(ftruncate(sparse_fd.get(), kInitialSize), SyscallSucceeds());
+  ASSERT_THAT(fcntl(sparse_fd.get(), F_ADD_SEALS, F_SEAL_GROW),
+              SyscallSucceeds());
+  EXPECT_THAT(RetryEINTR(fallocate)(sparse_fd.get(), 0, 0, 3 * kPageSize),
+              SyscallFailsWithErrno(EPERM));
+  expect_size_and_blocks(sparse_fd.get(), "sparse grow-sealed fallocate",
+                         kInitialSize, 0);
+
+  struct stat st;
+  ASSERT_THAT(fstat(sparse_fd.get(), &st), SyscallSucceeds());
+  SKIP_IF(!IsRunningOnGvisor() &&
+          st.st_blksize != static_cast<blksize_t>(kPageSize));
+  ASSERT_THAT(RetryEINTR(fallocate)(sparse_fd.get(), 0, 0, kPageSize),
+              SyscallSucceeds());
+  expect_size_and_blocks(sparse_fd.get(), "in-bounds fallocate", kInitialSize,
+                         kPageSize / 512);
+}
 
 }  // namespace
 

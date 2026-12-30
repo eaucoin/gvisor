@@ -26,6 +26,8 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -190,17 +192,16 @@ func main() {
 	case <-ctx.Done():
 		log.Fatalf("background tasks exited early: %s", g.Wait())
 	case err := <-testResult:
+		exitStatus, ok := errors.AsType[*exec.ExitError](err)
 		switch {
-		case err != nil == expectFailure:
-			// Expected.
-		case expectFailure:
-			log.Fatalf("the test is expected to fail, but it succeeded")
-		case err != nil:
-			var exitStatus *exec.ExitError
-			if errors.As(err, &exitStatus) {
-				os.Exit(exitStatus.ExitCode())
+		case err == nil:
+			if expectFailure {
+				log.Fatal("the test is expected to fail, but it succeeded")
 			}
-			log.Fatalf("unknown error when executing test: %s", err)
+		case !ok || !exitStatus.Exited():
+			log.Fatalf("running testbench %q: %v", testBinary, err)
+		case !expectFailure:
+			os.Exit(exitStatus.ExitCode())
 		}
 	}
 }
@@ -272,7 +273,7 @@ func newDUT(ctx context.Context, id int, dutBinary string, dutArgs dutArgList) (
 
 		for _, conf := range []struct {
 			ns   netNS
-			addr *netlink.Addr
+			addr netip.Prefix
 			veth *netlink.Veth
 		}{
 			{ns: currentNetNS, addr: tbIPv4, veth: &tbVeth},
@@ -284,7 +285,9 @@ func newDUT(ctx context.Context, id int, dutBinary string, dutArgs dutArgList) (
 					return fmt.Errorf("failed to disable DAD on %s: %w", conf.veth.Name, err)
 				}
 				// Manually add the IPv4 address.
-				if err := netlink.AddrAdd(conf.veth, conf.addr); err != nil {
+				ip := conf.addr.Addr()
+				addr := &netlink.Addr{IPNet: &net.IPNet{IP: ip.AsSlice(), Mask: net.CIDRMask(conf.addr.Bits(), ip.BitLen())}}
+				if err := netlink.AddrAdd(conf.veth, addr); err != nil {
 					return fmt.Errorf("failed to add addr %s to %s: %w", conf.addr, conf.veth.Name, err)
 				}
 				// Bring the link up.
@@ -342,8 +345,8 @@ func (d *dutProcess) bootstrap(ctx context.Context) (testbench.DUTInfo, func() e
 		return testbench.DUTInfo{}, nil, fmt.Errorf("failed to gather information about the testbench: %w", err)
 	}
 	dutInfo.Net.LocalMAC = testIface.Attrs().HardwareAddr
-	dutInfo.Net.LocalIPv4 = testIPv4.IP.To4()
-	dutInfo.Net.LocalIPv6 = testIPv6.IP
+	dutInfo.Net.LocalIPv4 = testIPv4.Addr()
+	dutInfo.Net.LocalIPv6 = testIPv6.Addr()
 	dutInfo.Net.LocalDevID = uint32(testIface.Attrs().Index)
 	dutInfo.Net.LocalDevName = testIface.Attrs().Name
 	return dutInfo, d.cmd.Wait, nil
@@ -461,7 +464,7 @@ const (
 )
 
 // ipv4 creates an IPv4 address for the given network and host number.
-func (l linkType) ipv4(network uint8, host uint8) *netlink.Addr {
+func (l linkType) ipv4(network, host uint8) netip.Prefix {
 	const (
 		testNetworkNumber uint8 = 172
 		ctrlNetworkNumber uint8 = 192
@@ -475,11 +478,7 @@ func (l linkType) ipv4(network uint8, host uint8) *netlink.Addr {
 	default:
 		panic(fmt.Sprintf("unknown link type: %s", l))
 	}
-	addr, err := netlink.ParseAddr(fmt.Sprintf("%d.0.%d.%d/24", leadingByte, network, host))
-	if err != nil {
-		panic(fmt.Sprintf("failed to parse ip net: %s", err))
-	}
-	return addr
+	return netip.PrefixFrom(netip.AddrFrom4([4]byte{leadingByte, 0, network, host}), 24)
 }
 
 // side describes which side of the link (tb/dut).

@@ -50,13 +50,6 @@ declare_mutex(
 )
 
 declare_mutex(
-    name = "hasher_mutex",
-    out = "hasher_mutex.go",
-    package = "tcp",
-    prefix = "hasher",
-)
-
-declare_mutex(
     name = "forwarder_mutex",
     out = "forwarder_mutex.go",
     package = "tcp",
@@ -156,7 +149,6 @@ go_library(
         "forwarder.go",
         "forwarder_mutex.go",
         "forwarder_request_mutex.go",
-        "hasher_mutex.go",
         "keepalive_mutex.go",
         "last_error_mutex.go",
         "pending_processing_mutex.go",
@@ -217,12 +209,14 @@ go_test(
     name = "tcp_test",
     size = "small",
     srcs = [
+        "accept_test.go",
         "cubic_test.go",
         "endpoint_test.go",
         "main_test.go",
         "rack_test.go",
         "reno_test.go",
         "sack_scoreboard_test.go",
+        "segment_queue_test.go",
         "segment_test.go",
         "timer_test.go",
     ],
@@ -235,8 +229,11 @@ go_test(
         "//pkg/tcpip",
         "//pkg/tcpip/faketime",
         "//pkg/tcpip/header",
+        "//pkg/tcpip/link/channel",
+        "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/seqnum",
         "//pkg/tcpip/stack",
+        "//pkg/waiter",
         "@com_github_google_go_cmp//cmp:go_default_library",
     ],
 )

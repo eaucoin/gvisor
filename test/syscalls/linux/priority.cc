@@ -36,6 +36,7 @@
 #include "test/util/fs_util.h"
 #include "test/util/linux_capability_util.h"
 #include "test/util/logging.h"
+#include "test/util/multiprocess_util.h"
 #include "test/util/posix_error.h"
 #include "test/util/test_util.h"
 #include "test/util/thread_util.h"
@@ -67,6 +68,10 @@ int ioprio_get(int which, int who) {
 
 #define IOPRIO_PRIO_VALUE(class, data) ((class << IOPRIO_CLASS_SHIFT) | data)
 
+#endif
+
+#ifndef IOPRIO_CLASS_BE
+#define IOPRIO_CLASS_BE 2
 #endif
 
 // These tests are for both the getpriority(2) and setpriority(2) syscalls
@@ -395,6 +400,48 @@ TEST(IoprioTest, ChildPID) {
   EXPECT_THAT(
       ioprio_get(IOPRIO_WHO_PROCESS, pid),
       SyscallSucceedsWithValue(IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)));
+}
+
+TEST(IoprioTest, InheritedAcrossFork) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(ioPrioCleanup());
+
+  constexpr int kParentPrio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 3);
+  constexpr int kChildPrio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+  ASSERT_THAT(ioprio_set(IOPRIO_WHO_PROCESS, 0, kParentPrio),
+              SyscallSucceeds());
+
+  EXPECT_THAT(
+      InForkedProcess([&] {
+        TEST_PCHECK(ioprio_get(IOPRIO_WHO_PROCESS, 0) == kParentPrio);
+        TEST_CHECK_SUCCESS(ioprio_set(IOPRIO_WHO_PROCESS, 0, kChildPrio));
+        TEST_PCHECK(ioprio_get(IOPRIO_WHO_PROCESS, 0) == kChildPrio);
+      }),
+      IsPosixErrorOkAndHolds(0));
+
+  EXPECT_THAT(ioprio_get(IOPRIO_WHO_PROCESS, 0),
+              SyscallSucceedsWithValue(kParentPrio));
+}
+
+TEST(IoprioTest, InheritedAcrossCloneThread) {
+  auto cleanup = ASSERT_NO_ERRNO_AND_VALUE(ioPrioCleanup());
+
+  constexpr int kParentPrio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_BE, 3);
+  constexpr int kChildPrio = IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0);
+  ASSERT_THAT(ioprio_set(IOPRIO_WHO_PROCESS, 0, kParentPrio),
+              SyscallSucceeds());
+
+  ScopedThread th([&] {
+    EXPECT_THAT(ioprio_get(IOPRIO_WHO_PROCESS, 0),
+                SyscallSucceedsWithValue(kParentPrio));
+    EXPECT_THAT(ioprio_set(IOPRIO_WHO_PROCESS, 0, kChildPrio),
+                SyscallSucceeds());
+    EXPECT_THAT(ioprio_get(IOPRIO_WHO_PROCESS, 0),
+                SyscallSucceedsWithValue(kChildPrio));
+  });
+  th.Join();
+
+  EXPECT_THAT(ioprio_get(IOPRIO_WHO_PROCESS, 0),
+              SyscallSucceedsWithValue(kParentPrio));
 }
 
 }  // namespace

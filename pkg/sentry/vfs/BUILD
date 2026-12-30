@@ -121,6 +121,18 @@ go_template_instance(
     },
 )
 
+go_template_instance(
+    name = "landlock_key_atomicptrmap",
+    out = "landlock_key_atomicptrmap_unsafe.go",
+    package = "vfs",
+    prefix = "landlockKey",
+    template = "//pkg/sync/atomicptrmap:generic_atomicptrmap",
+    types = {
+        "Key": "any",
+        "Value": "LandlockObject",
+    },
+)
+
 proto_library(
     name = "events",
     srcs = ["events.proto"],
@@ -151,6 +163,13 @@ go_library(
         "inotify.go",
         "inotify_event_mutex.go",
         "inotify_mutex.go",
+        "landlock_domain.go",
+        "landlock_gate.go",
+        "landlock_key_atomicptrmap_unsafe.go",
+        "landlock_object.go",
+        "landlock_open.go",
+        "landlock_ruleset.go",
+        "landlock_truncate.go",
         "lock.go",
         "mount.go",
         "mount_list.go",
@@ -218,6 +237,7 @@ go_test(
         "file_description_impl_util_test.go",
         "mount_test.go",
         "posix_acl_test.go",
+        "save_restore_test.go",
     ],
     embed = [":vfs"],
     deps = [

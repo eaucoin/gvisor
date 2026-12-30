@@ -18,11 +18,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -31,6 +33,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sync"
@@ -146,6 +149,9 @@ func TestMultiContainerNoRootContainer(t *testing.T) {
 	}
 	if !sandboxRunning(t, sb) {
 		t.Fatalf("sandbox is not running after start")
+	}
+	if pids, err := sb.HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.SandboxPid()}) {
+		t.Errorf("HostPIDs() of the sandbox: got %v, %v, want %v", pids, err, []int{sb.SandboxPid()})
 	}
 
 	// startSub adds a subcontainer running sleepCmd to the sandbox.
@@ -942,8 +948,8 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 	// starts.
 	stale := loadRoot()
 
-	if err := sub.endSandboxCreation(); err != nil {
-		t.Fatalf("endSandboxCreation() failed: %v", err)
+	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "50000 100000"; got != want {
 		t.Errorf("cpu.max after the first container starts = %q, want %q", got, want)
@@ -954,8 +960,8 @@ func TestNoRootContainerCreationCPULimit(t *testing.T) {
 
 	// Later containers leave the CPU limit alone.
 	writeCPUMax("unchanged")
-	if err := sub.endSandboxCreation(); err != nil {
-		t.Fatalf("endSandboxCreation() failed: %v", err)
+	if err := sub.finishSubcontainerStart(false /* kernelStarted */); err != nil {
+		t.Fatalf("finishSubcontainerStart() failed: %v", err)
 	}
 	if got, want := readCPUMax(), "unchanged"; got != want {
 		t.Errorf("cpu.max after a second container starts = %q, want %q", got, want)
@@ -1218,6 +1224,29 @@ func TestMultiContainerSanity(t *testing.T) {
 			if err := waitForProcessList(containers[1], expectedPL); err != nil {
 				t.Errorf("failed to wait for sleep to start: %v", err)
 			}
+
+			for _, c := range containers {
+				pids, err := c.HostPIDs()
+				if err != nil {
+					t.Errorf("error getting host PIDs of container %q: %v", c.ID, err)
+				}
+				if want := []int{containers[0].SandboxPid()}; !slices.Equal(pids, want) {
+					t.Errorf("host PIDs of container %q: got %v, want %v", c.ID, pids, want)
+				}
+			}
+			// Another process may have the PID.
+			sb := containers[0].Sandbox
+			identity := sb.PidIdentity
+			sb.PidIdentity = math.MaxUint64
+			if pids, err := containers[0].HostPIDs(); err == nil {
+				t.Errorf("HostPIDs() with another process identity: got %v, want an error", pids)
+			}
+			// No identity: the answer of the Sentry is enough.
+			sb.PidIdentity = 0
+			if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{sb.Getpid()}) {
+				t.Errorf("HostPIDs() with no process identity: got %v, %v, want %v", pids, err, []int{sb.Getpid()})
+			}
+			sb.PidIdentity = identity
 		})
 	}
 }
@@ -1644,6 +1673,14 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	defer cleanup()
 
+	stale, err := Load(rootDir, FullID{ContainerID: ids[1]}, LoadOpts{SkipCheck: true, ReadOnly: true})
+	if err != nil {
+		t.Fatalf("error loading container: %v", err)
+	}
+	if stale.Status != Running {
+		t.Fatalf("loaded container status: got %v, want %v", stale.Status, Running)
+	}
+
 	// Check that we can wait for the sub-container.
 	c := containers[1]
 	if ws, err := c.Wait(); err != nil {
@@ -1653,6 +1690,13 @@ func TestMultiContainerWait(t *testing.T) {
 	}
 	if _, err := c.Wait(); err != nil {
 		t.Errorf("wait for stopped container %s shouldn't fail: %v", c.Spec.Process.Args, err)
+	}
+	// The sandbox still runs, but not this container.
+	if pids, err := stale.HostPIDs(); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("container %q is not running", ids[1])) {
+		t.Errorf("HostPIDs() of a stopped container: got %v, %v, want an error that it is not running", pids, err)
+	}
+	if pids, err := containers[0].HostPIDs(); err != nil || !slices.Equal(pids, []int{containers[0].SandboxPid()}) {
+		t.Errorf("HostPIDs() of the root container: got %v, %v, want %v", pids, err, []int{containers[0].SandboxPid()})
 	}
 
 	// After Wait returns, ensure that the root container is running and
@@ -1743,6 +1787,67 @@ func TestExecWait(t *testing.T) {
 
 // TestMultiContainerMount tests that bind mounts can be used with multiple
 // containers.
+// TestMultiContainerMountNonDir verifies that the gofer mount configs of a
+// started subcontainer tell which bind mounts are not directories.
+func TestMultiContainerMountNonDir(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "container")
+	if err != nil {
+		t.Fatal("os.MkdirTemp failed:", err)
+	}
+	defer os.RemoveAll(dir)
+	file := filepath.Join(dir, "file")
+	if err := os.WriteFile(file, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", file, err)
+	}
+
+	// The tmpfs mount has no gofer mount config.
+	sps, ids := createSpecs(sleepCmd, sleepCmd)
+	sps[1].Mounts = append(sps[1].Mounts,
+		specs.Mount{Type: "tmpfs", Destination: "/mnt/tmpfs"},
+		specs.Mount{Type: "bind", Source: dir, Destination: dir},
+		specs.Mount{Type: "bind", Source: file, Destination: file + ".dst"},
+	)
+
+	rootDir, cleanup, err := testutil.SetupRootDir()
+	if err != nil {
+		t.Fatalf("error creating root dir: %v", err)
+	}
+	defer cleanup()
+
+	conf := testutil.TestConfig(t)
+	conf.RootDir = rootDir
+
+	containers, cleanup, err := startContainers(conf, sps, ids)
+	if err != nil {
+		t.Fatalf("error starting containers: %v", err)
+	}
+	defer cleanup()
+
+	c, err := Load(rootDir, FullID{ContainerID: containers[1].ID}, LoadOpts{})
+	if err != nil {
+		t.Fatalf("error loading container: %v", err)
+	}
+	sawFile := false
+	confIdx := 1 // First config is for rootfs.
+	for _, m := range c.Spec.Mounts {
+		if !specutils.HasMountConfig(m) {
+			continue
+		}
+		if confIdx >= len(c.GoferMountConfs) {
+			t.Fatalf("mount %q has no gofer mount config: there are %d configs", m.Destination, len(c.GoferMountConfs))
+		}
+		want := m.Source == file
+		sawFile = sawFile || want
+		if got := c.GoferMountConfs[confIdx].NonDir; got != want {
+			t.Errorf("mount of %q: config %d has NonDir = %t, want %t", m.Source, confIdx, got, want)
+		}
+		confIdx++
+	}
+	if !sawFile {
+		t.Errorf("no mount of %q in %+v", file, c.Spec.Mounts)
+	}
+}
+
 func TestMultiContainerMount(t *testing.T) {
 	// 'src != dst' ensures that 'dst' doesn't exist in the host and must be
 	// properly mapped inside the container to work.
@@ -1782,6 +1887,268 @@ func TestMultiContainerMount(t *testing.T) {
 	}
 	if !ws.Exited() || ws.ExitStatus() != 0 {
 		t.Error("container failed, waitStatus:", ws)
+	}
+}
+
+// TestMultiContainerHostFSAccess verifies subcontainer admission against the
+// sandbox's host filesystem seccomp level.
+func TestMultiContainerHostFSAccess(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		overlay           string
+		podSandbox        bool
+		rootBindDir       bool
+		rootBindFile      bool
+		subBindFile       bool
+		subBindDir        bool
+		suppressSubDir    bool
+		suppressSubRootfs bool
+		wantNeedErr       string
+		wantStartSubErr   string
+	}{
+		{
+			name: "same access readonly",
+		},
+		{
+			name:            "readonly root rejects file",
+			subBindFile:     true,
+			wantNeedErr:     "needs readwriteexistingfiles access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:            "readonly root rejects directory",
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:            "all overlays root rejects unoverlaid subcontainer directory",
+			overlay:         "all:memory",
+			rootBindDir:     true,
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readonly",
+		},
+		{
+			name:         "file root allows file",
+			rootBindFile: true,
+			subBindFile:  true,
+		},
+		{
+			name:            "file root rejects directory",
+			rootBindFile:    true,
+			subBindDir:      true,
+			wantNeedErr:     "needs readwrite access",
+			wantStartSubErr: "only allow readwriteexistingfiles",
+		},
+		{
+			name:       "pod sandbox keeps readwrite",
+			podSandbox: true,
+			subBindDir: true,
+		},
+		{
+			name:           "suppressed directfs directory allowed",
+			subBindDir:     true,
+			suppressSubDir: true,
+		},
+		{
+			name:              "suppressed directfs rootfs allowed",
+			suppressSubRootfs: true,
+		},
+		{
+			name:              "suppressed directfs rootfs and pod bind directory allowed",
+			subBindDir:        true,
+			suppressSubDir:    true,
+			suppressSubRootfs: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rootDir, cleanupRoot, err := testutil.SetupRootDir()
+			if err != nil {
+				t.Fatalf("error creating root dir: %v", err)
+			}
+			defer cleanupRoot()
+
+			overlay := tc.overlay
+			if overlay == "" {
+				overlay = "root:memory"
+			}
+			conf := testutil.TestConfig(t)
+			conf.RootDir = rootDir
+			conf.DirectFS = true
+			if err := conf.Overlay2.Set(overlay); err != nil {
+				t.Fatalf("Overlay2.Set(%q) failed: %v", overlay, err)
+			}
+
+			tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "host-fs-access")
+			if err != nil {
+				t.Fatalf("os.MkdirTemp() failed: %v", err)
+			}
+			defer os.RemoveAll(tmpDir)
+			hostDir := filepath.Join(tmpDir, "dir")
+			if err := os.Mkdir(hostDir, 0755); err != nil {
+				t.Fatalf("os.Mkdir(%q) failed: %v", hostDir, err)
+			}
+			hostFile := filepath.Join(tmpDir, "file")
+			if err := os.WriteFile(hostFile, []byte("host\n"), 0644); err != nil {
+				t.Fatalf("os.WriteFile(%q) failed: %v", hostFile, err)
+			}
+
+			sps, ids := createSpecs(sleepCmd, sleepCmd)
+			if !tc.podSandbox {
+				delete(sps[0].Annotations, specutils.ContainerdContainerTypeAnnotation)
+			}
+			for _, spec := range sps {
+				spec.Root.Readonly = false
+				spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+					return m.Type == "bind"
+				})
+			}
+			if tc.rootBindDir {
+				sps[0].Mounts = append(sps[0].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostDir,
+					Destination: hostDir,
+				})
+			}
+			if tc.rootBindFile {
+				sps[0].Mounts = append(sps[0].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostFile,
+					Destination: hostFile,
+				})
+			}
+			if tc.subBindFile {
+				sps[1].Mounts = append(sps[1].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostFile,
+					Destination: hostFile,
+				})
+			}
+			if tc.subBindDir {
+				sps[1].Mounts = append(sps[1].Mounts, specs.Mount{
+					Type:        "bind",
+					Source:      hostDir,
+					Destination: hostDir,
+				})
+			}
+			if tc.suppressSubDir {
+				// Pod mount hints live on the root/sandbox spec; subcontainers
+				// inherit them from the sandbox without repeating them.
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.source"] = hostDir
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.type"] = "bind"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.share"] = "shared"
+				sps[0].Annotations[sentryapi.MountPrefix+"m1.directfs"] = "off"
+			}
+			if tc.suppressSubRootfs {
+				sps[1].Annotations[sentryapi.RootfsPrefix+"source"] = sps[1].Root.Path
+				sps[1].Annotations[sentryapi.RootfsPrefix+"type"] = "bind"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"overlay"] = "memory"
+				sps[1].Annotations[sentryapi.RootfsPrefix+"directfs"] = "off"
+			}
+
+			// Start the root container first so a root startup failure cannot
+			// be confused with a subcontainer admission rejection.
+			containers, cleanupRootCont, err := startContainers(conf, sps[:1], ids[:1])
+			if err != nil {
+				t.Fatalf("error starting root container: %v", err)
+			}
+			defer cleanupRootCont()
+
+			// Exercise overlay mutations under the installed filter.
+			if out, err := executeCombinedOutput(conf, containers[0], nil, "/bin/sh", "-c",
+				"set -e; mkdir -p /overlay-test; echo ok > /overlay-test/f; chmod 0600 /overlay-test/f; rm -rf /overlay-test"); err != nil {
+				t.Fatalf("overlay mutations in root container failed: %v (output: %q)", err, out)
+			}
+			if tc.rootBindFile {
+				// Exercise directfs file operations under HostFSReadWriteExistingFiles.
+				if out, err := executeCombinedOutput(conf, containers[0], nil, "/bin/sh", "-c",
+					`set -e; [ "$(cat "$1")" = "host" ]; echo updated > "$1"; chmod 0600 "$1"; touch "$1"`, "--", hostFile); err != nil {
+					t.Fatalf("file mutations in root container failed: %v (output: %q)", err, out)
+				}
+				got, err := os.ReadFile(hostFile)
+				if err != nil {
+					t.Fatalf("os.ReadFile(%q) failed: %v", hostFile, err)
+				}
+				if string(got) != "updated\n" {
+					t.Errorf("hostFile content = %q, want %q", got, "updated\n")
+				}
+				info, err := os.Stat(hostFile)
+				if err != nil {
+					t.Fatalf("os.Stat(%q) failed: %v", hostFile, err)
+				}
+				if info.Mode().Perm() != 0600 {
+					t.Errorf("hostFile mode = %#o, want %#o", info.Mode().Perm(), 0600)
+				}
+			}
+
+			// For the all-overlay case, use a root-only overlay config for the
+			// subcontainer so its bind mount is un-overlaid while the root
+			// container's mounts were all overlaid.
+			subConf := *conf
+			if tc.overlay == "all:memory" {
+				if err := subConf.Overlay2.Set("root:memory"); err != nil {
+					t.Fatalf("Overlay2.Set(root:memory) failed: %v", err)
+				}
+			}
+			subBundle, cleanupSubBundle, err := testutil.SetupBundleDir(sps[1])
+			if err != nil {
+				t.Fatalf("error setting up subcontainer bundle: %v", err)
+			}
+			defer cleanupSubBundle()
+			sub, err := New(&subConf, Args{
+				ID:        ids[1],
+				Spec:      sps[1],
+				BundleDir: subBundle,
+			})
+			if err != nil {
+				t.Fatalf("error creating subcontainer: %v", err)
+			}
+			defer sub.Destroy()
+			err = sub.Start(&subConf)
+			if tc.wantStartSubErr == "" {
+				if err != nil {
+					t.Fatalf("error starting subcontainer: %v", err)
+				}
+				if tc.subBindFile {
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c",
+						`set -e; [ "$(cat "$1")" = "updated" ]; echo sub > "$1"`, "--", hostFile); err != nil {
+						t.Fatalf("file mutations in subcontainer failed: %v (output: %q)", err, out)
+					}
+					got, err := os.ReadFile(hostFile)
+					if err != nil {
+						t.Fatalf("os.ReadFile(%q) failed: %v", hostFile, err)
+					}
+					if string(got) != "sub\n" {
+						t.Errorf("hostFile content after subcontainer write = %q, want %q", got, "sub\n")
+					}
+				}
+				if tc.suppressSubRootfs && !tc.subBindDir {
+					// Read the overlaid rootfs via the child gofer's lisafs
+					// connection (getdents64) to verify rootfs directfs=off was
+					// propagated even when no submount suppresses directfs.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c", "ls / >/dev/null"); err != nil {
+						t.Fatalf("listing suppressed rootfs in subcontainer failed: %v (output: %q)", err, out)
+					}
+				}
+				if tc.subBindDir && tc.suppressSubDir {
+					// Exercise directory mutation through the child gofer's
+					// lisafs connection to ensure pod-level directfs=off was
+					// propagated to the child gofer's seccomp filter.
+					if out, err := executeCombinedOutput(&subConf, sub, nil, "/bin/sh", "-c",
+						`set -e; mkdir "$1/sub"; rmdir "$1/sub"`, "--", hostDir); err != nil {
+						t.Fatalf("dir mutations in subcontainer failed: %v (output: %q)", err, out)
+					}
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("the second container started, want an error containing %q", tc.wantStartSubErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantNeedErr) || !strings.Contains(err.Error(), tc.wantStartSubErr) {
+				t.Errorf("error starting subcontainer: got %v, want an error containing %q and %q", err, tc.wantNeedErr, tc.wantStartSubErr)
+			}
+		})
 	}
 }
 
@@ -3574,6 +3941,38 @@ func TestMultiContainerCgroupV2Destroy(t *testing.T) {
 	}
 }
 
+// Tests that a container with a cgroup can be destroyed in a sandbox with no
+// root container, and that the sandbox then takes another container.
+func TestNoRootContainerCgroupV2Destroy(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.InSandboxCgroup = config.InSandboxCgroupV2
+	_ = setupTestRootDir(t, conf)
+
+	sbID := testutil.RandomContainerID()
+	sb := startNoRootContainerSandbox(t, conf, sbID)
+	spec := noRootContainerSubSpec(sbID, sleepCmd...)
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/sys/fs/cgroup",
+		Type:        "cgroup",
+	})
+	cont := startNoRootContainerSubWithSpec(t, conf, spec)
+	file := controlapi.CgroupControlFile{
+		Controller: "cgroup",
+		Path:       path.Join("/", cont.ID),
+		Name:       "cgroup.controllers",
+	}
+	if _, err := sb.Sandbox.CgroupsReadControlFile(file); err != nil {
+		t.Fatalf("error reading %q of the container cgroup: %v", file.Name, err)
+	}
+	if err := cont.Destroy(); err != nil {
+		t.Fatalf("error destroying container: %v", err)
+	}
+	if _, err := sb.Sandbox.CgroupsReadControlFile(file); err == nil {
+		t.Errorf("container cgroup %q still present after destroy", file.Path)
+	}
+	_ = startNoRootContainerSubWithSpec(t, conf, spec)
+}
+
 // Tests that duplicate variables in the spec are merged into a single one.
 func TestDuplicateEnvVariable(t *testing.T) {
 	conf := testutil.TestConfig(t)
@@ -3911,6 +4310,12 @@ func TestMultiContainerMemoryLeakStress(t *testing.T) {
 		numFields := oldUsageV.NumField()
 		for i := 0; i < numFields; i++ {
 			name := oldUsageV.Type().Field(i).Name
+			if name == "Unknown" {
+				// In a full accounting, Unknown is usage that no scan for
+				// committed pages has seen yet, which depends on scan
+				// timing rather than on leaks.
+				continue
+			}
 			oldVal := oldUsageV.Field(i).Interface().(uint64)
 			newVal := newUsageV.Field(i).Interface().(uint64)
 			if newVal <= oldVal {
@@ -4138,7 +4543,6 @@ func TestMultiContainerExecSeccomp(t *testing.T) {
 
 	conf := testutil.TestConfig(t)
 	conf.RootDir = rootDir
-	conf.OCISeccomp = true
 
 	testSpecs, ids := createSpecs(sleepCmd, sleepCmd)
 

@@ -219,7 +219,7 @@ func (ep *endpoint) Read(dst io.Writer, opts tcpip.ReadOptions) (tcpip.ReadResul
 		res.LinkPacketInfo = packet.packetInfo
 	}
 
-	n, err := packet.data.Data().ReadTo(dst, opts.Peek)
+	n, err := packet.data.Data().ReadTo(dst, true /* peek */)
 	if n == 0 && err != nil {
 		return res, &tcpip.ErrBadBuffer{}
 	}
@@ -476,6 +476,11 @@ func (ep *endpoint) GetSockOpt(opt tcpip.GettableSocketOption) tcpip.Error {
 // GetSockOptInt implements tcpip.Endpoint.GetSockOptInt.
 func (ep *endpoint) GetSockOptInt(opt tcpip.SockOptInt) (int, tcpip.Error) {
 	switch opt {
+	case tcpip.PacketMMapReserveOption:
+		ep.packetMmapMu.RLock()
+		defer ep.packetMmapMu.RUnlock()
+		return ep.packetMMapReserve, nil
+
 	case tcpip.ReceiveQueueSizeOption:
 		v := 0
 		ep.rcvMu.Lock()
@@ -547,17 +552,17 @@ func (ep *endpoint) handlePacketInner(nicID tcpip.NICID, netProto tcpip.NetworkP
 		receivedAt: ep.stack.Clock().Now(),
 	}
 
-	if len(pkt.LinkHeader().Slice()) != 0 {
-		hdr := header.Ethernet(pkt.LinkHeader().Slice())
+	if hdr := header.Ethernet(pkt.LinkHeader().Slice()); len(hdr) != 0 {
 		rcvdPkt.senderAddr.LinkAddr = hdr.SourceAddress()
 	}
 
-	// Raw packet endpoints include link-headers in received packets.
-	pktBuf := pkt.ToBuffer()
+	// Cooked sockets receive the network packet; raw sockets also receive
+	// the link headers.
+	var pktBuf buffer.Buffer
 	if ep.cooked {
-		// Cooked packet endpoints don't include the link-headers in received
-		// packets.
-		pktBuf.TrimFront(int64(len(pkt.LinkHeader().Slice()) + len(pkt.VirtioNetHeader().Slice())))
+		pktBuf = stack.BufferSince(pkt.NetworkHeader())
+	} else {
+		pktBuf = pkt.ToBuffer()
 	}
 	rcvdPkt.data = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: pktBuf})
 

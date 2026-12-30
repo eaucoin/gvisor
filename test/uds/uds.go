@@ -125,28 +125,37 @@ func createGroupEchoServer(path string, protocol int) (cleanup func(), err error
 }
 
 // createEchoClient connects to the given socket and turns into an echo client.
+// Connects again when a connection ends, until `cleanup` runs.
 func createEchoClient(path string, protocol int) (cleanup func(), err error) {
 	usePacket := protocol == unix.SOCK_SEQPACKET
+	done := make(chan struct{})
 	go func() {
+		var delay time.Duration
 		for {
+			select {
+			case <-done:
+				return
+			case <-time.After(delay):
+			}
 			sock, err := unet.Connect(path, usePacket)
 			log.Infof("Connecting to UDS at %q, got %v", path, err)
 			if err != nil {
 				// Wait and try again.
-				time.Sleep(500 * time.Millisecond)
+				delay = 500 * time.Millisecond
 				continue
 			}
-			defer sock.Close()
 			for {
 				log.Infof("Connected to UDS at %q, running echo client", path)
 				if err := doEcho(sock); err != nil {
-					return
+					break
 				}
 			}
+			sock.Close()
+			delay = 100 * time.Millisecond
 		}
 	}()
 
-	return func() {}, nil
+	return func() { close(done) }, nil
 }
 
 // createNonListeningSocket creates a socket that is bound but not listening.
@@ -417,10 +426,78 @@ func CreateSocketConnectors(baseDir string) (string, func(), error) {
 
 type pipeCreator func(path string) (cleanup func(), err error)
 
+// createIdlePipe creates a pipe that no test helper opens, and next to it the
+// pipe "<path>-release", which the helper holds open. When a call
+// that blocks on the idle pipe does not return in time, the test writes a
+// byte to the release pipe. From then until cleanup, the helper keeps opening
+// the idle pipe for reading and writing, drains it and writes one byte to it.
+// This ends the blocked open, read or write, so that a failing test ends
+// instead of timing out. A test that passes never sees a peer on the idle
+// pipe, however long it takes to start.
+func createIdlePipe(path string) (func(), error) {
+	releasePath := path + "-release"
+	for _, p := range []string{path, releasePath} {
+		if err := unix.Mkfifo(p, 0644); err != nil {
+			return nil, err
+		}
+	}
+	// Opened for reading and writing, the release pipe always has a reader,
+	// so a test's O_WRONLY|O_NONBLOCK open succeeds, and a writer, so a read
+	// waits for data instead of returning EOF.
+	release, err := os.OpenFile(releasePath, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	stop := make(chan struct{})
+	stopped := make(chan struct{})
+	go func() {
+		defer close(stopped)
+		// Read returns when a test writes its request, or fails when cleanup
+		// closes the release pipe.
+		var request [1]byte
+		if _, err := release.Read(request[:]); err != nil {
+			return
+		}
+		buf := make([]byte, 1<<20)
+		for {
+			// Use unix calls: os.File would wait in the netpoller instead of
+			// returning EAGAIN.
+			fd, err := unix.Open(path, unix.O_RDWR|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+			if err != nil {
+				log.Warningf("Failed to open idle pipe %q: %v", path, err)
+			} else {
+				// Read and Write fail with EAGAIN when the pipe is empty or full.
+				if _, err := unix.Read(fd, buf); err != nil && err != unix.EAGAIN {
+					log.Warningf("Failed to drain idle pipe %q: %v", path, err)
+				}
+				if _, err := unix.Write(fd, buf[:1]); err != nil && err != unix.EAGAIN {
+					log.Warningf("Failed to write to idle pipe %q: %v", path, err)
+				}
+				// Keep the pipe open long enough for a peer check that polls,
+				// as the Sentry's does every 100 ms, to see it.
+				time.Sleep(150 * time.Millisecond)
+				_ = unix.Close(fd)
+			}
+			select {
+			case <-stop:
+				return
+			case <-time.After(50 * time.Millisecond):
+			}
+		}
+	}()
+	return func() {
+		close(stop)
+		_ = release.Close()
+		<-stopped
+	}, nil
+}
+
 // CreateFifoTree creates a local tree of fifo files for use in testing:
 //
 //   - /in
 //   - /out
+//   - /idle
+//   - /idle-release
 func CreateFifoTree(baseDir string) (string, func(), error) {
 	dir, err := os.MkdirTemp(baseDir, "pipes")
 	if err != nil {
@@ -440,6 +517,9 @@ func CreateFifoTree(baseDir string) (string, func(), error) {
 		},
 		{
 			name: "out", ctor: createPipeReader,
+		},
+		{
+			name: "idle", ctor: createIdlePipe,
 		},
 	} {
 		cleanup, err := pipe.ctor(filepath.Join(dir, pipe.name))

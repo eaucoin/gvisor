@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -28,10 +29,11 @@ import (
 
 	"github.com/containerd/console"
 	apievents "github.com/containerd/containerd/api/events"
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	runctypes "github.com/containerd/containerd/api/types/runc/options"
 	coreevents "github.com/containerd/containerd/v2/core/events"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
+	"github.com/containerd/containerd/v2/pkg/protobuf/types"
 	"github.com/containerd/containerd/v2/pkg/stdio"
 	"github.com/containerd/errdefs"
 	typeurl "github.com/containerd/typeurl/v2"
@@ -39,6 +41,7 @@ import (
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
 	"google.golang.org/protobuf/types/known/anypb"
+	"gvisor.dev/gvisor/pkg/shim/v1/extension"
 	"gvisor.dev/gvisor/pkg/shim/v1/proc"
 	"gvisor.dev/gvisor/pkg/shim/v1/runsccmd"
 	"gvisor.dev/gvisor/pkg/shim/v1/runtimeoptions"
@@ -106,7 +109,7 @@ func TestCheckpointAPISerializesRuntimeCalls(t *testing.T) {
 					func(ctx context.Context) error { return p.Delete(ctx) },
 					func(ctx context.Context) error { return c.Pause(ctx, &task.PauseRequest{ID: "test"}) },
 					func(ctx context.Context) error { return c.Resume(ctx, &task.ResumeRequest{ID: "test"}) },
-					func(ctx context.Context) error { _, err := s.getContainerPids(ctx, c); return err },
+					func(ctx context.Context) error { _, err := s.getSandboxPid(ctx, c); return err },
 					func(ctx context.Context) error { _, err := g.State(ctx, &pb.StateRequest{Id: "test"}); return err },
 				}
 				for i, call := range calls {
@@ -253,15 +256,20 @@ func TestForwardDoesNotPanicOnPublishError(t *testing.T) {
 	}
 }
 
-// fakeOOMPoller reports a fixed OOM verdict per container id.
+// fakeOOMPoller reports a fixed OOM verdict per container id, and records the
+// containers removed from it.
 type fakeOOMPoller struct {
-	status map[string]oomStatus
+	status  map[string]oomStatus
+	removed []string
 }
 
 func (f *fakeOOMPoller) add(string, any) error { return nil }
 func (f *fakeOOMPoller) run(context.Context)   {}
 func (f *fakeOOMPoller) isOOM(id string) oomStatus {
 	return f.status[id]
+}
+func (f *fakeOOMPoller) remove(id string) {
+	f.removed = append(f.removed, id)
 }
 func (f *fakeOOMPoller) Close() error { return nil }
 
@@ -274,13 +282,13 @@ func (nopPlatform) CopyConsole(_ context.Context, cons console.Console, _, _, _,
 func (nopPlatform) ShutdownConsole(context.Context, console.Console) error { return nil }
 func (nopPlatform) Close() error                                           { return nil }
 
-// TestCheckProcessesOOMExitStatus verifies the exit status published on init
+// TestHandleExitOOMExitStatus verifies the exit status published on init
 // process exit when the container was OOM-killed. When the memcg kill lands on
 // the sentry, `runsc wait` cannot recover the real signal status and reports
 // the synthetic proc.InternalErrorCode; since the cgroup confirms an OOM kill,
 // the shim must publish 128+SIGKILL (137) instead so tooling keyed on the
 // standard OOM exit code works. A real exit status must never be overridden.
-func TestCheckProcessesOOMExitStatus(t *testing.T) {
+func TestHandleExitOOMExitStatus(t *testing.T) {
 	const sigkillStatus = 137 // 128 + SIGKILL
 	for _, tc := range []struct {
 		name        string
@@ -340,11 +348,15 @@ func TestCheckProcessesOOMExitStatus(t *testing.T) {
 				},
 			}
 
-			s.checkProcesses(context.Background(), proc.Exit{
+			containerID, p := s.findProcess(cid)
+			if p == nil {
+				t.Fatalf("findProcess(%q) found no process", cid)
+			}
+			s.handleExit(context.Background(), proc.Exit{
 				Timestamp: time.Now(),
 				ID:        cid,
 				Status:    tc.exitStatus,
-			})
+			}, containerID, p)
 
 			if got := init.ExitStatus(); got != tc.wantStatus {
 				t.Errorf("init.ExitStatus() = %d, want %d", got, tc.wantStatus)
@@ -380,6 +392,396 @@ func TestCheckProcessesOOMExitStatus(t *testing.T) {
 				t.Errorf("TaskExit.ExitStatus = %d, want %d", exitEv.ExitStatus, tc.wantStatus)
 			}
 		})
+	}
+}
+
+// shimLogFileOf returns the open file of w at path.
+func shimLogFileOf(t *testing.T, w *shimLogWriter, path string) *os.File {
+	t.Helper()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lf, ok := w.files[filepath.Clean(path)]
+	if !ok {
+		t.Fatalf("%s is not open", path)
+	}
+	return lf.f
+}
+
+// checkClosed fails the test unless f is closed.
+func checkClosed(t *testing.T, f *os.File) {
+	t.Helper()
+	if _, err := f.Stat(); !errors.Is(err, os.ErrClosed) {
+		t.Errorf("%s is still open: Stat() = %v, want %v", f.Name(), err, os.ErrClosed)
+	}
+}
+
+// TestShimLogWriterSharedFile verifies that a log file shared by containers is
+// appended to, not truncated, when it is opened again after it was closed, and
+// that paths that differ only in formatting refer to the same file.
+func TestShimLogWriterSharedFile(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+	shared := filepath.Join(dir, "shared.log")
+	other := filepath.Join(dir, "other.log")
+
+	if err := w.add(dir + "//shared.log"); err != nil {
+		t.Fatalf("add(shared): %v", err)
+	}
+	if err := w.add(shared); err != nil {
+		t.Fatalf("add(shared) again: %v", err)
+	}
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open for two spellings of the same path, want 1", got)
+	}
+	if err := w.add(other); err != nil {
+		t.Fatalf("add(other): %v", err)
+	}
+	write("one\n")
+
+	// Both users of the shared file go away while another file is open, so
+	// the shared file is closed, and then a new container opens it again.
+	sharedFile := shimLogFileOf(t, w, shared)
+	w.release(shared)
+	w.release(dir + "/./shared.log")
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open after releasing shared, want 1", got)
+	}
+	checkClosed(t, sharedFile)
+	if err := w.add(shared); err != nil {
+		t.Fatalf("add(shared) after close: %v", err)
+	}
+	write("two\n")
+
+	b, err := os.ReadFile(shared)
+	if err != nil {
+		t.Fatalf("ReadFile(shared.log): %v", err)
+	}
+	if got, want := string(b), "one\ntwo\n"; got != want {
+		t.Errorf("shared.log = %q, want %q", got, want)
+	}
+}
+
+// TestInitExitDoesNotBlockOtherContainers verifies that a slow init exit, here
+// a `runsc kill --all` that does not return, does not delay the exit events of
+// other containers served by the same shim. With shim grouping, that is every
+// container in the pod, including the exec'd processes of probes.
+func TestInitExitDoesNotBlockOtherContainers(t *testing.T) {
+	dir := t.TempDir()
+	enteredFIFO := filepath.Join(dir, "entered.fifo")
+	releaseFIFO := filepath.Join(dir, "release.fifo")
+	for _, fifo := range []string{enteredFIFO, releaseFIFO} {
+		if err := unix.Mkfifo(fifo, 0o600); err != nil {
+			t.Fatalf("Mkfifo(%q): %v", fifo, err)
+		}
+	}
+	// The runtime of container "slow" blocks in `runsc kill` until released.
+	slowScript := filepath.Join(dir, "slow-runsc")
+	slowBody := fmt.Sprintf("#!/bin/sh\nfor arg do\ncase \"$arg\" in\nkill)\nprintf 'x' >%q\ncat %q >/dev/null\nexit 0\n;;\nesac\ndone\nexit 0\n", enteredFIFO, releaseFIFO)
+	if err := os.WriteFile(slowScript, []byte(slowBody), 0o755); err != nil {
+		t.Fatalf("WriteFile(slow-runsc): %v", err)
+	}
+	fastScript := filepath.Join(dir, "fast-runsc")
+	if err := os.WriteFile(fastScript, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(fast-runsc): %v", err)
+	}
+
+	newContainer := func(id, command string) *Container {
+		init := proc.New(id, &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+		init.Platform = nopPlatform{}
+		return &Container{ID: id, Bundle: dir, task: init, processes: make(map[string]extension.Process)}
+	}
+	fast := newContainer("fast", fastScript)
+	// Creating an exec process does not run the runtime; only starting it does.
+	if _, err := fast.Exec(t.Context(), &task.ExecProcessRequest{
+		ID:     "fast",
+		ExecID: "fast-exec",
+		Spec:   &types.Any{Value: []byte("{}")},
+	}); err != nil {
+		t.Fatalf("Exec(fast-exec): %v", err)
+	}
+	ec := make(chan proc.Exit, 3)
+	s := &runscService{
+		events: make(chan any, 8),
+		ec:     ec,
+		containers: map[string]*Container{
+			"slow": newContainer("slow", slowScript),
+			"fast": fast,
+		},
+		oomPoller: &fakeOOMPoller{},
+	}
+	go s.processExits(t.Context())
+	t.Cleanup(func() { close(ec) })
+
+	// Exit "slow" and wait until its exit handling is stuck in `runsc kill`.
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "slow", Status: 0}
+	entered := make(chan error, 1)
+	go func() {
+		f, err := os.Open(enteredFIFO)
+		if err == nil {
+			var buf [1]byte
+			_, err = f.Read(buf[:])
+			f.Close()
+		}
+		entered <- err
+	}()
+	select {
+	case err := <-entered:
+		if err != nil {
+			t.Fatalf("waiting for runsc kill of slow: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("exit handling of slow did not reach runsc kill")
+	}
+	// release unblocks the `runsc kill` of "slow". It polls with a non-blocking
+	// open rather than blocking: the script may not have opened the FIFO yet,
+	// and if the test fails first, t.Context() is canceled before cleanups run,
+	// which kills the script and leaves no reader to wait for.
+	release := sync.OnceValue(func() error {
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			f, err := os.OpenFile(releaseFIFO, os.O_WRONLY|unix.O_NONBLOCK, 0)
+			if err == nil {
+				return f.Close()
+			}
+			if !errors.Is(err, unix.ENXIO) || time.Now().After(deadline) {
+				return err
+			}
+			if t.Context().Err() != nil {
+				// Cleanup after a failure: the canceled runtime call has
+				// killed the script, so no reader will show up.
+				return nil
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+	t.Cleanup(func() { _ = release() })
+
+	waitExit := func(wantContainer, wantID string) {
+		t.Helper()
+		select {
+		case ev := <-s.events:
+			exit, ok := ev.(*apievents.TaskExit)
+			if !ok {
+				t.Fatalf("got event %T (%v), want *TaskExit for %q/%q", ev, ev, wantContainer, wantID)
+			}
+			if exit.ContainerID != wantContainer || exit.ID != wantID {
+				t.Fatalf("got TaskExit for %q/%q, want %q/%q", exit.ContainerID, exit.ID, wantContainer, wantID)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("no TaskExit for %q/%q", wantContainer, wantID)
+		}
+	}
+
+	// While "slow" is stuck, the exits of "fast" must still be published: its
+	// exec exit, which is handled inline, and its init exit, which is handled
+	// on its own goroutine like the one of "slow".
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast-exec", Status: 0}
+	waitExit("fast", "fast-exec")
+	ec <- proc.Exit{Timestamp: time.Now(), ID: "fast", Status: 0}
+	waitExit("fast", "fast")
+
+	// Once released, "slow" publishes its own exit.
+	if err := release(); err != nil {
+		t.Fatalf("releasing runsc kill of slow: %v", err)
+	}
+	waitExit("slow", "slow")
+}
+
+// TestDeleteRemovesOOMMonitoring verifies that deleting a container stops OOM
+// monitoring for it. With shim grouping the sandbox cgroup, and so the OOM
+// watch on it, outlives the containers of the pod that are deleted before it.
+func TestDeleteRemovesOOMMonitoring(t *testing.T) {
+	dir := t.TempDir()
+	command := filepath.Join(dir, "runsc")
+	if err := os.WriteFile(command, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("WriteFile(runsc): %v", err)
+	}
+	newContainer := func(id string) *Container {
+		// No Rootfs: there is nothing to unmount on delete.
+		init := proc.New(id, &runsccmd.Runsc{Command: command, Root: dir}, stdio.Stdio{})
+		init.Platform = nopPlatform{}
+		return &Container{ID: id, task: init}
+	}
+	poller := &fakeOOMPoller{}
+	s := &runscService{
+		containers: map[string]*Container{
+			"deleted": newContainer("deleted"),
+			"kept":    newContainer("kept"),
+		},
+		oomPoller: poller,
+	}
+
+	if _, err := s.Delete(t.Context(), &task.DeleteRequest{ID: "deleted"}); err != nil {
+		t.Fatalf("Delete(deleted): %v", err)
+	}
+
+	if want := []string{"deleted"}; !slices.Equal(poller.removed, want) {
+		t.Errorf("removed from the OOM poller: %q, want %q", poller.removed, want)
+	}
+}
+
+// TestShimLogWriter verifies how the shim log follows the containers of a
+// grouped shim: each container's log file gets the log from the container's
+// creation to its deletion, containers whose log_path resolves to the same
+// file share one open file, and a file that fails does not stop the others.
+func TestShimLogWriter(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	readLog := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		return string(b)
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+
+	a, b, shared := filepath.Join(dir, "a.log"), filepath.Join(dir, "sub", "b.log"), filepath.Join(dir, "shared.log")
+	for _, path := range []string{a, b, shared, shared} {
+		if err := w.add(path); err != nil {
+			t.Fatalf("add(%s): %v", path, err)
+		}
+	}
+	if got := openFiles(); got != 3 {
+		t.Fatalf("%d log files open, want 3", got)
+	}
+	write("one\n")
+
+	fileA, sharedFile := shimLogFileOf(t, w, a), shimLogFileOf(t, w, shared)
+	w.release(a)
+	w.release(shared)
+	if got := openFiles(); got != 2 {
+		t.Fatalf("%d log files open after releasing a and one user of shared, want 2", got)
+	}
+	checkClosed(t, fileA)
+	write("two\n")
+
+	// A log file that fails to write must not stop the log from reaching
+	// the others, and its error is reported with its path.
+	shimLogFileOf(t, w, b).Close()
+	if _, err := w.Write([]byte("three\n")); !errors.Is(err, os.ErrClosed) || !strings.Contains(err.Error(), b) {
+		t.Errorf("Write with a failing log file = %v, want %v naming %s", err, os.ErrClosed, b)
+	}
+
+	if got, want := base.String(), "one\ntwo\nthree\n"; got != want {
+		t.Errorf("base log = %q, want %q", got, want)
+	}
+	if got, want := readLog("a.log"), "one\n"; got != want {
+		t.Errorf("a.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("sub/b.log"), "one\ntwo\n"; got != want {
+		t.Errorf("sub/b.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("shared.log"), "one\ntwo\nthree\n"; got != want {
+		t.Errorf("shared.log = %q, want %q", got, want)
+	}
+
+	w.release(shared)
+	w.release(shared) // More releases than adds are ignored.
+	w.release(filepath.Join(dir, "never-added.log"))
+	if got := openFiles(); got != 1 {
+		t.Errorf("%d log files open after releasing shared, want 1 (sub/b.log)", got)
+	}
+	checkClosed(t, sharedFile)
+}
+
+// TestShimLogWriterKeepsLastFile verifies that the last log file stays open
+// after its container is deleted, so that it gets what the shim logs as it
+// shuts down, until another container's file is added. Without grouping, a
+// shim has a single container and its file stays open for the life of the
+// shim.
+func TestShimLogWriterKeepsLastFile(t *testing.T) {
+	dir := t.TempDir()
+	var base strings.Builder
+	w := &shimLogWriter{base: &base}
+	write := func(s string) {
+		t.Helper()
+		if _, err := w.Write([]byte(s)); err != nil {
+			t.Fatalf("Write(%q): %v", s, err)
+		}
+	}
+	readLog := func(name string) string {
+		t.Helper()
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%s): %v", name, err)
+		}
+		return string(b)
+	}
+	openFiles := func() int {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		return len(w.files)
+	}
+	add := func(name string) {
+		t.Helper()
+		if err := w.add(filepath.Join(dir, name)); err != nil {
+			t.Fatalf("add(%s): %v", name, err)
+		}
+	}
+
+	add("first.log")
+	firstFile := shimLogFileOf(t, w, filepath.Join(dir, "first.log"))
+	write("created\n")
+	w.release(filepath.Join(dir, "first.log"))
+	write("shutting down\n")
+	w.release(filepath.Join(dir, "first.log")) // More releases than adds are ignored.
+	if got := openFiles(); got != 1 {
+		t.Fatalf("%d log files open after releasing the last one, want 1", got)
+	}
+	if _, err := firstFile.Stat(); err != nil {
+		t.Errorf("the last log file was closed: Stat() = %v", err)
+	}
+
+	// Another container: the kept file is closed and the new one is used.
+	add("second.log")
+	write("second container\n")
+	if got := openFiles(); got != 1 {
+		t.Errorf("%d log files open after adding another file, want 1", got)
+	}
+	checkClosed(t, firstFile)
+	if got, want := readLog("first.log"), "created\nshutting down\n"; got != want {
+		t.Errorf("first.log = %q, want %q", got, want)
+	}
+	if got, want := readLog("second.log"), "second container\n"; got != want {
+		t.Errorf("second.log = %q, want %q", got, want)
+	}
+
+	// A kept file that is added again is used again, and not closed by the
+	// next add.
+	w.release(filepath.Join(dir, "second.log"))
+	add("second.log")
+	add("third.log")
+	write("both\n")
+	if got, want := readLog("second.log"), "second container\nboth\n"; got != want {
+		t.Errorf("second.log = %q, want %q", got, want)
+	}
+	if got := openFiles(); got != 2 {
+		t.Errorf("%d log files open, want 2", got)
 	}
 }
 
@@ -835,6 +1237,58 @@ func TestRestoreLayerPaths(t *testing.T) {
 			}
 			if diff := cmp.Diff(tc.want, got); diff != "" {
 				t.Errorf("restoreLayerPaths() mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
+// TestPids checks that Pids returns the sandbox PID that runsc gave at
+// creation and not the PIDs that `runsc ps` prints, and that it fails when
+// `runsc ps` fails or when there is no sandbox PID.
+func TestPids(t *testing.T) {
+	const sandboxPID = 4242
+	for _, tc := range []struct {
+		name string
+		// ps is what the fake runsc runs for the `ps` command.
+		ps      string
+		create  bool
+		wantErr bool
+	}{
+		{name: "PIDs from inside the sandbox", ps: "echo '[1,2,17]'", create: true},
+		{name: "ps fails", ps: "echo 'sandbox is not running' >&2; exit 1", create: true, wantErr: true},
+		{name: "no sandbox PID", ps: "echo '[1,2,17]'", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundle := t.TempDir()
+			command := filepath.Join(t.TempDir(), "fake-runsc")
+			script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = ps ]; then\n%s\nelse\nprintf '%d' >%q\nfi\n", tc.ps, sandboxPID, filepath.Join(bundle, "init.pid"))
+			if err := os.WriteFile(command, []byte(script), 0o755); err != nil {
+				t.Fatalf("WriteFile(fake-runsc): %v", err)
+			}
+			init := proc.New("container", &runsccmd.Runsc{Command: command}, stdio.Stdio{})
+			init.Bundle = bundle
+			if tc.create {
+				if err := init.Create(t.Context(), &proc.CreateConfig{ID: "container", Bundle: bundle}); err != nil {
+					t.Fatalf("Create failed: %v", err)
+				}
+			}
+			s := &runscService{
+				containers: map[string]*Container{
+					"container": {ID: "container", task: init},
+				},
+			}
+			resp, err := s.Pids(t.Context(), &task.PidsRequest{ID: "container"})
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("Pids returned %+v, want an error", resp.GetProcesses())
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Pids failed: %v", err)
+			}
+			if len(resp.Processes) != 1 || resp.Processes[0].Pid != sandboxPID {
+				t.Errorf("Pids returned %+v, want only PID %d", resp.Processes, sandboxPID)
 			}
 		})
 	}

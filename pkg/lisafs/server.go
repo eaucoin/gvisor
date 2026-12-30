@@ -69,8 +69,9 @@ func NewServer() *Server {
 	var s Server
 	s.handlers = handlers[:]
 	s.root = &Node{}
-	// s owns the ref on s.root.
-	s.root.InitLocked("", nil)
+	// s owns this new root. With no parent, there is no childrenMu to hold;
+	// checklocks cannot express InitLocked's conditional parent requirement.
+	s.root.InitLocked("", nil) // +checklocksignore
 	return &s
 }
 
@@ -115,7 +116,8 @@ func (s *Server) Destroy() {
 // ConnectionImpl contains the implementation details for a Connection.
 type ConnectionImpl interface {
 	// Mount is called when a Mount RPC is made. It mounts the connection on
-	// mountNode. Mount may optionally donate a host FD to the mount point.
+	// mountNode and transfers a reference on the returned ControlFD to the caller.
+	// Mount may optionally donate a host FD to the mount point.
 	//
 	// Mount has a read concurrency guarantee on mountNode.
 	Mount(c *Connection, mountNode *Node) (*ControlFD, Statx, int, error)

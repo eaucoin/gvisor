@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iostream>
 #include <optional>
+#include <tuple>
 #include <utility>
 
 #include "gmock/gmock.h"
@@ -147,6 +148,56 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestJoinLeaveMulticast) {
               SyscallFailsWithErrno(EAGAIN));
 }
 
+// Wildcard IPv6 leave removes the most recently joined matching interface.
+TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, WildcardLeaveUsesJoinOrder) {
+  auto socket = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
+  auto multicast_addr = V6Multicast();
+  ipv6_mreq group = {};
+  group.ipv6mr_multiaddr =
+      reinterpret_cast<sockaddr_in6*>(&multicast_addr.addr)->sin6_addr;
+
+  for (const auto& indices : {std::pair{lo_if_idx(), eth_if_idx()},
+                              std::pair{eth_if_idx(), lo_if_idx()}}) {
+    SCOPED_TRACE(indices.first);
+    group.ipv6mr_interface = indices.first;
+    ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_JOIN_GROUP, &group,
+                           sizeof(group)),
+                SyscallSucceeds());
+    group.ipv6mr_interface = 0;
+    EXPECT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_JOIN_GROUP, &group,
+                           sizeof(group)),
+                SyscallFailsWithErrno(EADDRINUSE));
+    ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_LEAVE_GROUP,
+                           &group, sizeof(group)),
+                SyscallSucceeds());
+    group.ipv6mr_interface = indices.first;
+    EXPECT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_LEAVE_GROUP,
+                           &group, sizeof(group)),
+                SyscallFailsWithErrno(EADDRNOTAVAIL));
+
+    for (int index : {indices.first, indices.second}) {
+      group.ipv6mr_interface = index;
+      ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_JOIN_GROUP,
+                             &group, sizeof(group)),
+                  SyscallSucceeds());
+    }
+
+    group.ipv6mr_interface = 0;
+    ASSERT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_LEAVE_GROUP,
+                           &group, sizeof(group)),
+                SyscallSucceeds());
+    group.ipv6mr_interface = indices.second;
+    EXPECT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_LEAVE_GROUP,
+                           &group, sizeof(group)),
+                SyscallFailsWithErrno(EADDRNOTAVAIL));
+
+    group.ipv6mr_interface = indices.first;
+    EXPECT_THAT(setsockopt(socket->get(), IPPROTO_IPV6, IPV6_LEAVE_GROUP,
+                           &group, sizeof(group)),
+                SyscallSucceeds());
+  }
+}
+
 // Test that an AF_INET6 socket can set the IP_ADD_MEMBERSHIP socket option.
 TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, AddV4MembershipToV6Socket) {
   TestAddress send_addr = V4Multicast();
@@ -217,6 +268,11 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestIPv6MulticastIf) {
   auto sock = ASSERT_NO_ERRNO_AND_VALUE(NewSocket());
 
   // Bind sock to the ethernet interface.
+  char ifname[IF_NAMESIZE];
+  ASSERT_NE(if_indextoname(eth_if_idx(), ifname), nullptr);
+  ASSERT_THAT(setsockopt(sock->get(), SOL_SOCKET, SO_BINDTODEVICE, ifname,
+                         strlen(ifname) + 1),
+              SyscallSucceeds());
   struct sockaddr_in6 bind_addr = eth_if_addr();
   ASSERT_THAT(bind(sock->get(), AsSockAddr(&bind_addr), sizeof(bind_addr)),
               SyscallSucceeds());
@@ -228,21 +284,27 @@ TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest, TestIPv6MulticastIf) {
               SyscallSucceeds());
   EXPECT_EQ(mcast_idx, 0);  // Default is 0.
 
-  // Setting its multicast interface to the loopback interface should fail.
-  mcast_idx = lo_if_idx();
-  EXPECT_THAT(setsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
-                         &mcast_idx, slen),
-              SyscallFailsWithErrno(EINVAL));
-
-  // But setting it to the ethernet interface should succeed.
-  mcast_idx = eth_if_idx();
-  EXPECT_THAT(setsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
-                         &mcast_idx, slen),
-              SyscallSucceeds());
-  ASSERT_THAT(getsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
-                         &mcast_idx, &slen),
-              SyscallSucceeds());
-  EXPECT_EQ(mcast_idx, eth_if_idx());
+  // A conflicting selection must preserve the current interface. Clearing
+  // the multicast selection must preserve the socket's device binding.
+  for (const auto& [selected, expected_errno, expected] :
+       {std::tuple{eth_if_idx(), 0, eth_if_idx()},
+        std::tuple{lo_if_idx(), EINVAL, eth_if_idx()}, std::tuple{0, 0, 0},
+        std::tuple{lo_if_idx(), EINVAL, 0}}) {
+    SCOPED_TRACE(selected);
+    if (expected_errno == 0) {
+      ASSERT_THAT(setsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                             &selected, sizeof(selected)),
+                  SyscallSucceeds());
+    } else {
+      ASSERT_THAT(setsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                             &selected, sizeof(selected)),
+                  SyscallFailsWithErrno(expected_errno));
+    }
+    ASSERT_THAT(getsockopt(sock->get(), IPPROTO_IPV6, IPV6_MULTICAST_IF,
+                           &mcast_idx, &slen),
+                SyscallSucceeds());
+    EXPECT_EQ(mcast_idx, expected);
+  }
 }
 
 TEST_P(IPv6UDPUnboundExternalNetworkingSocketTest,

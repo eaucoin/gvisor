@@ -3,24 +3,31 @@ module(
     version = "0.0.1",
 )
 
-bazel_dep(name = "rules_go", version = "0.63.0", repo_name = "io_bazel_rules_go")
+bazel_dep(name = "rules_go", version = "0.66.0", repo_name = "io_bazel_rules_go")
 bazel_dep(name = "gazelle", version = "0.51.3", repo_name = "bazel_gazelle")
 bazel_dep(name = "rules_license", version = "1.0.0")
 bazel_dep(name = "bazel_skylib", version = "1.9.2")
-bazel_dep(name = "bazel_lib", version = "3.2.2")
+bazel_dep(name = "buildifier_prebuilt", version = "10.3.0.2")
+
+bazel_dep(name = "cpplint", version = "2.0.2", dev_dependency = True)
+
+bazel_dep(name = "bazel_lib", version = "3.4.0")
 bazel_dep(name = "yq.bzl", version = "0.4.0")
 bazel_dep(name = "rules_pkg", version = "1.0.1")
+bazel_dep(name = "tar.bzl", version = "0.10.9")
 bazel_dep(name = "rules_img", version = "0.3.23")
 bazel_dep(name = "rules_cc", version = "0.2.25")
-bazel_dep(name = "llvm", version = "0.8.24")
+bazel_dep(name = "llvm", version = "0.8.27")
 bazel_dep(name = "libbpf", version = "1.7.0.bcr.1")
 bazel_dep(name = "rules_shell", version = "0.8.0")
 bazel_dep(name = "rules_qemu", version = "0.3.0")
-bazel_dep(name = "grpc", version = "1.84.0", repo_name = "com_github_grpc_grpc")
+bazel_dep(name = "rules_foreign_cc", version = "0.16.0")
+bazel_dep(name = "with_cfg.bzl", version = "1.1.0")
+bazel_dep(name = "grpc", version = "1.86.1", repo_name = "com_github_grpc_grpc")
 
-# gRPC's older minimum imports a removed Google APIs extension repository.
-bazel_dep(name = "envoy_api", version = "0.0.0-20260130-84e8436")
-bazel_dep(name = "protobuf", version = "35.1", repo_name = "com_google_protobuf")
+# Select gRPC's c-ares configuration header without a shell.
+bazel_dep(name = "c-ares", version = "1.34.9.bcr.1", repo_name = None)
+bazel_dep(name = "protobuf", version = "37.0", repo_name = "com_google_protobuf")
 bazel_dep(name = "platforms", version = "1.1.0")
 bazel_dep(name = "abseil-cpp", version = "20260817.0", repo_name = "com_google_absl")
 bazel_dep(name = "googletest", version = "1.18.0", repo_name = "com_google_googletest")
@@ -35,15 +42,31 @@ bazel_dep(name = "cel-spec", version = "0.25.1")
 governance = use_extension("//governance/tools/maintainers:repositories.bzl", "governance")
 use_repo(governance, "governance_areas")
 
+# Protobuf 37 separates the C++ reflection headers used by gRPC 1.86.
+single_version_override(
+    module_name = "grpc",
+    patch_strip = 1,
+    patches = ["//tools:grpc_upb_reflection_cc.patch"],
+    version = "1.86.1",
+)
+
+# TODO(https://github.com/protocolbuffers/protobuf/commit/b1f8a6e38): Remove
+# when the release generates stage-1 upb sources without Bash.
+single_version_override(
+    module_name = "protobuf",
+    patch_strip = 1,
+    patches = ["//tools:protobuf-upb-stage1.patch"],
+    version = "37.0",
+)
+
 single_version_override(
     module_name = "rules_go",
     patch_strip = 1,
     patches = [
-        "//tools:rules_go_symbols.patch",
         "//tools:rules_cgo.patch",
         "//tools:rules_go_export.patch",
     ],
-    version = "0.63.0",
+    version = "0.66.0",
 )
 
 single_version_override(
@@ -52,28 +75,20 @@ single_version_override(
     patches = ["//tools:benchmark-umbrella-exports.patch"],
 )
 
-# Drop the backport when the llvm module includes kernel_headers.configure.
+### LLVM
+# TODO(https://github.com/hermeticbuild/hermetic-llvm/commit/c2688aeec):
+# Drop this patch once the musl mirrors are in a module release.
 single_version_override(
     module_name = "llvm",
     patch_strip = 1,
-    patches = ["//tools:llvm-linux-header-default.patch"],
+    patches = ["//tools:llvm-musl-mirror.patch"],
 )
 
-### LLVM
-# TODO: try using "llvm-raw" from BCR
+# The NVIDIA ABI parser only inspects gVisor's supported CPU architectures.
+llvm_source = use_extension("@llvm//extensions:llvm.bzl", "llvm")
+use_repo(llvm_source, "llvm-project")
+
 http_archive = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_archive")
-
-http_archive(
-    name = "llvm-raw",
-    build_file_content = "# empty",
-    sha256 = "e8ece380fdb57dc6f8e42df9db872a1ade5056c5379075e3e2f99c89200aea69",
-    strip_prefix = "llvm-project-cb2f0d0a5f14c183e7182aba0f0e54a518de9e3f",
-    urls = ["https://github.com/llvm/llvm-project/archive/{commit}.tar.gz".format(commit = "cb2f0d0a5f14c183e7182aba0f0e54a518de9e3f")],
-)
-
-llvm_configure = use_repo_rule("@llvm-raw//utils/bazel:configure.bzl", "llvm_configure")
-
-llvm_configure(name = "llvm-project")
 
 http_archive(
     name = "kythe_release",
@@ -84,38 +99,75 @@ http_archive(
     ],
 )
 
+### rt-tests
+# rt-tests supplies the hackbench source used by the benchmark.
+http_archive(
+    name = "rt_tests",
+    build_file_content = 'exports_files(["COPYING", "src/hackbench/hackbench.c"])',
+    sha256 = "c01ce99d4b86a99ef83fb75ddc97ddd7669eb85996a2c35bc9ad9e83ecad47bc",
+    strip_prefix = "rt-tests-2.11",
+    urls = ["https://www.kernel.org/pub/linux/utils/rt-tests/rt-tests-2.11.tar.xz"],
+)
+
 ### Python
 python = use_extension("@rules_python//python/extensions:python.bzl", "python")
 python.defaults(python_version = "3.11")
 python.toolchain(python_version = "3.11")
 
-### Crosstool
-coral_crosstool_extension = use_extension("//tools/bazeldefs:extensions/coral_crosstool.bzl", "coral_crosstool_extension")
-use_repo(coral_crosstool_extension, "coral_crosstool")
-
-crosstool = use_extension("//tools/bazeldefs:extensions/crosstool.bzl", "crosstool_extension")
-use_repo(crosstool, "crosstool")
-
 ### Linux headers
-# Select current UAPI declarations independently of libc and test platforms.
+# BPF programs use these Linux UAPI headers even when another project builds
+# gVisor as a dependency.
 kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers")
-kernel_headers.configure(default_version = "6.18")
 use_repo(kernel_headers, "kernel_headers")
 
-### zlib-ng
-# TODO: try using "zlib-ng" from BCR
-llvm_zlib = use_extension("//tools/bazeldefs:extensions/llvm_zlib.bzl", "llvm_zlib_extension")
-use_repo(llvm_zlib, "llvm_zlib")
+# In gVisor builds, targets without a kernel-version constraint use Linux 6.18
+# headers. A downstream root chooses its own default.
+root_kernel_headers = use_extension("@llvm//kernel/extension:kernel_headers.bzl", "kernel_headers", dev_dependency = True)
+root_kernel_headers.configure(default_version = "6.18")
 
 ### Repo rules
 http_file = use_repo_rule("@bazel_tools//tools/build_defs/repo:http.bzl", "http_file")
 
-new_local_repository = use_repo_rule("@bazel_tools//tools/build_defs/repo:local.bzl", "new_local_repository")
-
-new_local_repository(
+http_archive(
     name = "libpluginstack",
-    build_file = "external/tools/plugin-stack/plugin-stack.BUILD",
-    path = "external/tools/plugin-stack",
+    build_file = "//external/tools/plugin-stack:upstream/tldk/BUILD",
+    patch_args = ["-p1"],
+    patches = [
+        "//external/tools/plugin-stack:tldk-build.patch",
+        "//external/tools/plugin-stack:tldk-musl.patch",
+    ],
+    sha256 = "00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980",
+    strip_prefix = "tldk-cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88",
+    urls = ["https://github.com/alipay/tldk/archive/cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88.tar.gz"],
+)
+
+# TLDK's DPDK 18.11 patch adds virtio-user's fd and vhost_fd arguments for
+# the sandbox's packet socket and /dev/vhost-net. Port those arguments before
+# upgrading DPDK.
+http_archive(
+    name = "plugin_dpdk",
+    build_file = "//external/tools/plugin-stack:upstream/dpdk/BUILD",
+    patch_args = ["-p1"],
+    patches = [
+        "@libpluginstack//:dpdk/dpdk-v18.11_patches/0001-ip_frag-fix-IPv6-when-MTU-sizes-not-aligned-to-8.patch",
+        "@libpluginstack//:dpdk/dpdk-v18.11_patches/0002-net-virtio-fix-build.patch",
+        "@libpluginstack//:dpdk/dpdk-v18.11_patches/0003-PATCH-mk-disable-warning-for-packed-member-pointer.patch",
+        "@libpluginstack//:dpdk/dpdk-v18.11_patches/0004-TLDK-v2-compatible-with-tldk-working-as-plugin-stack.patch",
+        "@libpluginstack//:dpdk/dpdk-v18.11_patches/0005-vfio-fix-use-after-free-with-multiprocess.patch",
+        "//external/tools/plugin-stack:dpdk-build.patch",
+        "//external/tools/plugin-stack:dpdk-musl.patch",
+    ],
+    sha256 = "0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee",
+    strip_prefix = "dpdk-18.11",
+    urls = ["https://github.com/DPDK/dpdk/archive/refs/tags/v18.11.tar.gz"],
+)
+
+# Build Make with the execution toolchain rather than using a worker's tools.
+foreign_cc_tools = use_extension("@rules_foreign_cc//foreign_cc:extensions.bzl", "tools")
+foreign_cc_tools.explicit()
+foreign_cc_tools.make(
+    mode = "source",
+    version = "4.4.1",
 )
 
 http_file(
@@ -203,8 +255,8 @@ http_archive(
 
 http_file(
     name = "github_workflow_schema",
-    sha256 = "7499ccb3e75975504ea1ee7c70291e0c9f6c1f684678091d013061fe263e3ddb",
-    urls = ["https://raw.githubusercontent.com/SchemaStore/schemastore/166136b96a14f103a948053903e9339e63ad9170/src/schemas/json/github-workflow.json"],
+    sha256 = "0528a890c1a6f4209444c421dbb752888a934a540f2a677146d78ed7f2321cbf",
+    urls = ["https://raw.githubusercontent.com/SchemaStore/schemastore/498a42a4f41f467d8cdc36a5b5c546605a8935c3/src/schemas/json/github-workflow.json"],
 )
 
 # Statically-linked QEMU user-mode emulators.
@@ -220,17 +272,6 @@ register_toolchains(
     "@qemu_user_toolchains//:qemu_linux_riscv64_on_linux_aarch64",
     "@qemu_user_toolchains//:qemu_linux_riscv64_on_linux_x86_64",
     "@qemu_user_toolchains//:qemu_linux_x86_64_on_linux_aarch64",
-)
-
-# Root certificates.
-#
-# Note that the sha256 hash is omitted here intentionally. This should not be
-# used in any part of the build other than as certificates present in images.
-http_file(
-    name = "google_root_pem",
-    urls = [
-        "https://pki.goog/roots.pem",
-    ],
 )
 
 ### Docker integration test images
@@ -264,6 +305,19 @@ img_pull(
     registries = DOCKER_HUB_REGISTRIES,
     repository = "library/alpine",
     tag = "3.11.5",
+)
+
+img_pull(
+    name = "test_ubuntu",
+    digest = "sha256:64483f3496c1373bfd55348e88694d1c4d0c9b660dee6bfef5e12f43b9933b30",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "trusty",
 )
 
 # Both benchmark manifests come from the official alpine:3.24.3 index:
@@ -312,18 +366,410 @@ img_pull(
     tag = "1.4.3",
 )
 
-### Toolchains
-register_toolchains("//:cc_toolchain_k8")
+# Platform manifests from UBI 10 init index:
+# sha256:9aedd4bb69c2ba7a3fc0a1c78aa096bb6a21950cc326102a7c791118b5181191
+img_pull(
+    name = "test_ubi10_init_amd64",
+    digest = "sha256:63830301bcc3f82d6c661c3bb5798efe0e8ecfa964f82533f6376a7b93ae10d5",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
 
-register_toolchains("//:cc_toolchain_aarch64")
+img_pull(
+    name = "test_ubi10_init_arm64",
+    digest = "sha256:53ff736e313e7966e6505dcc265f41e14302083a3c19c0f4423c23c8e36dc3cb",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "redhat/ubi10-init",
+)
+
+# Both platform manifests belong to the official mariadb:12.3.2 index:
+# sha256:a02fe89cb597d4375812b2eac90cf9d0775d4686daa7f7cc750ebbcad7525bbc
+img_pull(
+    name = "test_mariadb_amd64",
+    digest = "sha256:63b29a06fbde176102a20d90fee92b2bac3a112a4f47816cac18da9b70767393",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mariadb",
+    tag = "12.3.2",
+)
+
+img_pull(
+    name = "test_mariadb_arm64",
+    digest = "sha256:f3761402303ebafc3bb4cb174afae399d71acd72b260f19139b5337dc39065f1",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mariadb",
+    tag = "12.3.2",
+)
+
+# Both platform manifests belong to the official postgres:18.4 index:
+# sha256:a02db8cac496f15b094798a38254f14d6e00741f709360e5e00bb6668ea31636
+img_pull(
+    name = "test_postgresql_amd64",
+    digest = "sha256:4cc13dede823cab4e05290c7fb3350fb4e599ecabd9b07e6706b5d5e8f5bc929",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "18.4",
+)
+
+img_pull(
+    name = "test_postgresql_arm64",
+    digest = "sha256:0826e5f2996099babb925e09fb72bf2c6eb5d187cfcae20aa9291af1612307e4",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "18.4",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_amd64",
+    digest = "sha256:0b35a8706dd0171866ca4b787b53b272a519fff5ba7520ef4bddbe58121411f9",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "gitea/gitea",
+    tag = "1.26.2",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_arm64",
+    digest = "sha256:7bae791181c231e42f32aa7ff2890454946c70a1438645882a3e4f6c98c2ad5f",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "gitea/gitea",
+    tag = "1.26.2",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_postgres_amd64",
+    digest = "sha256:9a70e4d1c03a5066080292db2dd95ee3965d3651316e21989fa0935afb8ce8ca",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "16.4",
+)
+
+img_pull(
+    name = "test_compatibility_gitea_postgres_arm64",
+    digest = "sha256:f6a3e92973e341fb60ad892159e2089711f3ce3ba5a1ea99dff58d6aeb443241",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/postgres",
+    tag = "16.4",
+)
+
+img_pull(
+    name = "test_compatibility_kafka_amd64",
+    digest = "sha256:ccd1314e47ec76909e01f86308b4dcf2064f19f7c89759234322314b0e319e26",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "apache/kafka",
+    tag = "4.3.1",
+)
+
+img_pull(
+    name = "test_compatibility_kafka_arm64",
+    digest = "sha256:c2b5172ab20d66381ec1729796a410fd611135821994526d4d42d2f256054af3",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "apache/kafka",
+    tag = "4.3.1",
+)
+
+img_pull(
+    name = "test_compatibility_keycloak_amd64",
+    digest = "sha256:22c8cf9e79af88d320499c93994bb2c319ca255092d8ae7c7a45dd46d68192e2",
+    layer_handling = "eager",
+    registries = ["quay.io"],
+    repository = "keycloak/keycloak",
+    tag = "26.6.4",
+)
+
+img_pull(
+    name = "test_compatibility_keycloak_arm64",
+    digest = "sha256:e01d6e9c68cdfcc1f5518ad2722ab6e8a827ad10ea3143818b4885625908f05a",
+    layer_handling = "eager",
+    registries = ["quay.io"],
+    repository = "keycloak/keycloak",
+    tag = "26.6.4",
+)
+
+img_pull(
+    name = "test_compatibility_mosquitto_amd64",
+    digest = "sha256:8c7d1b58606baca19f7e5ccbaececac9a92f34ae6c56e7ce3b8f78a05cf98210",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/eclipse-mosquitto",
+    tag = "2.0.22",
+)
+
+img_pull(
+    name = "test_compatibility_mosquitto_arm64",
+    digest = "sha256:49175e3b4f7609389193c86525f3f235b236b0843cae27960a62fad6649eeebf",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/eclipse-mosquitto",
+    tag = "2.0.22",
+)
+
+img_pull(
+    name = "test_compatibility_nextcloud_amd64",
+    digest = "sha256:d9e45dcd6b4bb7ea17b956ca79c4a769dbcd68c2852d70d37fe747cb3aa735a1",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nextcloud",
+    tag = "34.0.0",
+)
+
+img_pull(
+    name = "test_compatibility_nextcloud_arm64",
+    digest = "sha256:51a460d9ca5891e9eb8ea75e2c5730482252de21e966a337c8612896574fbb2d",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nextcloud",
+    tag = "34.0.0",
+)
+
+img_pull(
+    name = "test_compatibility_rabbitmq_amd64",
+    digest = "sha256:fc486b63d4416c0ffba886ac1c97605e9e9d0d9ecc6de68db6a284b93d3d3952",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/rabbitmq",
+    tag = "4.3.2-management",
+)
+
+img_pull(
+    name = "test_compatibility_rabbitmq_arm64",
+    digest = "sha256:50a22d20fe8232c5bb6d55badc27a05c1e00631c45127670c47a5c90011f37b8",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/rabbitmq",
+    tag = "4.3.2-management",
+)
+
+img_pull(
+    name = "test_compatibility_redis_amd64",
+    digest = "sha256:5d2c689b4b55fc3fab4b0cc8aaa950f85b508c76c1e0f35a90d8f411d55a8b2b",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/redis",
+    tag = "8.8.0",
+)
+
+img_pull(
+    name = "test_compatibility_redis_arm64",
+    digest = "sha256:60e8bb8da065f2d1939331f0b85a129fa1cc081dd76ab5c0defb42eb1108076d",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/redis",
+    tag = "8.8.0",
+)
+
+img_pull(
+    name = "test_compatibility_valkey_amd64",
+    digest = "sha256:d7a741fd71c38f2043d1cfdfb2b1e05fc4ce804d3779c2d17b47905ecc79302a",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "valkey/valkey",
+    tag = "9.0.4",
+)
+
+img_pull(
+    name = "test_compatibility_valkey_arm64",
+    digest = "sha256:176142f9bddb49561609f8b55b662825527f92e23d8b1ca56cbc52c5932abdff",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "valkey/valkey",
+    tag = "9.0.4",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_mysql_amd64",
+    digest = "sha256:b09034342b94a61117ccbf223a4c20f1eef060fcf11b6a721126a9a15286ea3b",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mysql",
+    tag = "9.7.1",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_mysql_arm64",
+    digest = "sha256:67818b6f65e184dd1660f018cd0504d32101dd07855d4fcf395135d337c9a619",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/mysql",
+    tag = "9.7.1",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_amd64",
+    digest = "sha256:f2bf6bf5a736312c1b1cea66943aaef3729f36dd676c265d258efd5114639287",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/wordpress",
+    tag = "7.0.0-php8.4-apache",
+)
+
+img_pull(
+    name = "test_compatibility_wordpress_arm64",
+    digest = "sha256:8da2cedc8ee15b1c8576bb188aa6f2fce191e85259f90ad4fd468c795d1af043",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/wordpress",
+    tag = "7.0.0-php8.4-apache",
+)
+
+# The profiling DaemonSet runs GNU rm --one-file-system on a host mount.
+img_pull(
+    name = "profile_helper_ubuntu",
+    digest = "sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/ubuntu",
+    tag = "22.04",
+)
+
+# Select the platform manifest directly to preserve Docker's health check.
+# Both manifests belong to mysql/mysql-server:8.0.19's pinned index:
+# sha256:7cd104d6ff11f7e6a16087f88b1ce538bcb0126c048a60cd28632e7cf3dbe1b7
+img_pull(
+    name = "test_mysql_amd64",
+    digest = "sha256:dc8cea19bc103ff2faf1ef01ac2bd337f5dd0c68a4981a962db8800d13d3b7c7",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "mysql/mysql-server",
+    tag = "8.0.19",
+)
+
+img_pull(
+    name = "test_mysql_arm64",
+    digest = "sha256:5495664652ac1a8c78c8079bc838483732c12ef59a7f7dbed21adbade33fa1ea",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "mysql/mysql-server",
+    tag = "8.0.19",
+)
+
+img_pull(
+    name = "test_httpd",
+    digest = "sha256:cd88fee4eab37f0d8cd04b06ef97285ca981c27b4d685f0321e65c5d4fd49357",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/httpd",
+    tag = "2.4.43",
+)
+
+img_pull(
+    name = "benchmark_httpd",
+    digest = "sha256:a30cd4cd57f3f3c3be9b2d16384d2488839996bb14c67df2b51f1ecbb3e584a1",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/httpd",
+    tag = "2.4.69-trixie",
+)
+
+img_pull(
+    name = "test_nginx",
+    digest = "sha256:bc4cad49969aaf95eb4eecec5572846f86e59f1e8332aba36ed64b91aff8b724",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nginx",
+    tag = "1.31.7",
+)
+
+img_pull(
+    name = "test_python",
+    digest = "sha256:c5075348770d14159b316d99a4f65f3771d227710877021833119b014cd1a803",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/python",
+    tag = "3.15.1-trixie",
+)
+
+img_pull(
+    name = "test_redis",
+    digest = "sha256:a030024d2b65447fba04de1e3b440226d78dfe6e4fbc8ab0ca9a44ca6eed0acd",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/redis",
+    tag = "7.0.12",
+)
+
+img_pull(
+    name = "benchmark_nginx",
+    digest = "sha256:67f9a4f10d147a6e04629340e6493c9703300ca23a2f7f3aa56fe615d75d31ca",
+    layer_handling = "eager",
+    platforms = [
+        "linux/amd64",
+        "linux/arm64",
+    ],
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/nginx",
+    tag = "1.25.1",
+)
+
+# Pin the existing architecture-specific Tomcat 8.0 images. The ARM64 image
+# remains at 8.0.52; the AMD64 image is 8.0.53.
+img_pull(
+    name = "test_tomcat_amd64",
+    digest = "sha256:47274bc304687e21217ca6a33e3244c43c6d5cfaceade76c4b478023f2aca3b2",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "library/tomcat",
+    tag = "8.0",
+)
+
+img_pull(
+    name = "test_tomcat_arm64",
+    digest = "sha256:4f6ab20a775c1582d1a25f1487a0d50f45eca32a8c0ec7eb135de2507026e0b1",
+    layer_handling = "eager",
+    registries = DOCKER_HUB_REGISTRIES,
+    repository = "arm64v8/tomcat",
+    tag = "8.0",
+)
+
+### Toolchains
+register_toolchains("@llvm//toolchain:all")
 
 ### Go
 go_sdk = use_extension("@io_bazel_rules_go//go:extensions.bzl", "go_sdk")
 go_sdk.from_file(
+    name = "go_sdk",
     go_mod = "//:go.mod",
     patch_strip = 1,
-    patches = ["//tools:go_types_memoize.patch"],
+    patches = [
+        "//tools:go_static_gomaxprocs.patch",
+        "//tools:go_types_memoize.patch",
+    ],
 )
+use_repo(go_sdk, "go_sdk")
 
 go_deps = use_extension("@bazel_gazelle//:extensions.bzl", "go_deps")
 go_deps.from_file(go_mod = "//:go.mod")
@@ -407,6 +853,7 @@ use_repo(
     "com_github_opencontainers_runtime_spec",
     "com_github_prometheus_client_model",
     "com_github_prometheus_common",
+    "com_github_rakyll_hey",
     "com_github_sirupsen_logrus",
     "com_github_spf13_pflag",
     "com_github_vishvananda_netlink",
@@ -440,6 +887,7 @@ use_repo(
     "org_golang_google_grpc",
     "org_golang_google_protobuf",
     "org_golang_x_crypto",
+    "org_golang_x_crypto_x509roots_fallback",
     "org_golang_x_exp",
     "org_golang_x_exp_typeparams",
     "org_golang_x_mod",
@@ -484,38 +932,38 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/crypto",
-    sum = "h1:3ZVCjf8Ggz7zneR/EHRVx68Ctf+2pmIMP2UFhh9cC6M=",
-    version = "v0.57.0",
+    sum = "h1:xS2jhqYbzNrpvkWP2YTDf4TJwBy3ykR03i8vFDxEc7c=",
+    version = "v0.59.0",
 )
 go_deps.module(
     path = "golang.org/x/mod",
-    sum = "h1:qJmnOUb4YB+FsEuM3HcWucdZASCPGhsX6uljO6pog0c=",
-    version = "v0.41.0",
+    sum = "h1:MFuq5J6s35W9D3IjkwyWc9vHh0nENOrt5K8Iof4ofmg=",
+    version = "v0.43.0",
 )
 go_deps.module(
     path = "golang.org/x/sync",
-    sum = "h1:KameEIfc1IkluZyXWLn39Wd4tURc6GbCiISGiZm2bQk=",
-    version = "v0.23.0",
+    sum = "h1:dJnifr0nMV8/SBnBvdo4eSGGnrc3O4FFx6IqvtLcmRs=",
+    version = "v0.25.0",
 )
 go_deps.module(
     path = "golang.org/x/sys",
-    sum = "h1:bbX/i/6MgT9BVLM9RT1thmxL04yeTAhbEz4SyadbXoo=",
-    version = "v0.48.0",
+    sum = "h1:dkKZEFTEKaLr1sjhs0WiKqoi8Jj5nHbS3Njmx1UoMJs=",
+    version = "v0.50.0",
 )
 go_deps.module(
     path = "golang.org/x/tools",
-    sum = "h1:k4Xc/1Om9jwkBJBo4NVLMSARBoWtK10mx+W5BnXCeAI=",
-    version = "v0.51.0",
+    sum = "h1:T3bIVp3zjHG9/aEiFk6BXxFh5/Vcbk7JA5hRq1cG8IU=",
+    version = "v0.53.0",
 )
 go_deps.module(
     path = "golang.org/x/term",
-    sum = "h1:3+OXuTbaKDgwk8jTi3aSLHRlmWqHEUDUtxnbFigO4YE=",
-    version = "v0.46.0",
+    sum = "h1:G6UU1eiSB8nl3DzeUGt7Mg+2SctI8tPS6Z5/mBt6cOk=",
+    version = "v0.48.0",
 )
 go_deps.module(
     path = "golang.org/x/net",
-    sum = "h1:79p50tfZlm0J9YfoDsSi639qSXNGVwEzOPLCxM2FsYU=",
-    version = "v0.60.0",
+    sum = "h1:HCoTmNh9EpD1PpK8gBNFY4gcTY4N+KQEO8ylfIKqFJ0=",
+    version = "v0.63.0",
 )
 go_deps.module(
     path = "github.com/google/go-cmp",
@@ -579,8 +1027,8 @@ go_deps.module(
 )
 go_deps.module(
     path = "honnef.co/go/tools",
-    sum = "h1:4bH5o3b5ZULQ4UrBmP+63W9r7qIkqJClEA9ko5YKx+I=",
-    version = "v0.5.1",
+    sum = "h1:+jPbCzuYxYrcoOvCecYUFDj+XJQRmzIhJmlbpps21Zk=",
+    version = "v0.8.2",
 )
 go_deps.module(
     path = "cloud.google.com/go",
@@ -859,13 +1307,28 @@ go_deps.module(
 )
 go_deps.module(
     path = "golang.org/x/telemetry",
-    sum = "h1:DftxASHKl6JolFPqoN+2WrFO53JvkHwRXvFqf8gsivA=",
-    version = "v0.0.0-20260924152758-ed294f943157",
+    sum = "h1:juaHO1dWannznOvpnfdTIjkqPDBsG9OcdkOBTBlcUCA=",
+    version = "v0.0.0-20261116191925-e77a43154acb",
 )
 go_deps.module(
     path = "golang.org/x/xerrors",
     sum = "h1:H2TDz8ibqkAF6YGhCdN3jS9O0/s90v0rJh3X/OLHEUk=",
     version = "v0.0.0-20220907171357-04be3eba64a2",
+)
+
+# HTTP benchmark client; its source is not imported by gVisor's Go packages.
+go_deps.module(
+    path = "github.com/rakyll/hey",
+    sum = "h1:oc3QhpT8ETXcr5xIE2xgWYNSNA/Z52XA20ku9hWCchY=",
+    version = "v0.1.5",
+)
+go_deps.gazelle_override(
+    directives = [
+        "gazelle:go_naming_convention go_default_library",
+        # In Hey's generated BUILD file, @@// points to the gVisor workspace.
+        "gazelle:go_visibility @@//images/benchmarks/hey:__pkg__",
+    ],
+    path = "github.com/rakyll/hey",
 )
 go_deps.module_override(
     patch_strip = 1,

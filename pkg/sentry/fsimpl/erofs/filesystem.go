@@ -175,6 +175,11 @@ func (fs *filesystem) doCreateAt(ctx context.Context, rp *vfs.ResolvingPath, dir
 	return linuxerr.EROFS
 }
 
+// DrainDentryCache implements vfs.FilesystemImpl.DrainDentryCache.
+func (fs *filesystem) DrainDentryCache(ctx context.Context) error {
+	return linuxerr.EOPNOTSUPP
+}
+
 // Sync implements vfs.FilesystemImpl.Sync.
 func (fs *filesystem) Sync(ctx context.Context) error {
 	return nil
@@ -208,6 +213,12 @@ func (fs *filesystem) GetDentryAt(ctx context.Context, rp *vfs.ResolvingPath, op
 			return nil, linuxerr.ENOTDIR
 		}
 		if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayExec); err != nil {
+			d.DecRef(ctx)
+			return nil, err
+		}
+	}
+	if opts.CheckReadable {
+		if err := d.inode.checkPermissions(rp.Credentials(), vfs.MayRead); err != nil {
 			d.DecRef(ctx)
 			return nil, err
 		}
@@ -376,7 +387,17 @@ func (fs *filesystem) SetStatAt(ctx context.Context, rp *vfs.ResolvingPath, opts
 	if err != nil {
 		return err
 	}
-	d.DecRef(ctx)
+	defer d.DecRef(ctx)
+	if opts.Stat.Mask&linux.STATX_SIZE != 0 {
+		// Truncation fails for a file of the wrong type before it fails on
+		// the read-only filesystem.
+		if d.inode.IsDir() {
+			return linuxerr.EISDIR
+		}
+		if d.inode.fileType() != linux.S_IFREG {
+			return linuxerr.EINVAL
+		}
+	}
 	return linuxerr.EROFS
 }
 
@@ -508,6 +529,32 @@ func (fs *filesystem) PrependPath(ctx context.Context, vfsroot, vd vfs.VirtualDe
 // IsDescendant implements vfs.FilesystemImpl.IsDescendant.
 func (fs *filesystem) IsDescendant(vfsroot, vd vfs.VirtualDentry) bool {
 	return genericIsDescendant(fs, vfsroot.Dentry(), vd.Dentry().Impl().(*dentry))
+}
+
+// LandlockCheckedOps implements vfs.LandlockCheckingFilesystemImpl.LandlockCheckedOps.
+func (*filesystem) LandlockCheckedOps() vfs.LandlockOps {
+	// erofs is read-only, so it performs none of the checked operations other
+	// than open.
+	return vfs.LandlockOpOpen | vfs.LandlockOpMkdir | vfs.LandlockOpMknod | vfs.LandlockOpSymlink |
+		vfs.LandlockOpUnlink | vfs.LandlockOpRmdir | vfs.LandlockOpLink | vfs.LandlockOpRename |
+		vfs.LandlockOpTruncate
+}
+
+// WalkAncestors implements vfs.FilesystemImpl.WalkAncestors.
+func (fs *filesystem) WalkAncestors(d *vfs.Dentry, visit func(*vfs.Dentry) bool) {
+	genericWalkAncestors(fs, d.Impl().(*dentry), visit)
+}
+
+// CachedChild implements vfs.FilesystemImpl.CachedChild.
+func (fs *filesystem) CachedChild(d *vfs.Dentry, name string) *vfs.Dentry {
+	parent := d.Impl().(*dentry)
+	parent.dirMu.RLock()
+	defer parent.dirMu.RUnlock()
+	child := parent.childMap[name]
+	if child == nil || !child.TryIncRef() {
+		return nil
+	}
+	return &child.vfsd
 }
 
 // MountOptions implements vfs.FilesystemImpl.MountOptions.

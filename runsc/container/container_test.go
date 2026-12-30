@@ -17,6 +17,7 @@ package container
 import (
 	"bufio"
 	"bytes"
+	"debug/elf"
 	"encoding/base64"
 	"errors"
 	"fmt"
@@ -24,6 +25,7 @@ import (
 	"math"
 	"math/rand"
 	"net"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path"
@@ -39,6 +41,7 @@ import (
 	"github.com/cenkalti/backoff"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/hostos"
@@ -698,8 +701,15 @@ func TestGetNetworkConfig(t *testing.T) {
 			if err != nil {
 				t.Fatalf("error calling GetNetworkConfig: %v", err)
 			}
-			if len(networkArgs.LoopbackLinks) == 0 {
-				t.Error("network config loopback links is empty, want not empty")
+			if got, want := len(networkArgs.LoopbackLinks), 1; got != want {
+				t.Fatalf("network config loopback links: got %d, want %d", got, want)
+			}
+			want := []netip.Prefix{
+				netip.MustParsePrefix("127.0.0.1/8"),
+				netip.MustParsePrefix("::1/128"),
+			}
+			if got := networkArgs.LoopbackLinks[0].Addresses; !slices.Equal(got, want) {
+				t.Errorf("network config loopback addresses: got %v, want %v", got, want)
 			}
 		})
 	}
@@ -931,6 +941,48 @@ func TestSandboxExitBeforeStart(t *testing.T) {
 	}
 	if err := c.Destroy(); err != nil {
 		t.Errorf("error destroying container: %v", err)
+	}
+}
+
+// TestProductName checks that the product name annotation replaces the host's
+// value in /sys/devices/virtual/dmi/id/product_name.
+func TestProductName(t *testing.T) {
+	const want = "gVisor test product"
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "product-name")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	out := filepath.Join(dir, "product_name")
+
+	spec := testutil.NewSpecWithArgs("/bin/sh", "-c", "cat /sys/devices/virtual/dmi/id/product_name > "+out)
+	spec.Annotations = map[string]string{specutils.AnnotationProductName: want}
+	conf := testutil.TestConfig(t)
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	ws, err := Run(conf, args)
+	if err != nil {
+		t.Fatalf("running container: %v", err)
+	}
+	if !ws.Exited() || ws.ExitStatus() != 0 {
+		t.Fatalf("container failed, waitStatus: %v", ws)
+	}
+	got, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", out, err)
+	}
+	if string(got) != want+"\n" {
+		t.Errorf("product_name = %q, want %q", got, want+"\n")
 	}
 }
 
@@ -2489,6 +2541,75 @@ func TestInodeNumbers(t *testing.T) {
 	}
 }
 
+// TestHostOverlayfsWhiteouts checks that a directory that Linux overlayfs on
+// the host does not merge can be listed when it contains whiteouts. The
+// overlay omits them; without it, the listing is the host's.
+func TestHostOverlayfsWhiteouts(t *testing.T) {
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "whiteout-test")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	top := path.Join(dir, "top")
+	bottom := path.Join(dir, "bottom")
+	merged := path.Join(dir, "merged")
+	for _, d := range []string{top, path.Join(bottom, "d"), merged} {
+		if err := os.MkdirAll(d, 0777); err != nil {
+			t.Fatalf("os.MkdirAll() failed: %v", err)
+		}
+	}
+	if err := os.WriteFile(path.Join(bottom, "d", "file"), nil, 0666); err != nil {
+		t.Fatalf("os.WriteFile() failed: %v", err)
+	}
+	if err := unix.Mknod(path.Join(bottom, "d", "whiteout"), unix.S_IFCHR, 0); err != nil {
+		t.Skipf("cannot create a whiteout: %v", err)
+	}
+	if err := unix.Mount("overlay", merged, "overlay", unix.MS_RDONLY, "lowerdir="+top+":"+bottom); err != nil {
+		t.Skipf("cannot mount overlayfs: %v", err)
+	}
+	defer unix.Unmount(merged, unix.MNT_DETACH)
+
+	for name, conf := range configs(t, false /* noOverlay */) {
+		for _, directfs := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s/directfs=%t", name, directfs), func(t *testing.T) {
+				conf.DirectFS = directfs
+				spec, _ := sleepSpecConf(t)
+				// The bind mount of the test tmpdir must be recursive to
+				// include the overlayfs mount.
+				for i := range spec.Mounts {
+					if spec.Mounts[i].Destination == testutil.TmpDir() {
+						spec.Mounts[i].Options = append(spec.Mounts[i].Options, "rbind")
+					}
+				}
+				_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+				if err != nil {
+					t.Fatalf("error setting up container: %v", err)
+				}
+				defer cleanup()
+				cont, err := New(conf, Args{ID: testutil.RandomContainerID(), Spec: spec, BundleDir: bundleDir})
+				if err != nil {
+					t.Fatalf("error creating container: %v", err)
+				}
+				defer cont.Destroy()
+				if err := cont.Start(conf); err != nil {
+					t.Fatalf("error starting container: %v", err)
+				}
+				out, err := executeCombinedOutput(conf, cont, nil, "/bin/ls", path.Join(merged, "d"))
+				if err != nil {
+					t.Fatalf("ls failed: %v, output: %s", err, out)
+				}
+				want := "file\nwhiteout"
+				if conf.Overlay2.Enabled() {
+					want = "file"
+				}
+				if got := strings.TrimSpace(string(out)); got != want {
+					t.Errorf("ls got %q, want %q", got, want)
+				}
+			})
+		}
+	}
+}
+
 const (
 	unimplementedCharDevSrc  = "/dev/port"
 	unimplementedCharDevRdev = "1:4"
@@ -2575,6 +2696,23 @@ func checkBindMountCharDevices(t *testing.T, conf *config.Config, app string) {
 		if err := run(spec, conf); err != nil {
 			t.Fatalf("chardev-check of %s failed: %v", check.src, err)
 		}
+	}
+}
+
+// TestNvidiaDevicesWithoutNVProxy checks that a container starts when its spec
+// has NVIDIA device files and nvproxy is disabled.
+func TestNvidiaDevicesWithoutNVProxy(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/true")
+	spec.Linux = &specs.Linux{}
+	for _, path := range []string{
+		"/dev/nvidia-uvm",
+		"/dev/nvidia-caps/nvidia-cap1",
+		"/dev/nvidia-caps-imex-channels/channel0",
+	} {
+		spec.Linux.Devices = append(spec.Linux.Devices, specs.LinuxDevice{Path: path, Type: "c", Major: 511})
+	}
+	if err := run(spec, testutil.TestConfig(t)); err != nil {
+		t.Fatalf("run() failed: %v", err)
 	}
 }
 
@@ -2682,6 +2820,74 @@ func TestReadonlyMount(t *testing.T) {
 				t.Fatalf("wrong WaitStatus: %v", ws)
 			}
 		})
+	}
+}
+
+func TestRecursiveReadonlyMount(t *testing.T) {
+	version, err := hostos.KernelVersion()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !version.AtLeast(5, 12) {
+		t.Skip("rro requires mount_setattr")
+	}
+	src := t.TempDir()
+	nested := filepath.Join(src, "inherited")
+	for _, name := range []string{nested, filepath.Join(src, "overmount")} {
+		if err := os.Mkdir(name, 0755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := unix.Mount("tmpfs", nested, "tmpfs", 0, ""); err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Unmount(nested, unix.MNT_DETACH)
+
+	plain, tree := t.TempDir(), t.TempDir()
+	spec, conf := sleepSpecConf(t)
+	conf.Overlay2.Set("none")
+	spec.Mounts = append(spec.Mounts,
+		specs.Mount{Source: src, Destination: plain, Type: "bind", Options: []string{"rbind", "ro"}},
+		specs.Mount{Source: src, Destination: tree, Type: "bind", Options: []string{"rbind", "rro"}},
+		specs.Mount{Source: t.TempDir(), Destination: filepath.Join(tree, "overmount"), Type: "bind", Options: []string{"rw"}},
+	)
+	setupTestRootDir(t, conf)
+	cs, cleanup, err := startContainers(conf, []*specs.Spec{spec}, []string{testutil.RandomContainerID()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	// Inspect the Gofer's host mounts independently of Sentry VFS checks.
+	root := fmt.Sprintf("/proc/%d/root", cs[0].GoferPid.Load())
+	for path, wantReadonly := range map[string]bool{
+		nested:                                  false,
+		filepath.Join(root, nested):             false,
+		filepath.Join(root, plain):              true,
+		filepath.Join(root, plain, "inherited"): false,
+		filepath.Join(root, tree):               true,
+		filepath.Join(root, tree, "inherited"):  true,
+		filepath.Join(root, tree, "overmount"):  false,
+	} {
+		var st unix.Statfs_t
+		if err := unix.Statfs(path, &st); err != nil {
+			t.Fatalf("statfs(%q): %v", path, err)
+		}
+		if path != nested && st.Flags&(unix.ST_NODEV|unix.ST_NOSUID) != unix.ST_NODEV|unix.ST_NOSUID {
+			t.Errorf("statfs(%q) flags = %#x, want nodev and nosuid", path, st.Flags)
+		}
+		if ro := st.Flags&unix.ST_RDONLY != 0; ro != wantReadonly {
+			t.Errorf("statfs(%q) read-only = %t, want %t", path, ro, wantReadonly)
+		}
+	}
+	out, err := executeCombinedOutput(conf, cs[0], nil, "/bin/sh", "-c",
+		`grep -F " $1 " /proc/mounts | grep -Eq ' ro(,| )' && touch "$1/overmount/file"`, "sh", tree)
+	if err != nil {
+		t.Errorf("checking container mounts: %v, output: %s", err, out)
+	}
+	out, status, err := executeCombinedOutputWithStatus(conf, cs[0], nil, "/bin/touch", filepath.Join(tree, "inherited", "file"))
+	if err != nil || status == 0 || !strings.Contains(string(out), "Read-only file system") {
+		t.Errorf("touch in inherited rro mount: status %d, err %v, output %q, want EROFS", status, err, out)
 	}
 }
 
@@ -2945,6 +3151,16 @@ func TestIDMappedMountFlags(t *testing.T) {
 				t.Fatalf("os.MkdirAll() failed: %v", err)
 			}
 
+			// ID-mapped rbinds also apply host mount flags to inherited mounts.
+			inherited := filepath.Join(dir1, "inherited")
+			if err := os.Mkdir(inherited, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := unix.Mount("tmpfs", inherited, "tmpfs", 0, ""); err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Unmount(inherited, unix.MNT_DETACH)
+
 			// Create a file in dir1 owned by 0:0 and a script/binary
 			testFilePath1 := filepath.Join(dir1, "test-file")
 			f, err := os.OpenFile(testFilePath1, os.O_RDONLY|os.O_CREATE, 0644)
@@ -2972,8 +3188,7 @@ func TestIDMappedMountFlags(t *testing.T) {
 			f.Close()
 
 			spec, _ := sleepSpecConf(t)
-			// Test with two mounts, since nodiratime and relatime are mutually exclusive.
-			spec.Mounts = append(spec.Mounts, specs.Mount{
+			plain := specs.Mount{
 				Destination: dir1,
 				Source:      dir1,
 				Type:        "bind",
@@ -2988,8 +3203,8 @@ func TestIDMappedMountFlags(t *testing.T) {
 					HostID:      0,
 					Size:        1,
 				}},
-			})
-			spec.Mounts = append(spec.Mounts, specs.Mount{
+			}
+			spec.Mounts = append(spec.Mounts, plain, specs.Mount{
 				Destination: dir2,
 				Source:      dir2,
 				Type:        "bind",
@@ -3005,6 +3220,46 @@ func TestIDMappedMountFlags(t *testing.T) {
 					Size:        1,
 				}},
 			})
+			rro := plain
+			rro.Destination = t.TempDir()
+			rro.Options = []string{"rbind", "idmap", "rro", "noexec"}
+			child := filepath.Join(inherited, "child")
+			if err := os.Mkdir(filepath.Join(inherited, "overmount"), 0755); err != nil {
+				t.Fatal(err)
+			}
+			overmount := filepath.Join(rro.Destination, "inherited", "overmount")
+			spec.Mounts = append(spec.Mounts, rro,
+				// Plain ro permits a new mountpoint in the inherited submount.
+				specs.Mount{Destination: child, Source: dir2, Type: "bind", Options: []string{"bind", "rw"}},
+				// An explicit mount on an rro tree keeps its own flags.
+				specs.Mount{Destination: overmount, Source: dir2, Type: "bind", Options: []string{"bind", "rw", "relatime"}},
+			)
+
+			// An explicit atime option replaces the atime mode of the source mount.
+			atimeMounts := []struct {
+				name        string
+				sourceFlags uintptr
+				option      string
+				want        int64
+			}{
+				{name: "relatime-over-noatime", sourceFlags: unix.MS_NOATIME, option: "relatime", want: unix.ST_RELATIME},
+				{name: "strictatime-over-relatime", sourceFlags: unix.MS_RELATIME, option: "strictatime", want: 0},
+			}
+			for _, am := range atimeMounts {
+				src := filepath.Join(dir, am.name)
+				if err := os.Mkdir(src, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := unix.Mount("tmpfs", src, "tmpfs", am.sourceFlags, ""); err != nil {
+					t.Fatal(err)
+				}
+				defer unix.Unmount(src, unix.MNT_DETACH)
+				m := plain
+				m.Destination = src
+				m.Source = src
+				m.Options = []string{"bind", "idmap", am.option}
+				spec.Mounts = append(spec.Mounts, m)
+			}
 			spec.Root.Readonly = false
 
 			_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
@@ -3073,11 +3328,38 @@ func TestIDMappedMountFlags(t *testing.T) {
 			}
 
 			verifyMountinfo(dir1, []string{"ro", "noexec", "noatime", "nodiratime"})
+			goferRoot := fmt.Sprintf("/proc/%d/root", c.GoferPid.Load())
+			var st unix.Statfs_t
+			if err := unix.Statfs(filepath.Join(goferRoot, inherited), &st); err != nil {
+				t.Fatal(err)
+			}
+			const want = unix.ST_RDONLY | unix.ST_NOEXEC | unix.ST_NOSUID | unix.ST_NODEV
+			if st.Flags&want != want {
+				t.Errorf("inherited mount flags %#x, want ro, noexec, nosuid and nodev", st.Flags)
+			}
 			mnt2Want := []string{"rw", "relatime"}
 			if strings.Contains(name, "-overlay") {
 				mnt2Want = []string{"ro", "relatime"}
 			}
 			verifyMountinfo(dir2, mnt2Want)
+			verifyMountinfo(child, []string{"ro", "noexec"})
+			verifyMountinfo(rro.Destination, []string{"ro"})
+			verifyMountinfo(filepath.Join(rro.Destination, "inherited"), []string{"ro", "noexec", "nosuid", "nodev"})
+			verifyMountinfo(overmount, mnt2Want)
+			if err := unix.Statfs(filepath.Join(goferRoot, overmount), &st); err != nil {
+				t.Fatal(err)
+			}
+			if st.Flags&unix.ST_NOEXEC != 0 {
+				t.Errorf("explicit overmount inherited noexec from its rro parent")
+			}
+			for _, am := range atimeMounts {
+				if err := unix.Statfs(filepath.Join(goferRoot, dir, am.name), &st); err != nil {
+					t.Fatal(err)
+				}
+				if got := st.Flags & (unix.ST_NOATIME | unix.ST_RELATIME); got != am.want {
+					t.Errorf("%s: atime statfs flags %#x, want %#x", am.name, got, am.want)
+				}
+			}
 		})
 	}
 }
@@ -3588,7 +3870,6 @@ func TestOCISeccompErrnoRet(t *testing.T) {
 	}
 
 	spec, conf := sleepSpecConf(t)
-	conf.OCISeccomp = true
 
 	// getsid(2) and getpgid(2) are both fully implemented by the sentry and
 	// are not on the Go runtime's startup path, so the only way test_app can
@@ -3607,6 +3888,13 @@ func TestOCISeccompErrnoRet(t *testing.T) {
 					// No ErrnoRet: must default to EPERM, like runc.
 					Names:  []string{"getpgid"},
 					Action: specs.ActErrno,
+				},
+				{
+					// The action depends on the first argument.
+					Names:    []string{"getpriority"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+					Args:     []specs.LinuxSeccompArg{{Index: 0, Value: unix.PRIO_PGRP, Op: specs.OpEqualTo}},
 				},
 			},
 		},
@@ -3635,22 +3923,203 @@ func TestOCISeccompErrnoRet(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		sysno int
-		want  error
+		args  []string
+		want  string
 	}{
-		{name: "errno_ret_honored", sysno: unix.SYS_GETSID, want: unix.ENOSYS},
-		{name: "no_errno_ret_defaults_to_eperm", sysno: unix.SYS_GETPGID, want: unix.EPERM},
+		{name: "errno_ret_honored", sysno: unix.SYS_GETSID, want: fmt.Sprintf("failed: %v", unix.ENOSYS)},
+		{name: "no_errno_ret_defaults_to_eperm", sysno: unix.SYS_GETPGID, want: fmt.Sprintf("failed: %v", unix.EPERM)},
+		{name: "args_match", sysno: unix.SYS_GETPRIORITY, args: []string{strconv.Itoa(unix.PRIO_PGRP), "0", "0"}, want: fmt.Sprintf("failed: %v", unix.ENOSYS)},
+		{name: "args_no_match", sysno: unix.SYS_GETPRIORITY, args: []string{strconv.Itoa(unix.PRIO_PROCESS), "0", "0"}, want: "success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// test_app's "syscall" subcommand always exits 0; it prints the
-			// errno it observed, which is what we assert on.
-			out, err := executeCombinedOutput(conf, cont, nil, app, "syscall", "--syscall="+strconv.Itoa(tc.sysno))
+			// result it observed, which is what we assert on.
+			args := append([]string{"syscall", "--syscall=" + strconv.Itoa(tc.sysno)}, tc.args...)
+			out, err := executeCombinedOutput(conf, cont, nil, app, args...)
 			if err != nil {
 				t.Fatalf("error executing test_app: %v", err)
 			}
-			if want := fmt.Sprintf("failed: %v", tc.want); !strings.Contains(string(out), want) {
-				t.Errorf("syscall(%d) output %q does not contain %q", tc.sysno, out, want)
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("syscall(%d) output %q does not contain %q", tc.sysno, out, tc.want)
 			}
 		})
+	}
+}
+
+// TestOCISeccompRestore checks that the OCI seccomp profile still
+// applies post-restore.
+func TestOCISeccompRestore(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+	dir, err := os.MkdirTemp(testutil.TmpDir(), "seccomp-restore")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp failed: %v", err)
+	}
+	defer os.RemoveAll(dir)
+	if err := os.Chmod(dir, 0777); err != nil {
+		t.Fatalf("error chmoding dir: %v", err)
+	}
+	imageDir := filepath.Join(dir, "image")
+	if err := os.Mkdir(imageDir, 0777); err != nil {
+		t.Fatalf("error creating image dir: %v", err)
+	}
+	outDir := filepath.Join(dir, "out")
+	if err := os.Mkdir(outDir, 0777); err != nil {
+		t.Fatalf("error creating output dir: %v", err)
+	}
+	script := fmt.Sprintf(`probe() {
+	{ %[1]s syscall --syscall=%[2]d; %[1]s syscall --syscall=%[3]d %[4]d 0 0; %[1]s syscall --syscall=%[3]d %[5]d 0 0; } > "$1.tmp"
+	mv "$1.tmp" "$1"
+}
+probe %[6]s/before
+while [ ! -e %[6]s/restored ]; do sleep 0.1; done
+probe %[6]s/after`, app, unix.SYS_GETSID, unix.SYS_GETPRIORITY, unix.PRIO_PGRP, unix.PRIO_PROCESS, outDir)
+	spec := testutil.NewSpecWithArgs("/bin/sh", "-c", script)
+	spec.Mounts = []specs.Mount{{
+		Type:        "bind",
+		Destination: outDir,
+		Source:      outDir,
+	}}
+	enosys := uint(unix.ENOSYS)
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:    []string{"getsid"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+				},
+				{
+					Names:    []string{"getpriority"},
+					Action:   specs.ActErrno,
+					ErrnoRet: &enosys,
+					Args:     []specs.LinuxSeccompArg{{Index: 0, Value: unix.PRIO_PGRP, Op: specs.OpEqualTo}},
+				},
+			},
+		},
+	}
+	conf := testutil.TestConfig(t)
+	conf.OCISeccomp = true
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	want := []string{
+		fmt.Sprintf("failed: %v", unix.ENOSYS),
+		fmt.Sprintf("failed: %v", unix.ENOSYS),
+		"success",
+	}
+	checkOutput := func(name string) {
+		t.Helper()
+		if err := testutil.Poll(func() error {
+			got, err := os.ReadFile(filepath.Join(outDir, name))
+			if err != nil {
+				return err
+			}
+			lines := strings.Split(strings.TrimSuffix(string(got), "\n"), "\n")
+			if len(lines) != len(want) {
+				return &backoff.PermanentError{Err: fmt.Errorf("%s: got %q, want %d lines", name, got, len(want))}
+			}
+			for i, line := range lines {
+				if !strings.HasSuffix(line, want[i]) {
+					return &backoff.PermanentError{Err: fmt.Errorf("%s line %d: got %q, want suffix %q", name, i, line, want[i])}
+				}
+			}
+			return nil
+		}, 30*time.Second); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cont, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+	checkOutput("before")
+	if err := cont.Checkpoint(conf, imageDir, sandbox.CheckpointOpts{Compression: statefile.CompressionLevelDefault}); err != nil {
+		t.Fatalf("error checkpointing container: %v", err)
+	}
+	cont.Destroy()
+
+	contRestore, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer contRestore.Destroy()
+	if err := contRestore.Restore(conf, imageDir, sandbox.RestoreOpts{DirectIO: sandbox.DirectIOOff}); err != nil {
+		t.Fatalf("error restoring container: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outDir, "restored"), nil, 0666); err != nil {
+		t.Fatalf("error creating restore marker: %v", err)
+	}
+	checkOutput("after")
+}
+
+// TestOCISeccompKillProcess checks that an OCI seccomp profile can kill the
+// process that makes a syscall.
+func TestOCISeccompKillProcess(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatal("error finding test_app:", err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.OCISeccomp = true
+	spec.Linux = &specs.Linux{
+		Seccomp: &specs.LinuxSeccomp{
+			DefaultAction: specs.ActAllow,
+			Syscalls: []specs.LinuxSyscall{
+				{
+					Names:  []string{"getsid"},
+					Action: specs.ActKillProcess,
+				},
+			},
+		},
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	ws, err := execute(conf, cont, app, "syscall", "--syscall="+strconv.Itoa(unix.SYS_GETSID))
+	if err != nil {
+		t.Fatalf("error executing test_app: %v", err)
+	}
+	if !ws.Signaled() || ws.Signal() != unix.SIGSYS {
+		t.Errorf("test_app wait status: got %#x, want killed by SIGSYS", uint32(ws))
 	}
 }
 
@@ -3866,21 +4335,69 @@ func TestDestroyStarting(t *testing.T) {
 }
 
 func TestCreateWorkingDir(t *testing.T) {
-	for name, conf := range configs(t, false /* noOverlay */) {
-		t.Run(name, func(t *testing.T) {
-			tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "cwd-create")
-			if err != nil {
-				t.Fatalf("os.MkdirTemp() failed: %v", err)
-			}
-			dir := path.Join(tmpDir, "new/working/dir")
+	for _, tc := range []struct {
+		name    string
+		cwd     string
+		wantCwd string
+		pathLen int
+		wantErr string
+	}{
+		{name: "MissingDirectory", cwd: "new/working/dir", wantCwd: "new/working/dir"},
+		{name: "TrailingSlash", cwd: "new/working/dir/", wantCwd: "new/working/dir"},
+		{name: "RepeatedSeparators", cwd: "new//working///dir///", wantCwd: "new/working/dir"},
+		{name: "TrailingDot", cwd: "new/working/dir/.", wantCwd: "new/working/dir"},
+		{name: "DotDotAfterMissingComponent", cwd: "new/../wanted", wantCwd: "wanted"},
+		{name: "SymlinkDotDotExistingTarget", cwd: "link/../existing", wantCwd: "target/existing"},
+		{name: "SymlinkDotDotMissingTarget", cwd: "link/../missing/child", wantCwd: "target/missing/child"},
+		{name: "FileBeforeDotDot", cwd: "file/../wanted", wantErr: "not a directory"},
+		{name: "FileAfterDotDot", cwd: "new/../file", wantErr: "file exists"},
+		{name: "DanglingSymlink", cwd: "dangling", wantErr: "file exists"},
+		{name: "PathAtLimit", cwd: "new", wantCwd: "new", pathLen: linux.PATH_MAX - 1},
+		{name: "PathBeyondLimit", cwd: "new", pathLen: linux.PATH_MAX, wantErr: "file name too long"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for name, conf := range configs(t, false /* noOverlay */) {
+				t.Run(name, func(t *testing.T) {
+					tmpDir, err := os.MkdirTemp(testutil.TmpDir(), "cwd-create")
+					if err != nil {
+						t.Fatalf("os.MkdirTemp() failed: %v", err)
+					}
+					t.Cleanup(func() { _ = os.RemoveAll(tmpDir) })
+					for _, dir := range []string{"target/child", "target/existing"} {
+						if err := os.MkdirAll(filepath.Join(tmpDir, dir), 0755); err != nil {
+							t.Fatal(err)
+						}
+					}
+					// Files at the lexical targets make incorrect path cleaning fail.
+					for _, file := range []string{"file", "existing", "missing"} {
+						if err := os.WriteFile(filepath.Join(tmpDir, file), nil, 0644); err != nil {
+							t.Fatal(err)
+						}
+					}
+					for link, target := range map[string]string{"link": "target/child", "dangling": "absent"} {
+						if err := os.Symlink(target, filepath.Join(tmpDir, link)); err != nil {
+							t.Fatal(err)
+						}
+					}
 
-			// touch will fail if the directory doesn't exist.
-			spec := testutil.NewSpecWithArgs("/bin/touch", path.Join(dir, "file"))
-			spec.Process.Cwd = dir
-			spec.Root.Readonly = true
-
-			if err := run(spec, conf); err != nil {
-				t.Fatalf("Error running container: %v", err)
+					spec := testutil.NewSpecWithArgs("/bin/sh", "-c", `test "$(pwd -P)" = "$1"`, "sh", filepath.Join(tmpDir, tc.wantCwd))
+					spec.Process.Cwd = tmpDir + "/" + tc.cwd
+					if tc.pathLen != 0 {
+						spec.Process.Cwd += strings.Repeat("/.", (tc.pathLen-len(spec.Process.Cwd))/2)
+						if len(spec.Process.Cwd) < tc.pathLen {
+							spec.Process.Cwd += "/"
+						}
+					}
+					spec.Root.Readonly = true
+					err = run(spec, conf)
+					if tc.wantErr != "" {
+						if err == nil || !strings.Contains(err.Error(), "failed to create process working directory") || !strings.Contains(err.Error(), tc.wantErr) {
+							t.Fatalf("run() = %v, want working-directory creation error containing %q", err, tc.wantErr)
+						}
+					} else if err != nil {
+						t.Fatalf("run() failed: %v", err)
+					}
+				})
 			}
 		})
 	}
@@ -4315,6 +4832,60 @@ func TestRlimitsExec(t *testing.T) {
 	}
 }
 
+// TestSpecMemoryLimitWithoutCgroup checks that `/proc/meminfo` reports the
+// memory limit of the spec when the sandbox has no cgroup.
+func TestSpecMemoryLimitWithoutCgroup(t *testing.T) {
+	const memLimit = 512 << 20
+	hostMem, err := hostos.TotalSystemMemory()
+	if err != nil {
+		t.Fatalf("cannot get host memory: %v", err)
+	}
+	if hostMem <= memLimit {
+		t.Skipf("host memory (%d bytes) is not above the limit (%d bytes)", hostMem, memLimit)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	spec.Linux = &specs.Linux{
+		Resources: &specs.LinuxResources{
+			Memory: &specs.LinuxMemory{Limit: int64Ptr(memLimit)},
+		},
+	}
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if cont.Sandbox.CgroupJSON.Cgroup != nil {
+		t.Fatalf("sandbox has a cgroup")
+	}
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, cont, nil, "/bin/grep", "MemTotal:", "/proc/meminfo")
+	if err != nil {
+		t.Fatalf("cannot read /proc/meminfo: %v, output: %s", err, out)
+	}
+	var memTotalKB uint64
+	if _, err := fmt.Sscanf(string(out), "MemTotal: %d kB", &memTotalKB); err != nil {
+		t.Fatalf("cannot parse %q: %v", out, err)
+	}
+	if got, want := memTotalKB, uint64(memLimit/1024); got != want {
+		t.Errorf("MemTotal is %d kB, expected %d kB", got, want)
+	}
+}
+
 // TestUsage checks that usage generates the expected memory usage.
 func TestUsage(t *testing.T) {
 	spec, conf := sleepSpecConf(t)
@@ -4496,6 +5067,39 @@ func TestProfile(t *testing.T) {
 		if fi.Size() == 0 {
 			t.Errorf("Profile file %s is empty: %+v", name, fi)
 		}
+	}
+}
+
+// TestGCTrace checks that --gctrace writes Sentry GC trace lines to
+// --panic-log.
+func TestGCTrace(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("/bin/bash", "-c", "true")
+	conf := testutil.TestConfig(t)
+	conf.GCTrace = 1
+	conf.PanicLog = filepath.Join(t.TempDir(), "panic.log")
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("SetupContainer() failed: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+		Attached:  true,
+	}
+	if _, err := Run(conf, args); err != nil {
+		t.Fatalf("Run() failed: %v", err)
+	}
+
+	got, err := os.ReadFile(conf.PanicLog)
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", conf.PanicLog, err)
+	}
+	if !strings.Contains(string(got), "gc 1 @") {
+		t.Errorf("os.ReadFile(%q) missing initial gc 1 trace line:\n%s", conf.PanicLog, got)
 	}
 }
 
@@ -4763,7 +5367,57 @@ func TestFDPassingRun(t *testing.T) {
 		t.Fatalf("error creating pipes: %v", err)
 	}
 	defer cleanup()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
 
+// TestFDPassingRunOpenFlags passes FDs that have open flags which pipes from
+// pipe(2) do not have.
+func TestFDPassingRunOpenFlags(t *testing.T) {
+	const guestFlags = unix.O_DSYNC | unix.O_NOFOLLOW | unix.O_NOATIME | unix.O_SYNC
+	dir := t.TempDir()
+	guestRead, hostWrite, err := openFIFO(filepath.Join(dir, "host-to-guest"), guestFlags, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer guestRead.Close()
+	defer hostWrite.Close()
+	hostRead, guestWrite, err := openFIFO(filepath.Join(dir, "guest-to-host"), 0, guestFlags)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hostRead.Close()
+	defer guestWrite.Close()
+	testFDPassingRun(t, guestRead, hostWrite, hostRead, guestWrite)
+}
+
+// openFIFO creates a FIFO at `path` and returns its read end and write end.
+// Both ends are in blocking mode.
+func openFIFO(path string, readFlags, writeFlags int) (*os.File, *os.File, error) {
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		return nil, nil, fmt.Errorf("cannot create FIFO: %w", err)
+	}
+	r, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|readFlags, 0)
+	if err != nil {
+		return nil, nil, fmt.Errorf("cannot open read end of FIFO: %w", err)
+	}
+	read := os.NewFile(uintptr(r), path)
+	w, err := unix.Open(path, unix.O_WRONLY|unix.O_CLOEXEC|writeFlags, 0)
+	if err != nil {
+		read.Close()
+		return nil, nil, fmt.Errorf("cannot open write end of FIFO: %w", err)
+	}
+	write := os.NewFile(uintptr(w), path)
+	if err := unix.SetNonblock(r, false); err != nil {
+		read.Close()
+		write.Close()
+		return nil, nil, fmt.Errorf("cannot make read end of FIFO blocking: %w", err)
+	}
+	return read, write, nil
+}
+
+// testFDPassingRun starts a container with `guestRead` and `guestWrite`
+// passed to it, and checks that the container copies data between them.
+func testFDPassingRun(t *testing.T, guestRead, hostWrite, hostRead, guestWrite *os.File) {
 	// In the guest, read from the host and write the result back to the host.
 	conf := testutil.TestConfig(t)
 	cmd := fmt.Sprintf("cat /proc/self/fd/%d > /proc/self/fd/%d", int(guestRead.Fd()), int(guestWrite.Fd()))
@@ -5282,7 +5936,7 @@ func createRootfsEROFS(dir string, options ...string) (string, string, error) {
 	if err != nil {
 		return "", "", fmt.Errorf("busybox is not available: %v", err)
 	}
-	if err := testutil.Copy(busybox, filepath.Join(rootfsDir, "busybox")); err != nil {
+	if err := copyLoadedELF(busybox, filepath.Join(rootfsDir, "busybox")); err != nil {
 		return "", "", fmt.Errorf("failed to copy busybox: %v", err)
 	}
 
@@ -5297,11 +5951,31 @@ func createRootfsEROFS(dir string, options ...string) (string, string, error) {
 
 	// Build the EROFS rootfs image.
 	rootfsImage := filepath.Join(dir, "rootfs.img")
-	if err := createImageEROFS(rootfsImage, rootfsDir, append([]string{"-E noinline_data"}, options...)...); err != nil {
+	if err := createImageEROFS(rootfsImage, rootfsDir, options...); err != nil {
 		return "", "", fmt.Errorf("error creating EROFS image: %v", err)
 	}
 
 	return rootfsDir, rootfsImage, nil
+}
+
+// copyLoadedELF copies src to dst up to the end of its last loaded segment.
+func copyLoadedELF(src, dst string) error {
+	f, err := elf.Open(src)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	var end uint64
+	for _, prog := range f.Progs {
+		if prog.Type == elf.PT_LOAD {
+			end = max(end, prog.Off+prog.Filesz)
+		}
+	}
+	data, err := os.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(dst, data[:end], 0755)
 }
 
 // TestRootfsEROFS starts a container using an EROFS image as the rootfs and checks that
@@ -5334,6 +6008,7 @@ func TestRootfsEROFS(t *testing.T) {
 	spec.Annotations[sentryapi.RootfsPrefix+"overlay"] = config.NoOverlay.String()
 
 	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("all:self")
 	mountDir, err := os.MkdirTemp(testutil.TmpDir(), "mount_dir")
 	if err != nil {
 		t.Fatalf("os.MkdirTemp() failed: %v", err)
@@ -5344,7 +6019,7 @@ func TestRootfsEROFS(t *testing.T) {
 		// Case 1: EROFS rootfs without any other gofer mount.
 		nil,
 
-		// Case 2: EROFS rootfs with a LISAFS backed gofer mount.
+		// Case 2: EROFS rootfs with a lisafs mount that needs a filestore.
 		{
 			{
 				Type:        "bind",
@@ -5672,6 +6347,14 @@ func TestSpecValidation(t *testing.T) {
 			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
 				spec.Annotations = make(map[string]string)
 				spec.Annotations["dev.gvisor.flag.net-disconnect-ok"] = strconv.FormatBool(true)
+			},
+			wantErr: "\"Annotations\" does not match across checkpoint restore",
+		},
+		{
+			name: "ProductNameAnnotationFail",
+			mutate: func(spec, restoreSpec *specs.Spec, _, _ string) {
+				spec.Annotations = map[string]string{specutils.AnnotationProductName: "checkpoint product"}
+				restoreSpec.Annotations = map[string]string{specutils.AnnotationProductName: "restore product"}
 			},
 			wantErr: "\"Annotations\" does not match across checkpoint restore",
 		},
@@ -6237,6 +6920,123 @@ func TestTarRootfsUpperLayerACL(t *testing.T) {
 	}
 }
 
+// TestTarRootfsUpperLayerSparse verifies that sparse regular files in the
+// overlay's tmpfs upper layer are serialized sparsely and restored without
+// materializing holes.
+func TestTarRootfsUpperLayerSparse(t *testing.T) {
+	conf := testutil.TestConfig(t)
+	conf.Overlay2.Set("root:memory")
+
+	spec, _ := sleepSpecConf(t)
+	spec.Root.Readonly = false
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	args := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	}
+	cont, err := New(conf, args)
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer cont.Destroy()
+	if err := cont.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	const (
+		sparsePath = "/sparse-test.bin"
+		sparseSize = 64 << 20 // 64 MiB
+	)
+	// Create a 64 MiB sparse file with a small write at 1 MiB.
+	cmd := fmt.Sprintf("dd if=/dev/zero of=%s bs=1 count=0 seek=%d && printf 'SPARSE_OK' | dd of=%s bs=1 seek=1048576 conv=notrunc", sparsePath, sparseSize, sparsePath)
+	if out, err := executeCombinedOutput(conf, cont, nil, "/bin/sh", "-c", cmd); err != nil {
+		t.Fatalf("error creating sparse file: %v, output: %s", err, out)
+	}
+
+	tarFile, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile.Name())
+	defer tarFile.Close()
+	if err := cont.TarRootfsUpperLayer(tarFile); err != nil {
+		t.Fatalf("error serializing rootfs upper layer to tar: %v", err)
+	}
+
+	st, err := os.Stat(tarFile.Name())
+	if err != nil {
+		t.Fatalf("error stating tar file: %v", err)
+	}
+	if st.Size() >= 4<<20 {
+		t.Fatalf("sparse tar archive size = %d bytes, want < 4 MiB for 64 MiB sparse file", st.Size())
+	}
+
+	if out, err := exec.Command("tar", "-tvf", tarFile.Name()).CombinedOutput(); err != nil {
+		t.Fatalf("tar -tvf failed: %v, output: %s", err, out)
+	} else if !strings.Contains(string(out), fmt.Sprintf(" %d ", sparseSize)) {
+		t.Errorf("tar -tvf output does not report logical size %d: %s", sparseSize, out)
+	}
+
+	// Restore into a new container and verify size and contents.
+	spec.Annotations[specutils.AnnotationRootfsUpperTar] = tarFile.Name()
+	conf.AllowRootfsTarAnnotation = true
+	_, bundleDir2, cleanup2, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up restored container: %v", err)
+	}
+	defer cleanup2()
+
+	args2 := Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir2,
+	}
+	newCont, err := New(conf, args2)
+	if err != nil {
+		t.Fatalf("error creating restored container: %v", err)
+	}
+	defer newCont.Destroy()
+	if err := newCont.Start(conf); err != nil {
+		t.Fatalf("error starting restored container: %v", err)
+	}
+
+	out, err := executeCombinedOutput(conf, newCont, nil, "/bin/sh", "-c",
+		fmt.Sprintf("stat -c %%s %s && dd if=%s bs=1 skip=1048576 count=9 2>/dev/null", sparsePath, sparsePath))
+	if err != nil {
+		t.Fatalf("error verifying restored sparse file: %v, output: %s", err, out)
+	}
+	wantOut := fmt.Sprintf("%d\nSPARSE_OK", sparseSize)
+	if strings.TrimSpace(string(out)) != wantOut {
+		t.Errorf("restored sparse file check = %q, want %q", string(out), wantOut)
+	}
+
+	// Verify that re-archiving the restored container stays sparse (confirming
+	// restore did not materialize the holes).
+	tarFile2, err := os.CreateTemp(testutil.TmpDir(), "tarfile-sparse-2-*.tar")
+	if err != nil {
+		t.Fatalf("error creating temp file: %v", err)
+	}
+	defer os.Remove(tarFile2.Name())
+	defer tarFile2.Close()
+	if err := newCont.TarRootfsUpperLayer(tarFile2); err != nil {
+		t.Fatalf("error re-serializing restored rootfs upper layer: %v", err)
+	}
+	st2, err := os.Stat(tarFile2.Name())
+	if err != nil {
+		t.Fatalf("error stating second tar file: %v", err)
+	}
+	if st2.Size() >= 4<<20 {
+		t.Errorf("re-archived sparse tar size = %d bytes, want < 4 MiB", st2.Size())
+	}
+}
+
 func TestSpecValidationIgnore(t *testing.T) {
 	conf := testutil.TestConfig(t)
 	if err := conf.RestoreSpecValidation.Set("ignore"); err != nil {
@@ -6618,5 +7418,299 @@ func TestReadFile(t *testing.T) {
 	}
 	if string(content3) != "inux" {
 		t.Errorf("Got %q (%d bytes), want 'inux' (4 bytes)", string(content3), len(content3))
+	}
+}
+
+// TestBindAtCleanup verifies that when creating a host socket fails after
+// bind(2), the gofer removes the socket and is not killed by its seccomp
+// filters.
+func TestBindAtCleanup(t *testing.T) {
+	app, err := testutil.FindFile("test/cmd/test_app/test_app")
+	if err != nil {
+		t.Fatalf("error finding test_app: %v", err)
+	}
+	hostDir, err := os.MkdirTemp(testutil.TmpDir(), "bind-at")
+	if err != nil {
+		t.Fatalf("os.MkdirTemp() failed: %v", err)
+	}
+	defer os.RemoveAll(hostDir)
+	if err := os.Chmod(hostDir, 0777); err != nil {
+		t.Fatalf("os.Chmod(%q) failed: %v", hostDir, err)
+	}
+
+	spec, conf := sleepSpecConf(t)
+	conf.DebugLog = filepath.Join(t.TempDir(), "runsc.log.%TIMESTAMP%.%COMMAND%.txt")
+	conf.DirectFS = true
+	conf.HostUDS = config.HostUDSCreate
+	if err := conf.Overlay2.Set("none"); err != nil {
+		t.Fatalf("Overlay2.Set(none) failed: %v", err)
+	}
+	spec.Mounts = slices.DeleteFunc(spec.Mounts, func(m specs.Mount) bool {
+		return m.Destination == testutil.TmpDir() || m.Destination == "/tmp"
+	})
+	spec.Mounts = append(spec.Mounts, specs.Mount{
+		Destination: "/tmp",
+		Source:      hostDir,
+		Type:        "bind",
+	})
+	// Map only UID and GID 0 so that fchown(2) in the gofer fails for UID 1
+	// after bind(2) has created the socket on the host.
+	spec.Linux = &specs.Linux{
+		Namespaces: []specs.LinuxNamespace{
+			{Type: specs.UserNamespace},
+			{Type: specs.PIDNamespace},
+			{Type: specs.MountNamespace},
+		},
+		UIDMappings: []specs.LinuxIDMapping{{
+			ContainerID: 0,
+			HostID:      uint32(os.Getuid()),
+			Size:        1,
+		}},
+		GIDMappings: []specs.LinuxIDMapping{{
+			ContainerID: 0,
+			HostID:      uint32(os.Getgid()),
+			Size:        1,
+		}},
+	}
+
+	_, bundleDir, cleanup, err := testutil.SetupContainer(spec, conf)
+	if err != nil {
+		t.Fatalf("error setting up container: %v", err)
+	}
+	defer cleanup()
+
+	c, err := New(conf, Args{
+		ID:        testutil.RandomContainerID(),
+		Spec:      spec,
+		BundleDir: bundleDir,
+	})
+	if err != nil {
+		t.Fatalf("error creating container: %v", err)
+	}
+	defer c.Destroy()
+	if err := c.Start(conf); err != nil {
+		t.Fatalf("error starting container: %v", err)
+	}
+
+	pattern := strings.NewReplacer("%TIMESTAMP%", "*", "%COMMAND%", "gofer").Replace(conf.DebugLog)
+	logs, err := filepath.Glob(pattern)
+	if err != nil {
+		t.Fatalf("filepath.Glob(%q) failed: %v", pattern, err)
+	}
+	if len(logs) != 1 {
+		t.Fatalf("got log files %v for %q, want 1 file", logs, pattern)
+	}
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		if goferLog, err := os.ReadFile(logs[0]); err == nil {
+			t.Logf("gofer log %q:\n%s", logs[0], goferLog)
+		}
+	})
+	data, err := os.ReadFile(logs[0])
+	if err != nil {
+		t.Fatalf("os.ReadFile(%q) failed: %v", logs[0], err)
+	}
+	if !bytes.Contains(data, []byte("HostFS=none ")) {
+		t.Fatalf("gofer log %q does not show HostFS=none", logs[0])
+	}
+
+	// Run twice on the same path: the second run fails with EADDRINUSE if
+	// the first run left the socket behind, and with EIO if the gofer died.
+	wantErr := fmt.Sprintf("BindAndListen(%q) failed: %v", "/tmp/sock", unix.EINVAL)
+	for i := range 2 {
+		execFile, err := os.Open(app)
+		if err != nil {
+			t.Fatalf("os.Open(%q) failed: %v", app, err)
+		}
+		r, w, err := os.Pipe()
+		if err != nil {
+			execFile.Close()
+			t.Fatalf("os.Pipe() failed: %v", err)
+		}
+		type readResult struct {
+			out []byte
+			err error
+		}
+		readCh := make(chan readResult, 1)
+		go func() {
+			out, err := io.ReadAll(r)
+			readCh <- readResult{out: out, err: err}
+		}()
+		execArgs := &controlapi.ExecArgs{
+			Argv: []string{app, "fd_receiver", "--socket=/tmp/sock"},
+			KUID: 1,
+			KGID: 1,
+			FilePayload: controlapi.NewFilePayload(map[int]*os.File{
+				0: os.Stdin, 1: w, 2: w,
+			}, execFile),
+		}
+		ws, execErr := c.executeSync(conf, execArgs)
+		execFile.Close()
+		w.Close()
+		res := <-readCh
+		r.Close()
+		out, readErr := res.out, res.err
+		if execErr != nil {
+			t.Fatalf("attempt %d: executeSync failed: %v", i, execErr)
+		}
+		if readErr != nil {
+			t.Fatalf("attempt %d: io.ReadAll() failed: %v", i, readErr)
+		}
+		if !ws.Exited() {
+			t.Fatalf("attempt %d: fd_receiver did not exit normally (waitStatus=%#x): %s", i, ws, out)
+		}
+		if ws.ExitStatus() == 0 {
+			t.Fatalf("attempt %d: fd_receiver succeeded unexpectedly: %s", i, out)
+		}
+		if !strings.Contains(string(out), wantErr) {
+			t.Fatalf("attempt %d: got output %q, want %q", i, out, wantErr)
+		}
+		if _, err := os.Lstat(filepath.Join(hostDir, "sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("attempt %d: os.Lstat(sock) = %v, want not exist", i, err)
+		}
+	}
+}
+
+func TestCreateGoferProcessEROFSFiles(t *testing.T) {
+	dir := t.TempDir()
+	image := func(name string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(name), 0644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: dir},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":  image("root"),
+			sentryapi.RootfsPrefix + "type":    erofs.Name,
+			sentryapi.RootfsPrefix + "overlay": config.MemoryOverlay.String(),
+		},
+		Mounts: []specs.Mount{
+			{Type: erofs.Name, Source: image("a"), Destination: "/a"},
+			{Type: "proc", Destination: "/proc"},
+			{Type: erofs.Name, Source: image("b"), Destination: "/b"},
+		},
+	}}
+	files, _, _, _, err := c.createGoferProcess(testutil.TestConfig(t), nil, &sentryapi.PodMountHints{}, false, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("createGoferProcess() failed: %v", err)
+	}
+	t.Cleanup(func() {
+		for _, f := range files {
+			_ = f.Close()
+		}
+	})
+	var got []string
+	for _, f := range files {
+		data, err := io.ReadAll(f)
+		if err != nil {
+			t.Fatalf("reading %q: %v", f.Name(), err)
+		}
+		got = append(got, string(data))
+	}
+	if want := []string{"root", "a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("createGoferProcess() returned files %q, want %q", got, want)
+	}
+}
+
+func TestInitGoferConfsError(t *testing.T) {
+	var ovl config.Overlay2
+	if err := ovl.Set("all:self"); err != nil {
+		t.Fatalf("Overlay2.Set() failed: %v", err)
+	}
+	missing := filepath.Join(t.TempDir(), "missing")
+	c := &Container{Spec: &specs.Spec{
+		Root: &specs.Root{Path: t.TempDir()},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: t.TempDir(), Destination: "/a"},
+			{Type: "bind", Source: missing, Destination: "/b"},
+		},
+	}}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err == nil {
+		t.Fatalf("initGoferConfs() succeeded with a missing mount source")
+	}
+	if c.GoferMountConfs != nil {
+		t.Errorf("GoferMountConfs = %v after an error, want nil", c.GoferMountConfs)
+	}
+	if err := os.Mkdir(missing, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.initGoferConfs(ovl, &sentryapi.PodMountHints{}, nil); err != nil {
+		t.Fatalf("initGoferConfs() failed: %v", err)
+	}
+	if got, want := len(c.GoferMountConfs), 3; got != want {
+		t.Errorf("got %d gofer mount configs, want %d", got, want)
+	}
+}
+
+func TestInitGoferConfsSuppressDirectFS(t *testing.T) {
+	podSpec := &specs.Spec{
+		Annotations: map[string]string{
+			sentryapi.MountPrefix + "m1.source":   "/host/suppressed",
+			sentryapi.MountPrefix + "m1.type":     "bind",
+			sentryapi.MountPrefix + "m1.share":    "shared",
+			sentryapi.MountPrefix + "m1.directfs": "off",
+			sentryapi.MountPrefix + "m2.source":   "/host/default",
+			sentryapi.MountPrefix + "m2.type":     "bind",
+			sentryapi.MountPrefix + "m2.share":    "shared",
+		},
+	}
+	podHints, err := sentryapi.NewPodMountHints(podSpec)
+	if err != nil {
+		t.Fatalf("NewPodMountHints: %v", err)
+	}
+
+	// Child container spec has rootfs.directfs=off, but does not repeat the
+	// pod-level mount annotations.
+	childSpec := &specs.Spec{
+		Root: &specs.Root{Path: "/rootfs", Readonly: true},
+		Annotations: map[string]string{
+			sentryapi.RootfsPrefix + "source":   "/rootfs",
+			sentryapi.RootfsPrefix + "type":     "bind",
+			sentryapi.RootfsPrefix + "directfs": "off",
+		},
+		Mounts: []specs.Mount{
+			{Type: "bind", Source: "/host/suppressed", Destination: "/mnt/suppressed"},
+			{Type: "bind", Source: "/host/default", Destination: "/mnt/default"},
+			{Type: "bind", Source: "/host/unannotated", Destination: "/mnt/unannotated"},
+		},
+	}
+	rootfsHint, err := sentryapi.NewRootfsHint(childSpec)
+	if err != nil {
+		t.Fatalf("NewRootfsHint: %v", err)
+	}
+
+	c := &Container{Spec: childSpec}
+	if err := c.initGoferConfs(config.Overlay2{}, podHints, rootfsHint); err != nil {
+		t.Fatalf("initGoferConfs: %v", err)
+	}
+	want := []bool{true, true, false, false}
+	if len(c.GoferMountConfs) != len(want) {
+		t.Fatalf("len(GoferMountConfs) = %d, want %d (%+v)", len(c.GoferMountConfs), len(want), c.GoferMountConfs)
+	}
+	for i, w := range want {
+		if got := c.GoferMountConfs[i].SuppressDirectFS; got != w {
+			t.Errorf("GoferMountConfs[%d].SuppressDirectFS = %t, want %t", i, got, w)
+		}
+	}
+}
+
+// TestSubcontainerCgroupIgnored checks that --ignore-cgroups skips the
+// subcontainer cgroup.
+func TestSubcontainerCgroupIgnored(t *testing.T) {
+	spec := testutil.NewSpecWithArgs("true")
+	spec.Annotations = map[string]string{
+		specutils.ContainerdContainerTypeAnnotation: specutils.ContainerdContainerTypeContainer,
+		specutils.ContainerdSandboxIDAnnotation:     "sandbox",
+	}
+	spec.Linux = &specs.Linux{CgroupsPath: "/" + testutil.RandomID("ignored")}
+	c := &Container{ID: "sub"}
+	cg, err := c.setupCgroupForSubcontainer(&config.Config{IgnoreCgroups: true}, spec)
+	if cg != nil || err != nil {
+		t.Errorf("setupCgroupForSubcontainer with --ignore-cgroups: got (%v, %v), want (nil, nil)", cg, err)
 	}
 }

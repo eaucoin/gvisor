@@ -22,6 +22,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/config"
+	"gvisor.dev/gvisor/runsc/specutils"
 )
 
 func TestGetMountAccessType(t *testing.T) {
@@ -100,6 +101,25 @@ func TestGetMountAccessType(t *testing.T) {
 	}
 }
 
+func TestMountInfosBindOption(t *testing.T) {
+	mounts := []specs.Mount{
+		{Destination: "/img", Type: "erofs", Source: "/img", Options: []string{"rbind"}},
+		{Destination: "/data", Type: "none", Source: "/data", Options: []string{"rbind"}},
+	}
+	infos, err := mountInfos(mounts, []specutils.GoferMountConf{erofsConf, erofsConf, dirConf}, &sentryapi.PodMountHints{})
+	if err != nil {
+		t.Fatalf("mountInfos() failed: %v", err)
+	}
+	if len(infos) != len(mounts) {
+		t.Fatalf("mountInfos() returned %d entries, want %d", len(infos), len(mounts))
+	}
+	for i, want := range []string{"erofs", sentryapi.Bind} {
+		if got := infos[i].mount.Type; got != want {
+			t.Errorf("mount %q has type %q, want %q", infos[i].mount.Destination, got, want)
+		}
+	}
+}
+
 func TestGoferMountDataDirectFS(t *testing.T) {
 	for _, tc := range []struct {
 		name             string
@@ -132,7 +152,8 @@ func TestGoferMountDataDirectFS(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conf := &config.Config{DirectFS: tc.directFS, HostFifo: config.HostFifoOpen}
-			opts := goferMountData(7, config.FileAccessExclusive, conf, tc.suppressDirectFS)
+			mc := specutils.GoferMountConf{Lower: specutils.Lisafs, SuppressDirectFS: tc.suppressDirectFS}
+			opts := goferMountData(7, config.FileAccessExclusive, conf, mc)
 			gotEnabled := slices.Contains(opts, "directfs")
 			if gotEnabled != tc.wantEnabled {
 				t.Errorf("directfs option present = %t, want %t (opts=%v)", gotEnabled, tc.wantEnabled, opts)
@@ -144,7 +165,7 @@ func TestGoferMountDataDirectFS(t *testing.T) {
 func TestGoferMountDataInodeNumbers(t *testing.T) {
 	for _, mode := range []config.InodeNumbers{config.InodeNumbersPassthrough, config.InodeNumbersVirtual} {
 		conf := &config.Config{InodeNumbers: mode}
-		opts := goferMountData(7, config.FileAccessExclusive, conf, false /* suppressDirectFS */)
+		opts := goferMountData(7, config.FileAccessExclusive, conf, dirConf)
 		if got, want := slices.Contains(opts, "virtual_inode_numbers"), mode == config.InodeNumbersVirtual; got != want {
 			t.Errorf("--inode-numbers=%v: virtual_inode_numbers option present = %t, want %t (opts=%v)", mode, got, want, opts)
 		}
@@ -233,5 +254,39 @@ func TestFindByResourceID(t *testing.T) {
 	}
 	if got, ok, err := findByResourceID(ambiguousMap, checkpoint.ResourceID{ContainerName: "", Path: "/multi"}, getID, "Test"); err == nil || ok {
 		t.Errorf("findByResourceID ambiguous match got (%v, %v, %v), want zero, false, error", got, ok, err)
+	}
+}
+
+func TestParseMountOption(t *testing.T) {
+	allowed := []string{"dcache", "overlayfs_stale_read"}
+	for _, tc := range []struct {
+		name    string
+		opt     string
+		wantOK  bool
+		wantErr bool
+	}{
+		{name: "allowed bare option", opt: "overlayfs_stale_read", wantOK: true},
+		{name: "allowed key value", opt: "dcache=100", wantOK: true},
+		{name: "allowed option with comma rejected", opt: "dcache=100,directfs", wantErr: true},
+		{name: "allowed bare option with comma rejected", opt: "overlayfs_stale_read=1,directfs", wantErr: true},
+		{name: "too many equals rejected", opt: "dcache=1=2", wantErr: true},
+		{name: "unrecognized option ignored", opt: "rw", wantOK: false},
+		{name: "unrecognized option with comma ignored", opt: "mpol=bind:0,1", wantOK: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ok, err := parseMountOption(tc.opt, allowed...)
+			if tc.wantErr {
+				if err == nil {
+					t.Errorf("parseMountOption(%q) = (%t, nil), want error", tc.opt, ok)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("parseMountOption(%q) unexpected error: %v", tc.opt, err)
+			}
+			if ok != tc.wantOK {
+				t.Errorf("parseMountOption(%q) = %t, want %t", tc.opt, ok, tc.wantOK)
+			}
+		})
 	}
 }

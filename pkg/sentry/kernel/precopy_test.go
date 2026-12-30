@@ -27,7 +27,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -100,7 +99,7 @@ func imagePage(t *testing.T, img *checkpointimage.Image, i int, dirs map[checkpo
 	t.Helper()
 	e, ok := img.MemoryFileImage(i).ExtentAt(off)
 	if !ok {
-		return make([]byte, hostarch.PageSize)
+		return make([]byte, checkpointimage.PageSize)
 	}
 	d := img.Digest
 	if e.Layer != 0 {
@@ -111,7 +110,7 @@ func imagePage(t *testing.T, img *checkpointimage.Image, i int, dirs map[checkpo
 		t.Fatalf("opening the pages file of %v: %v", d, err)
 	}
 	defer f.Close()
-	pg := make([]byte, hostarch.PageSize)
+	pg := make([]byte, checkpointimage.PageSize)
 	if _, err := f.ReadAt(pg, int64(e.OffsetOf(off))); err != nil {
 		t.Fatalf("reading page %#x from %v: %v", off, d, err)
 	}
@@ -122,13 +121,13 @@ func imagePage(t *testing.T, img *checkpointimage.Image, i int, dirs map[checkpo
 // contents of the same pages of mf.
 func checkImagePages(t *testing.T, img *checkpointimage.Image, i int, dirs map[checkpointimage.Digest]string, mf *pgalloc.MemoryFile, fr memmap.FileRange) {
 	t.Helper()
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
-		want := make([]byte, hostarch.PageSize)
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
+		want := make([]byte, checkpointimage.PageSize)
 		if _, err := unix.Pread(mf.FD(), want, int64(off)); err != nil {
 			t.Fatalf("Pread: %v", err)
 		}
 		if got := imagePage(t, img, i, dirs, off); !bytes.Equal(got, want) {
-			t.Errorf("MemoryFile %d, page %d: image has %x..., MemoryFile has %x...", i, (off-fr.Start)/hostarch.PageSize, got[:8], want[:8])
+			t.Errorf("MemoryFile %d, page %d: image has %x..., MemoryFile has %x...", i, (off-fr.Start)/checkpointimage.PageSize, got[:8], want[:8])
 		}
 	}
 }
@@ -211,7 +210,7 @@ func TestPrecopy(t *testing.T) {
 			// dirtied during round 1: those written after it and by the
 			// save's epoch.
 			copied := precopyBytes.Value() - copiedBefore
-			if got, want := img.Layers()[0].PagesSize-copied, uint64(2*hostarch.PageSize); got != want {
+			if got, want := img.Layers()[0].PagesSize-copied, uint64(2*checkpointimage.PageSize); got != want {
 				t.Errorf("the save wrote %d bytes, want %d", got, want)
 			}
 			if got, ok := k.LastImageDigest(); !ok || got != img.Digest {
@@ -222,15 +221,15 @@ func TestPrecopy(t *testing.T) {
 			// pages written since the parent; round 1 the 2 pages written
 			// during round 0. 1 page was written during each.
 			want := precopyStats{
-				roundBytes:   []uint64{2 * hostarch.PageSize, 2 * hostarch.PageSize},
-				pendingBytes: []uint64{hostarch.PageSize, hostarch.PageSize},
+				roundBytes:   []uint64{2 * checkpointimage.PageSize, 2 * checkpointimage.PageSize},
+				pendingBytes: []uint64{checkpointimage.PageSize, checkpointimage.PageSize},
 				stop:         precopyRoundCap,
 			}
 			if !incremental {
 				// Every page with data.
 				want.roundBytes[0] = stats.roundBytes[0]
-				if stats.roundBytes[0] < 16*hostarch.PageSize {
-					t.Errorf("round 0 of a full save wrote %d bytes, want at least the %d of the test's pages", stats.roundBytes[0], 16*hostarch.PageSize)
+				if stats.roundBytes[0] < 16*checkpointimage.PageSize {
+					t.Errorf("round 0 of a full save wrote %d bytes, want at least the %d of the test's pages", stats.roundBytes[0], 16*checkpointimage.PageSize)
 				}
 			}
 			if !slices.Equal(stats.roundBytes, want.roundBytes) || !slices.Equal(stats.pendingBytes, want.pendingBytes) || stats.stop != want.stop {
@@ -255,8 +254,8 @@ func TestPrecopy(t *testing.T) {
 			if pc := sum.Precopy; pc == nil || pc.Rounds != 2 || pc.Bytes != copied || pc.Stop != "round_cap" || pc.Converged || pc.Skipped || pc.Duration <= 0 {
 				t.Errorf("summary of the pre-copy: %+v; want 2 rounds that wrote %d bytes in some time, stopped by round_cap", pc, copied)
 			}
-			if p := sum.Pages; p == nil || p.WrittenBytes != 2*hostarch.PageSize || p.WrittenBytes+p.PrecopiedBytes+p.BaseBytes < 16*hostarch.PageSize || (!incremental && p.BaseBytes != 0) {
-				t.Errorf("summary of the pages: %+v; want %d bytes written, the rest of the test's %d bytes pre-copied or, incrementally, in the parent", sum.Pages, 2*hostarch.PageSize, 16*hostarch.PageSize)
+			if p := sum.Pages; p == nil || p.WrittenBytes != 2*checkpointimage.PageSize || p.WrittenBytes+p.PrecopiedBytes+p.BaseBytes < 16*checkpointimage.PageSize || (!incremental && p.BaseBytes != 0) {
+				t.Errorf("summary of the pages: %+v; want %d bytes written, the rest of the test's %d bytes pre-copied or, incrementally, in the parent", sum.Pages, 2*checkpointimage.PageSize, 16*checkpointimage.PageSize)
 			}
 		})
 	}
@@ -291,7 +290,7 @@ func TestPrecopyFailureKeepsDirtyPages(t *testing.T) {
 			_, _, err = saveImageOpts(t, ctx, k, testSaveOpts{
 				parent:   &full.Digest,
 				fullDisk: true,
-				limit:    failRound * 4 * hostarch.PageSize,
+				limit:    failRound * 4 * checkpointimage.PageSize,
 				precopy:  &PrecopyOpts{Budget: 0, MaxRounds: 8},
 			})
 			src.onHarvest = nil
@@ -333,13 +332,13 @@ func privateTestMemoryFile(t *testing.T, id checkpoint.ResourceID) (*pgalloc.Mem
 		t.Fatalf("NewMemoryFile: %v", err)
 	}
 	t.Cleanup(mf.Destroy)
-	fr, err := mf.Allocate(8*hostarch.PageSize, pgalloc.AllocOpts{Kind: usage.Tmpfs})
+	fr, err := mf.Allocate(8*checkpointimage.PageSize, pgalloc.AllocOpts{Kind: usage.Tmpfs})
 	if err != nil {
 		t.Fatalf("Allocate: %v", err)
 	}
 	t.Cleanup(func() { mf.DecRef(fr) })
 	for i := uint64(0); i < 8; i++ {
-		pwrite(t, mf, fr.Start+i*hostarch.PageSize, byte(0x10+i))
+		pwrite(t, mf, fr.Start+i*checkpointimage.PageSize, byte(0x10+i))
 	}
 	return mf, fr
 }
@@ -388,9 +387,9 @@ func TestPrecopyPrivateMemoryFile(t *testing.T) {
 			// pre-copy's only round, page 2 during it, with a page of the
 			// application MemoryFile.
 			writePrivate := func(i uint64, b byte) {
-				off := pfr.Start + i*hostarch.PageSize
+				off := pfr.Start + i*checkpointimage.PageSize
 				pwrite(t, pmf, off, b)
-				pmf.MarkDirty(memmap.FileRange{off, off + hostarch.PageSize})
+				pmf.MarkDirty(memmap.FileRange{off, off + checkpointimage.PageSize})
 			}
 			writePrivate(1, 0xe1)
 			harvests := 0
@@ -414,9 +413,9 @@ func TestPrecopyPrivateMemoryFile(t *testing.T) {
 			// The save wrote the pages written during the round, and those
 			// of the private MemoryFile written before it if the pre-copy
 			// did not copy it.
-			want := uint64(2 * hostarch.PageSize)
+			want := uint64(2 * checkpointimage.PageSize)
 			if !test.copied {
-				want += hostarch.PageSize
+				want += checkpointimage.PageSize
 			}
 			if got := img.Layers()[0].PagesSize - (precopyBytes.Value() - copiedBefore); got != want {
 				t.Errorf("the save wrote %d bytes, want %d", got, want)
@@ -439,7 +438,7 @@ func TestPrecopyAuto(t *testing.T) {
 		t.Fatalf("Allocate: %v", err)
 	}
 	t.Cleanup(func() { k.mf.DecRef(fr) })
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		pwrite(t, k.mf, off, 0xaa)
 	}
 	if k.pagesWriteCost != 0 {

@@ -58,15 +58,9 @@ const (
 	saveRestoreExecEnvVar = "GVISOR_SAVE_RESTORE_AUTO_EXEC_MODE"
 )
 
-// ErrInvalidFiles is returned when the urpc call to Save does not include an
-// appropriate file payload (e.g. there is no output file!).
+// ErrInvalidFiles is returned when the file payload of an RPC does not hold
+// exactly one file.
 var ErrInvalidFiles = errors.New("exactly one file must be provided")
-
-// State includes state-related functions.
-type State struct {
-	Kernel   *kernel.Kernel
-	Watchdog *watchdog.Watchdog
-}
 
 // ConvertToStateSaveOpts converts a control.SaveOpts to a state.SaveOpts.
 // state.SaveOpts.Close() must be called when the state.SaveOpts is no longer
@@ -247,53 +241,6 @@ func setSaveOptsForCheckpointGofer(o *controlapi.SaveOpts, saveOpts *state.SaveO
 	return nil
 }
 
-// Save saves the running system. A copy-on-write release (a save that does not
-// resume the sandbox) that is aborted leaves the sandbox running, which reply
-// says, as AnswerSave does.
-func (s *State) Save(o *controlapi.SaveOpts, reply *controlapi.SaveReply) (err error) {
-	if len(o.SplitFSCheckpointPaths) > 0 {
-		defer func() {
-			s.Kernel.SignalAllFSSaveWaiters(err)
-		}()
-	}
-
-	saveOpts, err := ConvertToStateSaveOpts(o)
-	if err != nil {
-		return err
-	}
-	defer saveOpts.Close()
-
-	resume, err := SaveWithOpts(s.Kernel, s.Watchdog, saveOpts, &o.ExecOpts)
-	return endSave(resume, saveOpts.ReleaseAborted, err, reply, func() {
-		s.Kernel.Kill(linux.WaitStatusTerminationSignal(linux.SIGKILL))
-	})
-}
-
-// endSave answers a save RPC, for a save that returned resume and err, and that
-// was an aborted copy-on-write release if aborted (see AnswerSave), once it
-// has run resume, if not nil. If resume fails after an aborted release, it
-// kills the sandbox with kill, as the container manager's checkpoint does, so
-// that the call fails only once the sandbox does not run on.
-func endSave(resume func() error, aborted bool, err error, reply *controlapi.SaveReply, kill func()) error {
-	if resume != nil {
-		if perr := resume(); perr != nil {
-			if aborted {
-				log.Warningf("Killing the sandbox after post resume work failed, after its release was aborted: %v", perr)
-				kill()
-				return fmt.Errorf("post resume work after an aborted release: %w; killed the sandbox", perr)
-			}
-			if err != nil {
-				// The save failed, and the sandbox runs on, but resuming
-				// it failed, as after a save that succeeded: the save is
-				// not one to try again later.
-				return fmt.Errorf("post resume work after a save that failed (%v): %w", err, perr)
-			}
-			return perr
-		}
-	}
-	return AnswerSave(reply, aborted, err)
-}
-
 // AnswerSave answers a save RPC with reply, for a save that returned err, and
 // that was an aborted copy-on-write release if aborted: the sandbox then runs
 // on, which reply says (SaveReply.Aborted), and the RPC succeeds even if the
@@ -310,9 +257,8 @@ func AnswerSave(reply *controlapi.SaveReply, aborted bool, err error) error {
 	return nil
 }
 
-// SaveWithOpts saves the running system, k, which w watches, with the given
-// options. It is a function rather than a method of State, all of whose
-// exported methods serve RPCs. If resume is not nil, the sandbox runs on, and
+// Save saves the running system, k, which w watches, with the given
+// options. If resume is not nil, the sandbox runs on, and
 // the caller must call it afterwards: it undoes what of the save's preparation
 // ran, as PostResume does, after a save that left the sandbox running
 // (saveOpts.Resume set, or set by an aborted release): one that succeeded, or,
@@ -345,7 +291,7 @@ func AnswerSave(reply *controlapi.SaveReply, aborted bool, err error) error {
 // save/restore socket has answered its save request; a sync that fails fails
 // the save before it writes anything, the sandbox running on, resume undoing
 // the request, as after a save whose load wait expired.
-func SaveWithOpts(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resume func() error, err error) {
+func Save(k *kernel.Kernel, w *watchdog.Watchdog, saveOpts *state.SaveOpts, execOpts *controlapi.SaveRestoreExecOpts) (resume func() error, err error) {
 	ctx := k.SupervisorContext()
 	if !saveOpts.LoadWaitDeadline.IsZero() && !saveOpts.TestOnlySkipRunningLoadWait {
 		if err := k.AwaitSaveLoads(ctx, saveOpts.Parent != nil, saveOpts.LoadWaitDeadline); err != nil {

@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <ctime>
@@ -795,6 +796,40 @@ TEST(WaitTest, WaitidWNOWAIT) {
 
   EXPECT_THAT(Waitid(P_PID, child, &info, WEXITED),
               SyscallFailsWithErrno(ECHILD));
+}
+
+// wait4 fails with ESRCH for pid INT_MIN, which names no process group: -pid
+// does not fit in a 32-bit process group ID. Unknown option bits are checked
+// first.
+TEST(WaitTest, Wait4MinPid) {
+  EXPECT_THAT(Wait4(INT_MIN, nullptr, WNOHANG, nullptr),
+              SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(waitpid(INT_MIN, nullptr, WNOHANG), SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(Wait4(INT_MIN, nullptr, WEXITED, nullptr),
+              SyscallFailsWithErrno(EINVAL));
+  // INT_MIN + 1 names process group INT_MAX. No child is in it.
+  EXPECT_THAT(Wait4(INT_MIN + 1, nullptr, WNOHANG, nullptr),
+              SyscallFailsWithErrno(ECHILD));
+}
+
+// While a child is running, wait4 for pid INT_MIN fails with ESRCH at once,
+// with or without WNOHANG. The WNOHANG call comes first, so that a wait for any
+// child fails there instead of hanging.
+TEST(WaitTest, Wait4MinPidBlocking) {
+  pid_t child;
+  ASSERT_THAT(child = ForkAndExit(0, 10), SyscallSucceeds());
+  // Kill and reap the child even if an assertion fails, so that no zombie is
+  // left for later tests that wait for any child.
+  const Cleanup cleanup_child([child] {
+    EXPECT_THAT(kill(child, SIGKILL), SyscallSucceeds());
+    EXPECT_THAT(Wait4(child, nullptr, 0, nullptr),
+                SyscallSucceedsWithValue(child));
+  });
+
+  ASSERT_THAT(Wait4(INT_MIN, nullptr, WNOHANG, nullptr),
+              SyscallFailsWithErrno(ESRCH));
+  EXPECT_THAT(Wait4(INT_MIN, nullptr, 0, nullptr),
+              SyscallFailsWithErrno(ESRCH));
 }
 
 // waitpid(pid, status, options) is equivalent to

@@ -40,6 +40,9 @@ type SocketOptionsHandler interface {
 	// OnCorkOptionSet is invoked when TCP_CORK is set for an endpoint.
 	OnCorkOptionSet(v bool)
 
+	// OnQuickAckSet is invoked when TCP_QUICKACK is set for an endpoint.
+	OnQuickAckSet(v bool)
+
 	// LastError is invoked when SO_ERROR is read for an endpoint.
 	LastError() Error
 
@@ -55,9 +58,10 @@ type SocketOptionsHandler interface {
 	OnSetSendBufferSize(v int64) (newSz int64)
 
 	// OnSetReceiveBufferSize is invoked by SO_RCVBUF and SO_RCVBUFFORCE. The
-	// handler can optionally return a callback which will be called after
-	// the buffer size is updated to newSz.
-	OnSetReceiveBufferSize(v, oldSz int64) (newSz int64, postSet func())
+	// handler validates/clamps v and commits the effective receive buffer size
+	// by invoking set once while holding any locks needed for atomic
+	// publication.
+	OnSetReceiveBufferSize(v int64, set func(int64))
 
 	// WakeupWriters is invoked when the send buffer size for an endpoint is
 	// changed. The handler notifies the writers if the send buffer size is
@@ -90,6 +94,9 @@ func (*DefaultSocketOptionsHandler) OnDelayOptionSet(bool) {}
 // OnCorkOptionSet implements SocketOptionsHandler.OnCorkOptionSet.
 func (*DefaultSocketOptionsHandler) OnCorkOptionSet(bool) {}
 
+// OnQuickAckSet implements SocketOptionsHandler.OnQuickAckSet.
+func (*DefaultSocketOptionsHandler) OnQuickAckSet(bool) {}
+
 // LastError implements SocketOptionsHandler.LastError.
 func (*DefaultSocketOptionsHandler) LastError() Error {
 	return nil
@@ -112,8 +119,8 @@ func (*DefaultSocketOptionsHandler) OnSetSendBufferSize(v int64) (newSz int64) {
 func (*DefaultSocketOptionsHandler) WakeupWriters() {}
 
 // OnSetReceiveBufferSize implements SocketOptionsHandler.OnSetReceiveBufferSize.
-func (*DefaultSocketOptionsHandler) OnSetReceiveBufferSize(v, oldSz int64) (newSz int64, postSet func()) {
-	return v, nil
+func (*DefaultSocketOptionsHandler) OnSetReceiveBufferSize(v int64, set func(int64)) {
+	set(v)
 }
 
 // GetAcceptConn implements SocketOptionsHandler.GetAcceptConn.
@@ -475,6 +482,7 @@ func (so *SocketOptions) GetQuickAck() bool {
 // SetQuickAck sets value for TCP_QUICKACK option.
 func (so *SocketOptions) SetQuickAck(v bool) {
 	storeAtomicBool(&so.quickAckEnabled, v)
+	so.handler.OnQuickAckSet(v)
 }
 
 // GetDelayOption gets inverted value for TCP_NODELAY option.
@@ -789,15 +797,13 @@ func (so *SocketOptions) ReceiveBufferLimits() (min, max int64) {
 // SetReceiveBufferSize sets the value of the SO_RCVBUF option, optionally
 // notifying the owning endpoint.
 func (so *SocketOptions) SetReceiveBufferSize(receiveBufferSize int64, notify bool) {
-	var postSet func()
 	if notify {
-		oldSz := so.receiveBufferSize.Load()
-		receiveBufferSize, postSet = so.handler.OnSetReceiveBufferSize(receiveBufferSize, oldSz)
+		so.handler.OnSetReceiveBufferSize(receiveBufferSize, func(sz int64) {
+			so.receiveBufferSize.Store(sz)
+		})
+		return
 	}
 	so.receiveBufferSize.Store(receiveBufferSize)
-	if postSet != nil {
-		postSet()
-	}
 }
 
 // GetRcvlowat gets value for SO_RCVLOWAT option.

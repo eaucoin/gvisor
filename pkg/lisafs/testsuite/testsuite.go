@@ -20,10 +20,10 @@ import (
 	"bytes"
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/moby/sys/capability"
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/context"
@@ -52,12 +52,30 @@ type Tester interface {
 
 // RunAllLocalFSTests runs all local FS tests as subtests.
 func RunAllLocalFSTests(t *testing.T, tester Tester) {
+	mountRoot, ok := os.LookupEnv("TEST_TMPDIR")
+	if !ok || mountRoot == "" {
+		mountRoot = os.TempDir()
+	}
+	parent, err := os.Open(mountRoot)
+	if err != nil {
+		t.Fatalf("opening temporary directory failed: %v", err)
+	}
+	defer parent.Close()
+
 	for name, testFn := range localFSTests {
-		mountPath, err := os.MkdirTemp(os.Getenv("TEST_TMPDIR"), "")
+		mountPath, err := os.MkdirTemp(mountRoot, "")
 		if err != nil {
 			t.Fatalf("creation of temporary mountpoint failed: %v", err)
 		}
-		RunTest(t, tester, name, testFn, mountPath)
+		serverPath := mountPath
+		if name == "UDS" {
+			// Keep socket paths below UnixPathMax even with a long TEST_TMPDIR.
+			// The final component must remain a directory, not a procfs symlink,
+			// since servers may open the mount point with O_NOFOLLOW. Other tests
+			// require the original path for operations that forbid all symlinks.
+			serverPath = fmt.Sprintf("/proc/self/fd/%d/%s", parent.Fd(), filepath.Base(mountPath))
+		}
+		RunTest(t, tester, name, testFn, serverPath)
 		os.RemoveAll(mountPath)
 	}
 }
@@ -69,6 +87,7 @@ var localFSTests = map[string]TestFunc{
 	"Stat":            testStat,
 	"RegularFileIO":   testRegularFileIO,
 	"RegularFileOpen": testRegularFileOpen,
+	"FlushCloses":     testFlushCloses,
 	"SetStat":         testSetStat,
 	"Allocate":        testAllocate,
 	"StatFS":          testStatFS,
@@ -322,17 +341,6 @@ func cmpStatx(t *testing.T, want, got lisafs.Statx) {
 	}
 }
 
-func hasCapability(c capability.Cap) bool {
-	caps, err := capability.NewPid2(os.Getpid())
-	if err != nil {
-		return false
-	}
-	if err := caps.Load(); err != nil {
-		return false
-	}
-	return caps.Get(capability.EFFECTIVE, c)
-}
-
 func testStat(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {
 	var rootStat lisafs.Statx
 	statTo(ctx, t, root, &rootStat)
@@ -371,6 +379,32 @@ func testRegularFileIO(ctx context.Context, t *testing.T, tester Tester, root li
 	// Test syncing the writable FD.
 	if err := fd.Sync(ctx); err != nil {
 		t.Errorf("syncing the FD failed: %v", err)
+	}
+}
+
+func testFlushCloses(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {
+	client := root.Client()
+	if err := client.FlushCloses(ctx); err != nil {
+		t.Fatalf("flushing an empty queue: %v", err)
+	}
+	controlFile, _, fd, hostFD := openCreateFile(ctx, t, root, "tempFile")
+	defer unix.Close(hostFD)
+	// Keep the ID to check whether the server has processed the queued close.
+	closedFile := controlFile
+	fd.Close(ctx, false /* flush */)
+	controlFile.Close(ctx, false /* flush */)
+	var stat lisafs.Statx
+	if err := closedFile.StatTo(ctx, &stat); err != nil {
+		t.Fatalf("FD closed before flushing the queue: %v", err)
+	}
+	if err := client.FlushCloses(ctx); err != nil {
+		t.Fatalf("flushing queued closes: %v", err)
+	}
+	if err := closedFile.StatTo(ctx, &stat); err != unix.EBADF {
+		t.Fatalf("stat after flushing closes: got %v, want EBADF", err)
+	}
+	if err := client.FlushCloses(ctx); err != nil {
+		t.Fatalf("flushing the queue again: %v", err)
 	}
 }
 
@@ -482,14 +516,19 @@ func testSymlink(ctx context.Context, t *testing.T, tester Tester, root lisafs.C
 	} else if gotTarget != target {
 		t.Errorf("readlink return incorrect target: expected %q, got %q", target, gotTarget)
 	}
+
+	unlinkFile(ctx, t, root, name, false)
+	if gotTarget, err := link.ReadLinkAt(ctx); err != unix.EINVAL {
+		t.Errorf("ReadLinkAt on deleted symlink returned (%q, %v), want EINVAL", gotTarget, err)
+	}
+	if xattrs, err := link.ListXattr(ctx, 128); err != unix.EINVAL {
+		t.Errorf("ListXattr on deleted symlink returned (%v, %v), want EINVAL", xattrs, err)
+	}
 }
 
 func testHardLink(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {
 	if !tester.LinkSupported() {
 		t.Skipf("server does not support LinkAt RPC")
-	}
-	if !hasCapability(capability.CAP_DAC_READ_SEARCH) {
-		t.Skipf("TestHardLink requires CAP_DAC_READ_SEARCH, running as %d", unix.Getuid())
 	}
 	name := "tempFile"
 	controlFile, fileIno, fd, hostFD := openCreateFile(ctx, t, root, name)
@@ -526,6 +565,11 @@ func testWalk(ctx context.Context, t *testing.T, tester Tester, root lisafs.Clie
 
 		curDir = childDir
 		dirNames = append(dirNames, name)
+	}
+
+	// A hard error after a successful step must release the intermediate FD.
+	if _, inodes, err := root.WalkMultiple(ctx, []string{dirNames[0], ""}); err != unix.EINVAL || len(inodes) != 0 {
+		t.Errorf("walk with invalid second component returned %d inodes and %v, want 0 and EINVAL", len(inodes), err)
 	}
 
 	// Walk all these directories. Add some junk at the end which should not be
@@ -619,7 +663,11 @@ func testUDS(ctx context.Context, t *testing.T, tester Tester, root lisafs.Clien
 	const name = "sock"
 	file, socket, stat := bind(ctx, t, root, name, unix.SOCK_STREAM)
 	defer closeFD(ctx, t, file)
-	defer socket.Close(ctx)
+	defer func() {
+		if socket != nil {
+			socket.Close(ctx)
+		}
+	}()
 
 	if got := stat.Mode & unix.S_IFMT; got != unix.S_IFSOCK {
 		t.Errorf("socket file mode is incorrect: want %#x, got %#x", unix.S_IFSOCK, got)
@@ -645,8 +693,25 @@ func testUDS(ctx context.Context, t *testing.T, tester Tester, root lisafs.Clien
 		t.Errorf("mknod GID is incorrect: want %d, got %d", stat.GID, got.GID)
 	}
 
-	// TODO(b/194709873): Once listen and accept are implemented, test connecting
-	// and accepting a connection using sockF.
+	if err := socket.Listen(ctx, 1); err != nil {
+		t.Fatalf("listen failed: %v", err)
+	}
+	connected, err := file.Connect(ctx, unix.SOCK_STREAM, lisafs.NoUID, lisafs.NoGID, nil)
+	if err != nil {
+		t.Fatalf("connect failed: %v", err)
+	}
+	defer unix.Close(connected)
+	accepted, err := socket.Accept(ctx)
+	if err != nil {
+		t.Fatalf("accept failed: %v", err)
+	}
+	defer unix.Close(accepted)
+
+	// The filesystem descriptor must remain usable after the bound socket
+	// closes. RunTest checks for leaked server references before shutdown.
+	socket.Close(ctx)
+	socket = nil
+	statTo(ctx, t, file, &got)
 }
 
 func testGetdents(ctx context.Context, t *testing.T, tester Tester, root lisafs.ClientFD) {

@@ -20,14 +20,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/netip"
 	"regexp"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/tcpip"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 )
 
 // TestNDPNeighborSolicit tests the functions of NDPNeighborSolicit.
@@ -42,19 +42,19 @@ func TestNDPNeighborSolicit(t *testing.T) {
 
 	// Test getting the Target Address.
 	ns := NDPNeighborSolicit(b)
-	addr := testutil.MustParse6("102:304:506:708:90a:b0c:d0e:f10")
+	addr := netip.MustParseAddr("102:304:506:708:90a:b0c:d0e:f10")
 	if got := ns.TargetAddress(); got != addr {
 		t.Errorf("got ns.TargetAddress = %s, want %s", got, addr)
 	}
 
 	// Test updating the Target Address.
-	addr2 := testutil.MustParse6("1112:1314:1516:1718:191a:1b1c:1d1e:1f11")
+	addr2 := netip.MustParseAddr("1112:1314:1516:1718:191a:1b1c:1d1e:1f11")
 	ns.SetTargetAddress(addr2)
 	if got := ns.TargetAddress(); got != addr2 {
 		t.Errorf("got ns.TargetAddress = %s, want %s", got, addr2)
 	}
 	// Make sure the address got updated in the backing buffer.
-	if got := tcpip.AddrFrom16Slice(b[ndpNSTargetAddessOffset:][:IPv6AddressSize]); got != addr2 {
+	if got := netip.AddrFrom16([16]byte(b[ndpNSTargetAddessOffset:][:IPv6AddressSize])); got != addr2 {
 		t.Errorf("got targetaddress buffer = %s, want %s", got, addr2)
 	}
 }
@@ -68,7 +68,7 @@ func TestNDPRouteInformationOption(t *testing.T) {
 		prf            NDPRoutePreference
 		lifetimeS      uint32
 		prefixBytes    []byte
-		expectedPrefix tcpip.Subnet
+		expectedPrefix netip.Prefix
 
 		expectedErr error
 	}{
@@ -100,28 +100,22 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			expectedPrefix: IPv6EmptySubnet,
 		},
 		{
-			name:         "Length=2 with Prefix Length in [1, 64] (1)",
-			length:       2,
-			prefixLength: 1,
-			prf:          LowRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 1,
-			}.Subnet(),
+			name:           "Length=2 with Prefix Length in [1, 64] (1)",
+			length:         2,
+			prefixLength:   1,
+			prf:            LowRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/1").Masked(),
 		},
 		{
-			name:         "Length=2 with Prefix Length in [1, 64] (64)",
-			length:       2,
-			prefixLength: 64,
-			prf:          HighRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 64,
-			}.Subnet(),
+			name:           "Length=2 with Prefix Length in [1, 64] (64)",
+			length:         2,
+			prefixLength:   64,
+			prf:            HighRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/64").Masked(),
 		},
 		{
 			name:         "Length=2 with Prefix Length > 64",
@@ -142,52 +136,40 @@ func TestNDPRouteInformationOption(t *testing.T) {
 			expectedPrefix: IPv6EmptySubnet,
 		},
 		{
-			name:         "Length=3 with Prefix Length in [1, 64] (1)",
-			length:       3,
-			prefixLength: 1,
-			prf:          LowRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 1,
-			}.Subnet(),
+			name:           "Length=3 with Prefix Length in [1, 64] (1)",
+			length:         3,
+			prefixLength:   1,
+			prf:            LowRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/1").Masked(),
 		},
 		{
-			name:         "Length=3 with Prefix Length in [1, 64] (64)",
-			length:       3,
-			prefixLength: 64,
-			prf:          HighRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 64,
-			}.Subnet(),
+			name:           "Length=3 with Prefix Length in [1, 64] (64)",
+			length:         3,
+			prefixLength:   64,
+			prf:            HighRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/64").Masked(),
 		},
 		{
-			name:         "Length=3 with Prefix Length in [65, 128] (65)",
-			length:       3,
-			prefixLength: 65,
-			prf:          HighRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 65,
-			}.Subnet(),
+			name:           "Length=3 with Prefix Length in [65, 128] (65)",
+			length:         3,
+			prefixLength:   65,
+			prf:            HighRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/65").Masked(),
 		},
 		{
-			name:         "Length=3 with Prefix Length in [65, 128] (128)",
-			length:       3,
-			prefixLength: 128,
-			prf:          HighRoutePreference,
-			lifetimeS:    1,
-			prefixBytes:  nil,
-			expectedPrefix: tcpip.AddressWithPrefix{
-				Address:   tcpip.AddrFrom16Slice([]byte(strings.Repeat("\x00", IPv6AddressSize))),
-				PrefixLen: 128,
-			}.Subnet(),
+			name:           "Length=3 with Prefix Length in [65, 128] (128)",
+			length:         3,
+			prefixLength:   128,
+			prf:            HighRoutePreference,
+			lifetimeS:      1,
+			prefixBytes:    nil,
+			expectedPrefix: netip.MustParsePrefix("::/128").Masked(),
 		},
 		{
 			name:         "Length=3 with (invalid) Prefix Length > 128",
@@ -289,7 +271,7 @@ func TestNDPNeighborAdvert(t *testing.T) {
 
 	// Test getting the Target Address.
 	na := NDPNeighborAdvert(b)
-	addr := testutil.MustParse6("102:304:506:708:90a:b0c:d0e:f10")
+	addr := netip.MustParseAddr("102:304:506:708:90a:b0c:d0e:f10")
 	if got := na.TargetAddress(); got != addr {
 		t.Errorf("got TargetAddress = %s, want %s", got, addr)
 	}
@@ -310,13 +292,13 @@ func TestNDPNeighborAdvert(t *testing.T) {
 	}
 
 	// Test updating the Target Address.
-	addr2 := testutil.MustParse6("1112:1314:1516:1718:191a:1b1c:1d1e:1f11")
+	addr2 := netip.MustParseAddr("1112:1314:1516:1718:191a:1b1c:1d1e:1f11")
 	na.SetTargetAddress(addr2)
 	if got := na.TargetAddress(); got != addr2 {
 		t.Errorf("got TargetAddress = %s, want %s", got, addr2)
 	}
 	// Make sure the address got updated in the backing buffer.
-	if got := tcpip.AddrFrom16Slice(b[ndpNATargetAddressOffset:][:IPv6AddressSize]); got != addr2 {
+	if got := netip.AddrFrom16([16]byte(b[ndpNATargetAddressOffset:][:IPv6AddressSize])); got != addr2 {
 		t.Errorf("got targetaddress buffer = %s, want %s", got, addr2)
 	}
 
@@ -544,7 +526,7 @@ func TestOpts(t *testing.T) {
 	}
 
 	const validLifetimeSeconds = 16909060
-	address := testutil.MustParse6("90a:b0c:d0e:f10:1112:1314:1516:1718")
+	address := netip.MustParseAddr("90a:b0c:d0e:f10:1112:1314:1516:1718")
 
 	expectedRDNSSBytes := [...]byte{
 		// Type, Length
@@ -725,7 +707,7 @@ func TestOpts(t *testing.T) {
 				}
 				if addrs, err := rdnss.Addresses(); err != nil {
 					t.Errorf("Addresses(): %s", err)
-				} else if diff := cmp.Diff([]tcpip.Address{address}, addrs); diff != "" {
+				} else if diff := cmp.Diff([]netip.Addr{address}, addrs, cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 					t.Errorf("mismatched addresses (-want +got):\n%s", diff)
 				}
 			},
@@ -851,7 +833,7 @@ func TestNDPRecursiveDNSServerOption(t *testing.T) {
 		name     string
 		buf      []byte
 		lifetime time.Duration
-		addrs    []tcpip.Address
+		addrs    []netip.Addr
 	}{
 		{
 			"Valid1Addr",
@@ -861,8 +843,8 @@ func TestNDPRecursiveDNSServerOption(t *testing.T) {
 				0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
 			},
 			0,
-			[]tcpip.Address{
-				tcpip.AddrFrom16Slice([]byte("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")),
+			[]netip.Addr{
+				netip.MustParseAddr("1:203:405:607:809:a0b:c0d:e0f"),
 			},
 		},
 		{
@@ -874,9 +856,9 @@ func TestNDPRecursiveDNSServerOption(t *testing.T) {
 				17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16,
 			},
 			0,
-			[]tcpip.Address{
-				tcpip.AddrFrom16Slice([]byte("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")),
-				tcpip.AddrFrom16Slice([]byte("\x11\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x10")),
+			[]netip.Addr{
+				netip.MustParseAddr("1:203:405:607:809:a0b:c0d:e0f"),
+				netip.MustParseAddr("1101:203:405:607:809:a0b:c0d:e10"),
 			},
 		},
 		{
@@ -889,10 +871,10 @@ func TestNDPRecursiveDNSServerOption(t *testing.T) {
 				17, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 17,
 			},
 			0,
-			[]tcpip.Address{
-				tcpip.AddrFrom16Slice([]byte("\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f")),
-				tcpip.AddrFrom16Slice([]byte("\x11\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x10")),
-				tcpip.AddrFrom16Slice([]byte("\x11\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x11")),
+			[]netip.Addr{
+				netip.MustParseAddr("1:203:405:607:809:a0b:c0d:e0f"),
+				netip.MustParseAddr("1101:203:405:607:809:a0b:c0d:e10"),
+				netip.MustParseAddr("1101:203:405:607:809:a0b:c0d:e11"),
 			},
 		},
 	}
@@ -917,7 +899,7 @@ func TestNDPRecursiveDNSServerOption(t *testing.T) {
 				t.Fatalf("got Type = %d, want = %d", got, ndpRecursiveDNSServerOptionType)
 			}
 
-			comparer := cmp.Comparer(func(addrA, addrB tcpip.Address) bool {
+			comparer := cmp.Comparer(func(addrA, addrB netip.Addr) bool {
 				return addrA == addrB
 			})
 

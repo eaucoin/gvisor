@@ -13,6 +13,8 @@ go_test(
         "restore_test.go",
         "shim_test.go",
     ],
+    # runsc creates namespaces for its sandboxes.
+    privileged = True,
     deps = [
         "//pkg/sentry/state/checkpointfiles",
         "//pkg/sentry/state/checkpointimage",
@@ -22,7 +24,7 @@ go_test(
         "//runsc/specutils",
         "//shim/shimutils",
         "@com_github_containerd_containerd_api//events:go_default_library",
-        "@com_github_containerd_containerd_api//runtime/task/v2:go_default_library",
+        "@com_github_containerd_containerd_api//runtime/task/v3:go_default_library",
         "@com_github_containerd_containerd_api//types/runc/options:go_default_library",
         "@com_github_containerd_containerd_api//types/task:go_default_library",
         "@com_github_containerd_ttrpc//:go_default_library",
@@ -60,7 +62,7 @@ go_test(
         "//runsc/flag",
         "//runsc/specutils",
         "//shim/shimutils",
-        "@com_github_containerd_containerd_api//runtime/task/v2:go_default_library",
+        "@com_github_containerd_containerd_api//runtime/task/v3:go_default_library",
         "@com_github_containerd_typeurl_v2//:go_default_library",
         "@com_github_opencontainers_runtime_spec//specs-go:go_default_library",
         "@org_golang_x_sys//unix:go_default_library",

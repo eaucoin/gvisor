@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net/netip"
 	"os"
 	"runtime"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	"time"
 
 	"github.com/google/go-cmp/cmp"
+	"github.com/google/go-cmp/cmp/cmpopts"
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
 	"gvisor.dev/gvisor/pkg/refs"
@@ -40,7 +42,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/seqnum"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	tcpiptestutil "gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/test/e2e"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp/testing/context"
@@ -175,7 +176,7 @@ func (e *endpointTester) CheckReadError(t *testing.T, want tcpip.Error) {
 	if got != want {
 		t.Fatalf("ep.Read = %s, want %s", got, want)
 	}
-	if diff := cmp.Diff(tcpip.ReadResult{}, res); diff != "" {
+	if diff := cmp.Diff(tcpip.ReadResult{}, res, cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 		t.Errorf("ep.Read: unexpected non-zero result (-want +got):\n%s", diff)
 	}
 }
@@ -192,7 +193,7 @@ func (e *endpointTester) CheckRead(t *testing.T) []byte {
 	if diff := cmp.Diff(tcpip.ReadResult{
 		Count: buf.Len(),
 		Total: buf.Len(),
-	}, res, checker.IgnoreCmpPath("ControlMessages")); diff != "" {
+	}, res, checker.IgnoreCmpPath("ControlMessages"), cmpopts.EquateComparable(netip.Addr{})); diff != "" {
 		t.Errorf("ep.Read: unexpected result (-want +got):\n%s", diff)
 	}
 	return buf.Bytes()
@@ -353,12 +354,7 @@ func TestConnectICMPError(t *testing.T) {
 			runtime.Gosched()
 		}
 	}
-	id := stack.TransportEndpointID{
-		LocalAddress:  context.StackAddr,
-		LocalPort:     context.StackPort,
-		RemoteAddress: context.TestAddr,
-		RemotePort:    context.TestPort,
-	}
+	id := stack.TransportEndpointID{Local: netip.AddrPortFrom(context.StackAddr, context.StackPort), Remote: netip.AddrPortFrom(context.TestAddr, context.TestPort)}
 	waitFor("endpoint registration", func() bool {
 		return c.Stack().FindTransportEndpoint(ipv4.ProtocolNumber, tcp.ProtocolNumber, id, 1) != nil
 	})
@@ -383,11 +379,11 @@ func TestConnectICMPError(t *testing.T) {
 	defer syn.Release()
 	checker.IPv4(t, syn, checker.TCP(checker.TCPFlags(header.TCPFlagSyn)))
 
-	wep := ep.(interface {
-		LastErrorLocked() tcpip.Error
-	})
-
-	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, wep.LastErrorLocked()); d != "" {
+	tcpEP := ep.(*tcp.Endpoint)
+	tcpEP.LockUser()
+	softError := tcpEP.LastErrorLocked()
+	tcpEP.UnlockUser()
+	if d := cmp.Diff(&tcpip.ErrHostUnreachable{}, softError); d != "" {
 		t.Errorf("ep.LastErrorLocked() mismatch (-want +got):\n%s", d)
 	}
 
@@ -489,6 +485,30 @@ func TestCloseWithoutConnect(t *testing.T) {
 
 	if got := c.Stack().Stats().TCP.CurrentConnected.Value(); got != 0 {
 		t.Errorf("got stats.TCP.CurrentConnected.Value() = %d, want = 0", got)
+	}
+}
+
+func BenchmarkWildcardBindClose(b *testing.B) {
+	s := stack.New(stack.Options{
+		NetworkProtocols:   []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+		TransportProtocols: []stack.TransportProtocolFactory{tcp.NewProtocol},
+	})
+	defer func() {
+		s.Close()
+		s.Wait()
+	}()
+	var wq waiter.Queue
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		ep, err := s.NewEndpoint(tcp.ProtocolNumber, ipv6.ProtocolNumber, &wq)
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := ep.Bind(tcpip.FullAddress{Port: 1234}); err != nil {
+			b.Fatal(err)
+		}
+		ep.Close()
 	}
 }
 
@@ -909,6 +929,62 @@ func TestConnectResetAfterClose(t *testing.T) {
 	}
 }
 
+// TestFinAckNotifiesInternalEvent tests that the endpoint notifies
+// waiter.EventInternal when the peer acknowledges its FIN in FIN-WAIT-1.
+func TestFinAckNotifiesInternalEvent(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1 /* epRcvBuf */)
+	ep := c.EP
+	c.EP = nil
+
+	waitEntry, notifyCh := waiter.NewChannelEntry(waiter.EventInternal)
+	c.WQ.EventRegister(&waitEntry)
+	defer c.WQ.EventUnregister(&waitEntry)
+
+	// Close the endpoint and make sure we get a FIN segment.
+	ep.Close()
+	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v,
+		checker.TCP(
+			checker.DstPort(context.TestPort),
+			checker.TCPSeqNum(uint32(c.IRS)+1),
+			checker.TCPAckNum(uint32(iss)),
+			checker.TCPFlags(header.TCPFlagAck|header.TCPFlagFin),
+		),
+	)
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateFinWait1; got != want {
+		t.Fatalf("got State() = %s, want %s", got, want)
+	}
+	select {
+	case <-notifyCh:
+		t.Fatal("got EventInternal before the FIN was acknowledged")
+	default:
+	}
+
+	// Acknowledge the FIN, but don't send our own.
+	c.SendPacket(nil, &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		Flags:   header.TCPFlagAck,
+		SeqNum:  iss,
+		AckNum:  c.IRS.Add(2),
+		RcvWnd:  30000,
+	})
+
+	select {
+	case <-notifyCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for EventInternal after the FIN was acknowledged")
+	}
+	if got, want := tcp.EndpointState(ep.State()), tcp.StateFinWait2; got != want {
+		t.Errorf("got State() = %s, want %s", got, want)
+	}
+}
+
 // TestCurrentConnectedIncrement tests increment of the current
 // established and connected counters.
 func TestCurrentConnectedIncrement(t *testing.T) {
@@ -1180,7 +1256,7 @@ func TestUserSuppliedMSSOnConnect(t *testing.T) {
 	ips := []struct {
 		name        string
 		createEP    func(*context.Context)
-		connectAddr tcpip.Address
+		connectAddr netip.Addr
 		checker     func(*testing.T, *context.Context, uint16, int)
 		maxMSS      uint16
 	}{
@@ -1901,7 +1977,7 @@ func TestListenerReadinessOnEvent(t *testing.T) {
 		}
 		protocolAddr := tcpip.ProtocolAddress{
 			Protocol:          ipv4.ProtocolNumber,
-			AddressWithPrefix: tcpip.Address(context.StackAddr).WithPrefix(),
+			AddressWithPrefix: tcpip.FullPrefix(netip.Addr(context.StackAddr)),
 		}
 		if err := s.AddProtocolAddress(id, protocolAddr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", id, protocolAddr, err)
@@ -2760,21 +2836,15 @@ func TestSmallReceiveBufferReadiness(t *testing.T) {
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: ipv4.ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x7f\x00\x00\x01")),
-			PrefixLen: 32,
-		},
+		Protocol:          ipv4.ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("127.0.0.1/32"),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}) failed: %s", nicID, protocolAddr, err)
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x7f\x00\x00\x00")), tcpip.MaskFrom("\xff\x00\x00\x00"))
-		if err != nil {
-			t.Fatalf("tcpip.NewSubnet failed: %s", err)
-		}
+		subnet := header.IPv4LoopbackSubnet
 		s.SetRouteTable([]tcpip.Route{
 			{
 				Destination: subnet,
@@ -3031,6 +3101,592 @@ func TestSmallSegReceiveWindowAdvertisement(t *testing.T) {
 	}
 }
 
+// TestSmallSegmentsQueuedWhileNotReading tests that a receiver that is not
+// reading queues every segment sent within its advertised window, however
+// small the segments are.
+func TestSmallSegmentsQueuedWhileNotReading(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	// Each segment fits the window, but 3000 of them overflow the receive buffer
+	// if each is charged its full overhead.
+	const (
+		segs   = 3000
+		rcvBuf = 64 << 10
+	)
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, rcvBuf)
+	payload := []byte("+PONG\r\n")
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for i := 0; i < segs; i++ {
+		c.SendPacket(payload, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1),
+			Flags:   header.TCPFlagAck,
+			RcvWnd:  30000,
+		})
+		seq = seq.Add(seqnum.Size(len(payload)))
+		v := c.GetPacket()
+		checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+		v.Release()
+	}
+	if got, err := c.EP.GetSockOptInt(tcpip.ReceiveQueueSizeOption); err != nil || got != segs*len(payload) {
+		t.Fatalf("GetSockOptInt(ReceiveQueueSizeOption) = (%d, %v), want (%d, nil)", got, err, segs*len(payload))
+	}
+}
+
+// sendInWindow sends as much of payload as fits in wnd. It returns the next
+// sequence number and the window advertised in the ACK.
+func sendInWindow(t *testing.T, c *context.Context, payload []byte, seq seqnum.Value, wnd int) (seqnum.Value, int) {
+	t.Helper()
+	n := min(len(payload), wnd)
+	c.SendPacket(payload[:n], &context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: c.Port,
+		SeqNum:  seq,
+		AckNum:  c.IRS.Add(1),
+		Flags:   header.TCPFlagAck,
+		RcvWnd:  30000,
+	})
+	seq = seq.Add(seqnum.Size(n))
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+	return seq, int(header.TCP(header.IPv4(v.AsSlice()).Payload()).WindowSize()) << c.RcvdWindowScale
+}
+
+// TestScaledWindowClosesWhileNotReading tests that a receiver that is not
+// reading closes a window with a large scale before its buffer fills.
+func TestScaledWindowClosesWhileNotReading(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(true)): %s", tcp.ProtocolNumber, moderate, err)
+	}
+	// A 32 MiB limit gives a window scale of 10.
+	opt := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: 32 << 20}
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+	}
+	c.AcceptWithOptionsNoDelay(10, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS})
+
+	payload := generateRandomPayload(t, 1448)
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for wnd := len(payload); wnd != 0; {
+		seq, wnd = sendInWindow(t, c, payload, seq, wnd)
+	}
+}
+
+// TestMinReceiveBufferKeepsScaledWindowOpen tests that a receive buffer shrunk
+// to the minimum after the handshake still advertises a window unit while a
+// segment is queued.
+func TestMinReceiveBufferKeepsScaledWindowOpen(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	moderate := tcpip.TCPModerateReceiveBufferOption(true)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(true)): %s", tcp.ProtocolNumber, moderate, err)
+	}
+	// A 128 MiB limit gives a window scale of 12.
+	opt := tcpip.TCPReceiveBufferSizeRangeOption{Min: tcp.MinBufferSize, Default: tcp.DefaultReceiveBufferSize, Max: 128 << 20}
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+	}
+	c.AcceptWithOptionsNoDelay(12, header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS})
+	c.EP.SocketOptions().SetReceiveBufferSize(tcp.MinBufferSize, true /* notify */)
+
+	payload := generateRandomPayload(t, 1448)
+	start := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	seq, wnd := start, len(payload)
+	for start.Size(seq) < 100<<10 {
+		seq, wnd = sendInWindow(t, c, payload, seq, wnd)
+		if wnd == 0 {
+			t.Fatalf("window closed with one segment queued after %d bytes", start.Size(seq))
+		}
+
+		var buf bytes.Buffer
+		if _, err := c.EP.Read(&buf, tcpip.ReadOptions{}); err != nil {
+			t.Fatalf("Read failed: %s", err)
+		}
+		// A window update may follow the read.
+		for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+			checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+			wnd = int(header.TCP(header.IPv4(v.AsSlice()).Payload()).WindowSize()) << c.RcvdWindowScale
+			v.Release()
+		}
+	}
+}
+
+// TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled verifies that:
+//   - setting an explicit SO_RCVBUF on a listening socket (before or after
+//     Listen()) inherits both that buffer size and disabled receive buffer
+//     auto-tuning on accepted connections,
+//   - a default (auto-tuned) listener grows accepted receive buffers under the
+//     same traffic loop, and
+//   - a default listener created while stack-wide TCPModerateReceiveBufferOption
+//     was off still honors turning the stack option on before connecting.
+func TestAcceptedEndpointInheritsReceiveBufferAutoTuningDisabled(t *testing.T) {
+	const defaultBufSize = 64 << 10 // 64 KiB -> window scale 1.
+	const raisedBufSize = 4 << 20   // 4 MiB -> window scale 7.
+	const maxBufSize = 32 << 20     // 32 MiB -> window scale 10 when auto-tuned.
+
+	type testCase struct {
+		name               string
+		initialModerate    bool
+		connectModerate    bool
+		preListenBufSize   int64
+		postListenBufSize  int64
+		wantInitialBufSize int64
+		wantWndScale       int
+		wantGrow           bool
+	}
+
+	cases := []testCase{
+		{
+			name:               "ExplicitSO_RCVBUF_PreListen",
+			initialModerate:    true,
+			connectModerate:    true,
+			preListenBufSize:   defaultBufSize,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(defaultBufSize),
+			wantGrow:           false,
+		},
+		{
+			name:               "ExplicitSO_RCVBUF_PostListen",
+			initialModerate:    true,
+			connectModerate:    true,
+			postListenBufSize:  raisedBufSize,
+			wantInitialBufSize: raisedBufSize,
+			wantWndScale:       tcp.FindWndScale(raisedBufSize),
+			wantGrow:           false,
+		},
+		{
+			name:               "AutoTunedControl",
+			initialModerate:    true,
+			connectModerate:    true,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(maxBufSize),
+			wantGrow:           true,
+		},
+		{
+			name:               "DefaultListenerHonorsLateModerateOption",
+			initialModerate:    false,
+			connectModerate:    true,
+			wantInitialBufSize: defaultBufSize,
+			wantWndScale:       tcp.FindWndScale(maxBufSize),
+			wantGrow:           true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			clock := faketime.NewManualClock()
+			c := context.NewWithOpts(t, context.Options{
+				EnableV4: true,
+				MTU:      e2e.DefaultMTU,
+				Clock:    clock,
+			})
+			defer c.Cleanup()
+
+			delay := tcpip.TCPDelayedACKEnabled(false)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+			}
+			moderate := tcpip.TCPModerateReceiveBufferOption(tc.initialModerate)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, moderate, tc.initialModerate, err)
+			}
+			opt := tcpip.TCPReceiveBufferSizeRangeOption{
+				Min:     tcp.MinBufferSize,
+				Default: defaultBufSize,
+				Max:     maxBufSize,
+			}
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+				t.Fatalf("SetTransportProtocolOption(%d, &%#v): %s", tcp.ProtocolNumber, opt, err)
+			}
+
+			var listenerWQ waiter.Queue
+			listener, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &listenerWQ)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer listener.Close()
+
+			if tc.preListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.preListenBufSize, true /* notify */)
+			}
+			if err := listener.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := listener.Listen(10); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			if tc.postListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.postListenBufSize, true /* notify */)
+			}
+			if tc.connectModerate != tc.initialModerate {
+				moderate = tcpip.TCPModerateReceiveBufferOption(tc.connectModerate)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+					t.Fatalf("SetTransportProtocolOption(%d, &%T(%t)): %s", tcp.ProtocolNumber, moderate, tc.connectModerate, err)
+				}
+			}
+
+			rep := c.PassiveConnectWithOptions(100, tc.wantWndScale, header.TCPSynOptions{
+				MSS: e2e.DefaultIPv4MSS,
+				TS:  true,
+				WS:  4,
+			}, 0 /* delay */)
+
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			listenerWQ.EventRegister(&we)
+			defer listenerWQ.EventUnregister(&we)
+
+			accepted, _, err := listener.Accept(nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				<-ch
+				accepted, _, err = listener.Accept(nil)
+			}
+			if err != nil {
+				t.Fatalf("Accept failed: %v", err)
+			}
+			defer accepted.Close()
+
+			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != tc.wantInitialBufSize {
+				t.Fatalf("initial accepted receive buffer size = %d, want %d", got, tc.wantInitialBufSize)
+			}
+
+			// Drive multiple full-window rounds across simulated RTTs so
+			// receiver.updateRTT establishes a non-zero RTT and ModerateRecvBuf
+			// can grow the receive buffer when auto-tuning is enabled.
+			// Use a payload that leaves room for the 12-byte TCP timestamp option
+			// inside DefaultMTU.
+			payload := make([]byte, 1024)
+			tsVal := rep.TSVal
+			for round := 0; round < 4; round++ {
+				tsVal++
+				clock.Advance(20 * time.Millisecond)
+				copied := 0
+				for seg := 0; seg < 40; seg++ {
+					rep.SendPacketWithTS(payload, tsVal)
+					ack := rep.VerifyAndReturnACKWithTS(tsVal)
+					ack.Release()
+					var buf bytes.Buffer
+					res, err := accepted.Read(&buf, tcpip.ReadOptions{})
+					if err != nil {
+						t.Fatalf("round %d seg %d: Read failed: %v", round, seg, err)
+					}
+					copied += res.Count
+				}
+				accepted.ModerateRecvBuf(copied)
+				// Drain any window-update ACK emitted when auto-tuning grows the
+				// receive buffer.
+				for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+					v.Release()
+				}
+			}
+
+			got := accepted.SocketOptions().GetReceiveBufferSize()
+			if tc.wantGrow {
+				if got <= tc.wantInitialBufSize {
+					t.Errorf("auto-tuned accepted receive buffer size = %d, want > %d", got, tc.wantInitialBufSize)
+				}
+			} else {
+				if got != tc.wantInitialBufSize {
+					t.Errorf("explicit-SO_RCVBUF accepted receive buffer size grew to %d, want %d", got, tc.wantInitialBufSize)
+				}
+			}
+		})
+	}
+}
+
+// TestSynCookieReceiveWindowTracksListenerBuffer verifies that SYN-cookie
+// SYN-ACKs and their accepted children compute the initial receive window
+// unscaled (scale 0) from the listener's live buffer size, both after a
+// post-Listen() SO_RCVBUF reduction and when a small default buffer is paired
+// with a large auto-tuning ceiling.
+func TestSynCookieReceiveWindowTracksListenerBuffer(t *testing.T) {
+	const smallBufSize = tcp.MinBufferSize // 4 KiB -> 2048-byte unscaled window.
+	const wantSynAckWnd = uint16(smallBufSize / 2)
+
+	cases := []struct {
+		name              string
+		moderate          bool
+		defaultBufSize    int
+		maxBufSize        int
+		postListenBufSize int64
+	}{
+		{
+			name:              "PostListenReductionToMinBuffer",
+			moderate:          false,
+			postListenBufSize: smallBufSize,
+		},
+		{
+			name:           "SmallDefaultWithLargeAutoTuneCeiling",
+			moderate:       true,
+			defaultBufSize: smallBufSize,
+			maxBufSize:     128 << 20, // scale 12 if rounded, which would clamp 2048 to 1 byte.
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := context.New(t, e2e.DefaultMTU)
+			defer c.Cleanup()
+
+			cookies := tcpip.TCPAlwaysUseSynCookies(true)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &cookies); err != nil {
+				t.Fatalf("SetTransportProtocolOption(TCPAlwaysUseSynCookies): %s", err)
+			}
+			delay := tcpip.TCPDelayedACKEnabled(false)
+			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+				t.Fatalf("SetTransportProtocolOption(TCPDelayedACKEnabled): %s", err)
+			}
+			if tc.moderate {
+				moderate := tcpip.TCPModerateReceiveBufferOption(true)
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &moderate); err != nil {
+					t.Fatalf("SetTransportProtocolOption(TCPModerateReceiveBufferOption): %s", err)
+				}
+			}
+			if tc.defaultBufSize > 0 {
+				opt := tcpip.TCPReceiveBufferSizeRangeOption{
+					Min:     tcp.MinBufferSize,
+					Default: tc.defaultBufSize,
+					Max:     tc.maxBufSize,
+				}
+				if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &opt); err != nil {
+					t.Fatalf("SetTransportProtocolOption(TCPReceiveBufferSizeRangeOption): %s", err)
+				}
+			}
+
+			var listenerWQ waiter.Queue
+			listener, err := c.Stack().NewEndpoint(tcp.ProtocolNumber, ipv4.ProtocolNumber, &listenerWQ)
+			if err != nil {
+				t.Fatalf("NewEndpoint failed: %v", err)
+			}
+			defer listener.Close()
+
+			if err := listener.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+				t.Fatalf("Bind failed: %v", err)
+			}
+			if err := listener.Listen(10); err != nil {
+				t.Fatalf("Listen failed: %v", err)
+			}
+			if tc.postListenBufSize > 0 {
+				listener.SocketOptions().SetReceiveBufferSize(tc.postListenBufSize, true /* notify */)
+			}
+
+			iss := seqnum.Value(context.TestInitialSequenceNumber)
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagSyn,
+				SeqNum:  iss,
+				RcvWnd:  30000,
+			})
+
+			synAck := c.GetPacket()
+			defer synAck.Release()
+			checker.IPv4(t, synAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagSyn|header.TCPFlagAck),
+					checker.TCPAckNum(uint32(iss+1)),
+					checker.TCPWindow(wantSynAckWnd),
+				),
+			)
+			if got := c.Stack().Stats().TCP.ListenOverflowSynCookieSent.Value(); got != 1 {
+				t.Fatalf("ListenOverflowSynCookieSent = %d, want 1", got)
+			}
+
+			synAckHdr := header.TCP(header.IPv4(synAck.AsSlice()).Payload())
+			cookieSeq := seqnum.Value(synAckHdr.SequenceNumber())
+
+			we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
+			listenerWQ.EventRegister(&we)
+			defer listenerWQ.EventUnregister(&we)
+
+			c.SendPacket(nil, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss + 1,
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+
+			accepted, _, err := listener.Accept(nil)
+			if _, ok := err.(*tcpip.ErrWouldBlock); ok {
+				<-ch
+				accepted, _, err = listener.Accept(nil)
+			}
+			if err != nil {
+				t.Fatalf("Accept failed: %v", err)
+			}
+			defer accepted.Close()
+
+			if got := accepted.SocketOptions().GetReceiveBufferSize(); got != smallBufSize {
+				t.Fatalf("accepted receive buffer size = %d, want %d", got, smallBufSize)
+			}
+
+			// Send a reordered first flight that fits within the offered
+			// 2048-byte SYN-ACK window (a 256-byte segment at offset 1024
+			// followed by the first 1024 bytes) and confirm the child accepts
+			// and delivers all 1280 bytes.
+			first := bytes.Repeat([]byte{'a'}, 1024)
+			second := bytes.Repeat([]byte{'b'}, 256)
+			c.SendPacket(second, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  (iss + 1).Add(seqnum.Size(len(first))),
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+			dupAck := c.GetPacket()
+			defer dupAck.Release()
+			checker.IPv4(t, dupAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagAck),
+					checker.TCPAckNum(uint32(iss+1)),
+				),
+			)
+
+			c.SendPacket(first, &context.Headers{
+				SrcPort: context.TestPort,
+				DstPort: context.StackPort,
+				Flags:   header.TCPFlagAck,
+				SeqNum:  iss + 1,
+				AckNum:  cookieSeq + 1,
+				RcvWnd:  30000,
+			})
+			cumAck := c.GetPacket()
+			defer cumAck.Release()
+			checker.IPv4(t, cumAck,
+				checker.TCP(
+					checker.SrcPort(context.StackPort),
+					checker.DstPort(context.TestPort),
+					checker.TCPFlags(header.TCPFlagAck),
+					checker.TCPAckNum(uint32((iss+1).Add(seqnum.Size(len(first)+len(second))))),
+				),
+			)
+
+			var got bytes.Buffer
+			for got.Len() < len(first)+len(second) {
+				if _, err := accepted.Read(&got, tcpip.ReadOptions{}); err != nil {
+					t.Fatalf("Read failed after %d bytes: %v", got.Len(), err)
+				}
+			}
+			want := append(append([]byte(nil), first...), second...)
+			if !bytes.Equal(got.Bytes(), want) {
+				t.Fatalf("delivered %d bytes mismatch", got.Len())
+			}
+		})
+	}
+}
+
+// TestReadReopensWindowClosedBySmallSegments tests that a read sends a window
+// update when small segments closed the window while free space stayed large.
+func TestReadReopensWindowClosedBySmallSegments(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	c.AcceptWithOptionsNoDelay(tcp.FindWndScale(tcp.DefaultReceiveBufferSize), header.TCPSynOptions{MSS: e2e.DefaultIPv4MSS})
+
+	payload := generateRandomPayload(t, 96)
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	for wnd := len(payload); wnd != 0; {
+		seq, wnd = sendInWindow(t, c, payload, seq, wnd)
+	}
+
+	var buf bytes.Buffer
+	if _, err := c.EP.Read(&buf, tcpip.ReadOptions{}); err != nil {
+		t.Fatalf("Read failed: %s", err)
+	}
+	v := c.GetPacket()
+	defer v.Release()
+	checker.IPv4(t, v, checker.TCP(
+		checker.TCPAckNum(uint32(seq)),
+		checker.TCPWindowGreaterThanEq(1),
+	))
+}
+
+// TestCoalesceSkipsSegmentBeingRead tests that a reader that consumes small
+// segments as they arrive, but always leaves part of one unread, keeps the
+// receive window open.
+func TestCoalesceSkipsSegmentBeingRead(t *testing.T) {
+	c := context.New(t, e2e.DefaultMTU)
+	defer c.Cleanup()
+
+	delay := tcpip.TCPDelayedACKEnabled(false)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &delay); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%d, &%T(false)): %s", tcp.ProtocolNumber, delay, err)
+	}
+	c.CreateConnected(context.TestInitialSequenceNumber, 30000, 32<<10)
+	payload := []byte("+PONG\r\n")
+	seq := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
+	// send sends payload and returns the window advertised in the ACK for it.
+	send := func() uint16 {
+		c.SendPacket(payload, &context.Headers{
+			SrcPort: context.TestPort,
+			DstPort: c.Port,
+			SeqNum:  seq,
+			AckNum:  c.IRS.Add(1),
+			Flags:   header.TCPFlagAck,
+			RcvWnd:  30000,
+		})
+		seq = seq.Add(seqnum.Size(len(payload)))
+		v := c.GetPacket()
+		defer v.Release()
+		checker.IPv4(t, v, checker.TCP(checker.TCPAckNum(uint32(seq))))
+		return header.TCP(header.IPv4(v.AsSlice()).Payload()).WindowSize()
+	}
+	read := func(n int) {
+		var buf bytes.Buffer
+		if _, err := c.EP.Read(&tcpip.LimitedWriter{W: &buf, N: int64(n)}, tcpip.ReadOptions{}); err != nil {
+			t.Fatalf("Read: %s", err)
+		}
+		if buf.Len() != n {
+			t.Fatalf("Read returned %d bytes, want %d", buf.Len(), n)
+		}
+		// Discard any window update the read triggered.
+		for v := c.GetPacketNonBlocking(); v != nil; v = c.GetPacketNonBlocking() {
+			v.Release()
+		}
+	}
+
+	initial := send()
+	read(len(payload) - 1)
+	for i := 0; i < 6000; i++ {
+		if wnd := send(); wnd < initial/2 {
+			t.Fatalf("after %d segments, window = %d, want >= %d", i+1, wnd, initial/2)
+		}
+		read(len(payload))
+	}
+}
+
 func TestNoWindowShrinking(t *testing.T) {
 	c := context.New(t, e2e.DefaultMTU)
 	defer c.Cleanup()
@@ -3209,20 +3865,38 @@ func TestSimpleSend(t *testing.T) {
 }
 
 func TestZeroWindowSend(t *testing.T) {
-	c := context.New(t, e2e.DefaultMTU)
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
 	defer c.Cleanup()
 
 	c.CreateConnected(context.TestInitialSequenceNumber, 0 /* rcvWnd */, -1 /* epRcvBuf */)
 
 	data := []byte{1, 2, 3}
-	var r bytes.Reader
-	r.Reset(data)
-	if _, err := c.EP.Write(&r, tcpip.WriteOptions{}); err != nil {
-		t.Fatalf("Write failed: %s", err)
+	write := func(p []byte) {
+		t.Helper()
+		if _, err := c.EP.Write(bytes.NewReader(p), tcpip.WriteOptions{}); err != nil {
+			t.Fatalf("Write failed: %s", err)
+		}
 	}
+	var info tcpip.TCPInfoOption
+	if err := c.EP.GetSockOpt(&info); err != nil {
+		t.Fatalf("GetSockOpt(TCPInfoOption): %s", err)
+	}
+	write(data[:1])
+	clock.Advance(info.RTO / 2)
+	write(data[1:])
 
-	// Check if we got a zero-window probe.
-	b := c.GetPacket()
+	// The second write must not move the first probe's deadline.
+	clock.Advance(info.RTO - info.RTO/2 - time.Nanosecond)
+	if b := c.GetPacketNonBlocking(); b != nil {
+		b.Release()
+		t.Fatal("zero-window probe before the original deadline")
+	}
+	clock.Advance(time.Nanosecond)
+	b := c.GetPacketNonBlocking()
+	if b == nil {
+		t.Fatal("no zero-window probe at the original deadline")
+	}
 	defer b.Release()
 	iss := seqnum.Value(context.TestInitialSequenceNumber).Add(1)
 	checker.IPv4(t, b,
@@ -3527,28 +4201,28 @@ func TestZeroScaledWindowReceive(t *testing.T) {
 		return int(header.TCP(header.IPv4(pkt.AsSlice()).Payload()).WindowSize()) << ws
 	}
 
-	// Leave one window unit unconsumed. Every ACK must still cover the
-	// bytes the peer was entitled to send under the previous advertisement.
+	// Leave one window unit unconsumed. Rounding the window down may retract
+	// its right edge by less than one unit.
 	const unit = 1 << ws
 	remain := send(segmentSize)
 	for remain > unit {
 		n := min(segmentSize, remain-unit)
 		next := send(n)
-		if left := remain - n; next < left {
-			t.Fatalf("window after sending %d bytes = %d, want at least %d", n, next, left)
+		if left := remain - n; next <= left-unit {
+			t.Fatalf("window after sending %d bytes = %d, want more than %d", n, next, left-unit)
 		}
 		remain = next
 	}
 	if got, want := remain, unit; got != want {
 		t.Fatalf("remaining window = %d, want %d", got, want)
 	}
-	// A one-byte ACK advances RCV.NXT by less than one window unit.
-	remain = send(1)
-	if remain < unit-1 {
-		t.Fatalf("window after sending one byte = %d, want at least %d", remain, unit-1)
+	// A one-byte segment rounds the window down to zero. The rest of the
+	// unit offered by the previous ACK must still be accepted.
+	if got := send(1); got != 0 {
+		t.Fatalf("window after sending one byte = %d, want 0", got)
 	}
-	for remain != 0 {
-		remain = send(min(segmentSize, remain))
+	if got := send(unit - 1); got != 0 {
+		t.Fatalf("window after filling the previous window = %d, want 0", got)
 	}
 
 	read := func(size int64) {
@@ -4222,7 +4896,7 @@ func TestDefaultTTL(t *testing.T) {
 	for _, test := range []struct {
 		name     string
 		protoNum tcpip.NetworkProtocolNumber
-		addr     tcpip.Address
+		addr     netip.Addr
 	}{
 		{"ipv4", ipv4.ProtocolNumber, context.TestAddr},
 		{"ipv6", ipv6.ProtocolNumber, context.TestV6Addr},
@@ -4284,7 +4958,7 @@ func TestSetTTL(t *testing.T) {
 	for _, test := range []struct {
 		name          string
 		protoNum      tcpip.NetworkProtocolNumber
-		addr          tcpip.Address
+		addr          netip.Addr
 		relevantOpt   tcpip.SockOptInt
 		irrelevantOpt tcpip.SockOptInt
 	}{
@@ -5832,104 +6506,98 @@ func TestReusePort(t *testing.T) {
 	}
 }
 
+// timeWaitReuseContext leaves the sole ephemeral port in TIME_WAIT, past the
+// reuse delay. It returns an ACK from the peer on the old connection.
+func timeWaitReuseContext(t *testing.T, port uint16, timestamps bool) (*context.Context, context.Headers) {
+	t.Helper()
+	clock := faketime.NewManualClock()
+	c := context.NewWithOpts(t, context.Options{EnableV4: true, MTU: e2e.DefaultMTU, Clock: clock})
+	t.Cleanup(c.Cleanup)
+
+	twReuse := tcpip.TCPTimeWaitReuseOption(tcpip.TCPTimeWaitReuseGlobal)
+	if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &twReuse); err != nil {
+		t.Fatalf("SetTransportProtocolOption(%v): %s", twReuse, err)
+	}
+	if err := c.Stack().SetPortRange(port, port); err != nil {
+		t.Fatalf("SetPortRange(%d, %d): %s", port, port, err)
+	}
+	// A zero TSVal is valid; reuse depends on whether the option was present.
+	peer := c.CreateConnectedWithOptionsNoDelay(header.TCPSynOptions{TS: timestamps, WS: -1})
+	c.EP.Close()
+
+	fin := c.GetPacket()
+	defer fin.Release()
+	checker.IPv4(t, fin, checker.TCP(
+		checker.SrcPort(port),
+		checker.DstPort(context.TestPort),
+		checker.TCPSeqNum(uint32(peer.AckNum)),
+		checker.TCPAckNum(uint32(peer.NextSeqNum)),
+		checker.TCPFlags(header.TCPFlagFin|header.TCPFlagAck)))
+	h := context.Headers{
+		SrcPort: context.TestPort,
+		DstPort: port,
+		Flags:   header.TCPFlagFin | header.TCPFlagAck,
+		SeqNum:  peer.NextSeqNum,
+		AckNum:  peer.AckNum + 1,
+	}
+	if timestamps {
+		opts := header.TCP(header.IPv4(fin.AsSlice()).Payload()).ParsedOptions()
+		ts := [12]byte{header.TCPOptionNOP, header.TCPOptionNOP}
+		header.EncodeTSOption(0, opts.TSVal, ts[2:])
+		h.TCPOpts = ts[:]
+	}
+	c.SendPacket(nil, &h)
+	ack := c.GetPacket()
+	defer ack.Release()
+	checker.IPv4(t, ack, checker.TCP(checker.TCPFlags(header.TCPFlagAck), checker.TCPAckNum(uint32(h.SeqNum+1))))
+	// The receiver sends the final ACK before it enters TIME_WAIT.
+	c.Stack().Pause()
+	c.Stack().Resume()
+	if got := tcp.EndpointState(c.EP.State()); got != tcp.StateTimeWait {
+		t.Fatalf("state after FIN = %s, want TIME_WAIT", got)
+	}
+	clock.Advance(time.Second)
+	h.Flags = header.TCPFlagAck
+	return c, h
+}
+
+func TestTimeWaitReuseWithoutTimestamps(t *testing.T) {
+	c, _ := timeWaitReuseContext(t, 40000, false /* timestamps */)
+	c.Create(-1)
+	err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+	if _, ok := err.(*tcpip.ErrNoPortAvailable); !ok {
+		t.Fatalf("Connect = %v, want ErrNoPortAvailable", err)
+	}
+}
+
 func TestTimeWaitAssassination(t *testing.T) {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	// We need to run this test lots of times because it triggers a very rare race
-	// condition in segment processing.
-	initalTestPort := 1024
-	testRuns := 25
-	for port := initalTestPort; port < initalTestPort+testRuns; port++ {
-		wg.Add(1)
-		go func(port uint16) {
-			defer wg.Done()
-			c := context.New(t, e2e.DefaultMTU)
-			defer c.Cleanup()
+	// Repeat the race between Connect and late ACKs. Run the rounds in
+	// sequence because Context.Cleanup aborts dangling endpoints in all stacks.
+	for port := uint16(1024); port < 1024+25; port++ {
+		t.Run(fmt.Sprint(port), func(t *testing.T) {
+			c, ack := timeWaitReuseContext(t, port, true /* timestamps */)
+			old := c.EP
+			c.Create(-1)
 
-			twReuse := tcpip.TCPTimeWaitReuseOption(tcpip.TCPTimeWaitReuseGlobal)
-			if err := c.Stack().SetTransportProtocolOption(tcp.ProtocolNumber, &twReuse); err != nil {
-				t.Errorf("s.TransportProtocolOption(%v, %v) = %v", tcp.ProtocolNumber, &twReuse, err)
-			}
-
-			if err := c.Stack().SetPortRange(port, port); err != nil {
-				t.Errorf("got s.SetPortRange(%d, %d) = %s, want = nil", port, port, err)
-			}
-
-			iss := seqnum.Value(context.TestInitialSequenceNumber)
-			c.CreateConnected(context.TestInitialSequenceNumber, 30000, -1)
-			c.EP.Close()
-
-			v := c.GetPacket()
-			defer v.Release()
-			checker.IPv4(t, v, checker.TCP(
-				checker.SrcPort(port),
-				checker.DstPort(context.TestPort),
-				checker.TCPSeqNum(uint32(c.IRS+1)),
-				checker.TCPAckNum(uint32(iss)+1),
-				checker.TCPFlags(header.TCPFlagFin|header.TCPFlagAck)))
-
-			finHeaders := &context.Headers{
-				SrcPort: context.TestPort,
-				DstPort: port,
-				Flags:   header.TCPFlagAck | header.TCPFlagFin,
-				SeqNum:  iss + 1,
-				AckNum:  c.IRS + 2,
-			}
-
-			c.SendPacket(nil, finHeaders)
-
-			// c.EP is in TIME_WAIT. We must allow for a second to pass before the
-			// new endpoint is allowed to take over the old endpoint's binding.
-			time.Sleep(time.Second)
-
-			seq := iss + 1
-			ack := c.IRS + 2
-
+			// If the new endpoint does not properly transition to connecting
+			// before taking over the port, a late ACK can panic the processor.
 			var wg sync.WaitGroup
-			defer wg.Wait()
-
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				// The new endpoint will take over the binding.
-				c.Create(-1)
-				timeout := time.After(5 * time.Second)
-			connect:
-				for {
-					select {
-					case <-timeout:
-						break connect
-					default:
-						err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
-						// It can take some extra time for the port to be available.
-						if _, ok := err.(*tcpip.ErrNoPortAvailable); ok {
-							continue connect
-						}
-						if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
-							t.Errorf("Unexpected return value from Connect: %v", err)
-						}
-						break connect
-					}
-				}
-			}()
-
-			// If the new endpoint does not properly transition to connecting before
-			// taking over the port reservation, sending acks will cause the processor
-			// to panic 1-5% of the time.
 			for i := 0; i < 5; i++ {
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					c.SendPacket(nil, &context.Headers{
-						SrcPort: context.TestPort,
-						DstPort: port,
-						Flags:   header.TCPFlagAck,
-						SeqNum:  seq,
-						AckNum:  ack,
-					})
+					c.SendPacket(nil, &ack)
 				}()
 			}
-		}(uint16(port))
+			defer wg.Wait()
+			err := c.EP.Connect(tcpip.FullAddress{Addr: context.TestAddr, Port: context.TestPort})
+			if _, ok := err.(*tcpip.ErrConnectStarted); !ok {
+				t.Fatalf("Connect = %v, want ErrConnectStarted", err)
+			}
+			if got := tcp.EndpointState(old.State()); got != tcp.StateClose {
+				t.Errorf("old state after port takeover = %s, want CLOSED", got)
+			}
+		})
 	}
 }
 
@@ -5970,6 +6638,14 @@ func TestDefaultBufferSizes(t *testing.T) {
 
 	checkSendBufferSize(t, ep, tcp.DefaultSendBufferSize)
 	checkRecvBufferSize(t, ep, tcp.DefaultReceiveBufferSize)
+
+	var rs tcpip.TCPReceiveBufferSizeRangeOption
+	if err := s.TransportProtocolOption(tcp.ProtocolNumber, &rs); err != nil {
+		t.Fatalf("TransportProtocolOption(%d, &%T): %s", tcp.ProtocolNumber, rs, err)
+	}
+	if got, want := rs.Max, 32<<20; got != want {
+		t.Errorf("got default receive buffer max = %d, want = %d", got, want)
+	}
 
 	// Change the default send buffer size.
 	{
@@ -6083,7 +6759,7 @@ func makeStack() (*stack.Stack, tcpip.Error) {
 
 	for _, ct := range []struct {
 		number         tcpip.NetworkProtocolNumber
-		addrWithPrefix tcpip.AddressWithPrefix
+		addrWithPrefix netip.Prefix
 	}{
 		{ipv4.ProtocolNumber, context.StackAddrWithPrefix},
 		{ipv6.ProtocolNumber, context.StackV6AddrWithPrefix},
@@ -6186,16 +6862,16 @@ func TestConnectAvoidsBoundPorts(t *testing.T) {
 		panic("unreachable")
 	}
 
-	address := func(t *testing.T, addressType string, isAny bool) tcpip.Address {
+	address := func(t *testing.T, addressType string, isAny bool) netip.Addr {
 		switch addressType {
 		case "v4":
 			if isAny {
-				return tcpip.Address{}
+				return netip.Addr{}
 			}
 			return context.StackAddr
 		case "v6":
 			if isAny {
-				return tcpip.Address{}
+				return netip.Addr{}
 			}
 			return context.StackV6Addr
 		case "mapped":
@@ -6356,13 +7032,19 @@ func TestPathMTUDiscovery(t *testing.T) {
 			} else {
 				defer p.Release()
 			}
+			// The first packet precedes more buffered data, including when
+			// retransmission splits it to fit the smaller MTU.
+			mask := ^header.TCPFlagPsh
+			if i == 0 {
+				mask |= header.TCPFlagPsh
+			}
 			checker.IPv4(t, p,
 				checker.PayloadLen(size+header.TCPMinimumSize),
 				checker.TCP(
 					checker.DstPort(context.TestPort),
 					checker.TCPSeqNum(seqNum),
 					checker.TCPAckNum(uint32(iss)),
-					checker.TCPFlagsMatch(header.TCPFlagAck, ^header.TCPFlagPsh),
+					checker.TCPFlagsMatch(header.TCPFlagAck, mask),
 				),
 			)
 			seqNum += uint32(size)
@@ -6395,16 +7077,16 @@ func TestTCPEndpointProbe(t *testing.T) {
 		//
 		// We don't do an extensive validation of every field but a
 		// basic sanity test.
-		if got, want := state.ID.LocalAddress, tcpip.Address(context.StackAddr); got != want {
+		if got, want := state.ID.Local.Addr(), netip.Addr(context.StackAddr); got != want {
 			t.Fatalf("got LocalAddress: %q, want: %q", got, want)
 		}
-		if got, want := state.ID.LocalPort, port; got != want {
+		if got, want := state.ID.Local.Port(), port; got != want {
 			t.Fatalf("got LocalPort: %d, want: %d", got, want)
 		}
-		if got, want := state.ID.RemoteAddress, tcpip.Address(context.TestAddr); got != want {
+		if got, want := state.ID.Remote.Addr(), netip.Addr(context.TestAddr); got != want {
 			t.Fatalf("got RemoteAddress: %q, want: %q", got, want)
 		}
-		if got, want := state.ID.RemotePort, uint16(context.TestPort); got != want {
+		if got, want := state.ID.Remote.Port(), uint16(context.TestPort); got != want {
 			t.Fatalf("got RemotePort: %d, want: %d", got, want)
 		}
 
@@ -6948,15 +7630,15 @@ func TestListenBacklogFull(t *testing.T) {
 // TestListenNoAcceptMulticastBroadcastV4 makes sure that TCP segments with a
 // non unicast IPv4 address are not accepted.
 func TestListenNoAcceptNonUnicastV4(t *testing.T) {
-	multicastAddr := tcpiptestutil.MustParse4("224.0.1.2")
-	otherMulticastAddr := tcpiptestutil.MustParse4("224.0.1.3")
-	subnet := context.StackAddrWithPrefix.Subnet()
-	subnetBroadcastAddr := subnet.Broadcast()
+	multicastAddr := netip.AddrFrom4([4]byte{224, 0, 1, 2})
+	otherMulticastAddr := netip.AddrFrom4([4]byte{224, 0, 1, 3})
+	subnet := context.StackAddrWithPrefix.Masked()
+	subnetBroadcastAddr := header.IPv4SubnetBroadcast(subnet)
 
 	tests := []struct {
 		name    string
-		srcAddr tcpip.Address
-		dstAddr tcpip.Address
+		srcAddr netip.Addr
+		dstAddr netip.Addr
 	}{
 		{
 			name:    "SourceUnspecified",
@@ -7062,13 +7744,13 @@ func TestListenNoAcceptNonUnicastV4(t *testing.T) {
 // TestListenNoAcceptMulticastBroadcastV6 makes sure that TCP segments with a
 // non unicast IPv6 address are not accepted.
 func TestListenNoAcceptNonUnicastV6(t *testing.T) {
-	multicastAddr := tcpiptestutil.MustParse6("ff0e::101")
-	otherMulticastAddr := tcpiptestutil.MustParse6("ff0e::102")
+	multicastAddr := netip.MustParseAddr("ff0e::101")
+	otherMulticastAddr := netip.MustParseAddr("ff0e::102")
 
 	tests := []struct {
 		name    string
-		srcAddr tcpip.Address
-		dstAddr tcpip.Address
+		srcAddr netip.Addr
+		dstAddr netip.Addr
 	}{
 		{
 			"SourceUnspecified",
@@ -7207,11 +7889,13 @@ func TestListenSynRcvdQueueFull(t *testing.T) {
 	}
 	checker.IPv4(t, b, checker.TCP(tcpCheckers...))
 
-	// Now complete the previous connection, listening for its delivery first, as it
-	// may be delivered at once.
+	// Register for the accept notification before completing the
+	// handshake, so that the notification can't be missed.
 	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
 	c.WQ.EventRegister(&we)
 	defer c.WQ.EventUnregister(&we)
+
+	// Now complete the previous connection.
 	// Send ACK.
 	c.SendPacket(nil, &context.Headers{
 		SrcPort: context.TestPort,
@@ -7864,11 +8548,19 @@ func TestReceiveBufferAutoTuningApplicationLimited(t *testing.T) {
 		}
 	}
 
-	// Verify that we receive a non-zero window update ACK. When running
-	// under thread sanitizer this test can end up sending more than 1
-	// ack, 1 for the non-zero window
+	// Verify that we receive a non-zero window update ACK. ACKs for segments
+	// sent past the zero window may arrive before it.
 	p := c.GetPacket()
 	defer p.Release()
+	for {
+		time.Sleep(1 * time.Millisecond)
+		pkt := c.GetPacketNonBlocking()
+		if pkt == nil {
+			break
+		}
+		defer pkt.Release()
+		p = pkt
+	}
 	checker.IPv4(t, p, checker.TCP(
 		checker.TCPAckNum(wantAckNum),
 		func(t *testing.T, h header.Transport) {
@@ -7955,7 +8647,8 @@ func TestReceiveBufferAutoTuning(t *testing.T) {
 		// Stop the worker goroutine.
 		worker.StopWork()
 		start := offset
-		end := offset + payloadSize
+		// Send whole segments that fit in the advertised window.
+		end := offset + min(payloadSize, curRcvWnd/mss*mss)
 		totalSent := 0
 		packetsSent := 0
 		for ; start < end; start += mss {
@@ -9744,11 +10437,13 @@ func TestTimestampSynCookies(t *testing.T) {
 		AckNum:  c.IRS + 1,
 		TCPOpts: tcpOpts[:],
 	})
-	c.EP, _, err = ep.Accept(nil)
-	// Try to accept the connection.
+	// Register before trying to accept, so that a connection that becomes
+	// ready after the attempt still wakes the wait below.
 	we, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
 	wq.EventRegister(&we)
 	defer wq.EventUnregister(&we)
+	// Try to accept the connection.
+	c.EP, _, err = ep.Accept(nil)
 	if cmp.Equal(&tcpip.ErrWouldBlock{}, err) {
 		// Wait for connection to be established.
 		select {

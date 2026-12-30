@@ -15,8 +15,6 @@ _templates:
       <<: *retry_settings
   source_test: &source_test
     if: build.env("STAGED_BINARIES") == null
-  source_test_presubmit: &source_test_presubmit
-    if: build.env("STAGED_BINARIES") == null && build.branch != "master"
   docker: &docker
     env:
       BUILDKITE_PIPELINE_INSTALL_RUNTIME: true
@@ -26,66 +24,31 @@ env:
 
 priority: ${PRIORITY:-0}
 
-agents:
-  queue: "untrusted"
-
 steps:
-  # Run smoke tests before the other tests.
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     label: ":fire: Smoke tests (AMD64)"
+    timeout_in_minutes: 25
     command: make smoke-tests
-  - <<: *common
+  - retry: *retry_settings
     <<: *source_test
     env:
       GLIBC_TUNABLES: glibc.pthread.rseq=0
     label: ":fire: Smoke race tests"
+    timeout_in_minutes: 40
     command: make smoke-race-tests
-
-  # Run the remaining tests only if the smoke tests pass, so that a change
-  # that does not build or start does not use the other agents (presubmits
-  # only).
-  - wait: ~
-    if: build.branch != "master"
-
-  # Build runsc and pkg (presubmits only).
-  - <<: *common
-    <<: *source_test_presubmit
-    label: ":world_map: Build runsc and pkg (AMD64)"
-    commands:
-      - "make build TARGETS=//pkg/..."
-      - "make build OPTIONS='--build_tag_filters=-network_plugins' TARGETS='//runsc/...'"
-
-  - <<: *common
-    <<: *source_test
-    label: ":broom: Lint"
-    command: make lint
   - <<: *common
     <<: *source_test
     label: ":soap: Lint (C++)"
     command: make lint-cc
-  - <<: *common
-    <<: *source_test
-    label: ":scroll: Governance file sync check"
-    command: make governance-check
-  - <<: *common
-    <<: *source_test
-    label: ":building_construction: Gazelle BUILD file check"
-    command: make gazelle-check
-  - <<: *common
-    <<: *source_test
-    label: ":scales: Dependency license check"
-    command: make license-check
 
   # Basic unit tests.
-  - <<: *common
-    <<: *source_test
+  - <<: [*common, *source_test]
     label: ":golang: Nogo tests"
     command: make nogo-tests
-  - <<: *common
-    <<: *source_test
+  - <<: [*common, *source_test]
     label: ":test_tube: Unit tests (cgroupv2)"
-    command: make unit-tests
+    command: make unit-tests BAZEL_OPTIONS+=--build_tests_only
   - <<: *common
     <<: *docker
     # This variant is not really a source test, but we annotate it as such to

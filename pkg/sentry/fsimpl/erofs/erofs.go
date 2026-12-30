@@ -20,6 +20,8 @@
 //	  dentry.dirMu
 //	    inode.dirMu
 //	    inodeBucket.mu
+//	      *** "memmap.Mappable locks taken by Translate" below this point
+//	      inode.inlineTailMu
 //	    filesystem.cacheMu
 package erofs
 
@@ -153,7 +155,8 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 		f.Close()
 		return nil, nil, err
 	}
-	cu.Add(func() { image.Close() })
+	imageCu := cleanup.Make(func() { image.Close() })
+	defer imageCu.Clean()
 
 	iopts, ok := opts.InternalData.(InternalFilesystemOptions)
 	if opts.InternalData != nil && !ok {
@@ -189,6 +192,7 @@ func (fstype FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	fs.vfsfs.Init(vfsObj, &fstype, fs)
 	cu.Add(func() { fs.vfsfs.DecRef(ctx) })
+	imageCu.Release()
 
 	fs.zeroPage, err = fs.memoryFile.Allocate(uint64(hostarch.PageSize), pgalloc.AllocOpts{Kind: usage.PageCache, MemCgID: pgalloc.MemoryCgroupIDFromContext(ctx)})
 	if err != nil {
@@ -266,7 +270,7 @@ func (fs *filesystem) statFS() linux.Statfs {
 		NameLength:   erofs.MaxNameLen,
 		BlockSize:    blockSize,
 		FragmentSize: blockSize,
-		Blocks:       uint64(fs.image.Blocks()),
+		Blocks:       fs.image.TotalBlocks(),
 	}
 }
 
@@ -358,11 +362,23 @@ type inode struct {
 	// +checklocks:mapsMu
 	mappings memmap.MappingSet
 
+	// inlineTailMu protects inlineTail.
+	inlineTailMu sync.Mutex `state:"nosave"`
+
+	// inlineTail is the range of fs.memoryFile that holds a copy of the
+	// file's tail-packed inline data, or an empty range until the tail is
+	// first mapped. Translations of other file data are into fs.mf.
+	// +checklocks:inlineTailMu
+	inlineTail memmap.FileRange
+
 	// locks supports POSIX and BSD style locks.
 	locks vfs.FileLocks
 
 	// Inotify watches for this inode.
 	watches vfs.Watches
+
+	// landlock holds the Landlock object of this inode.
+	landlock vfs.LandlockFileSlot
 }
 
 // getInode returns the inode identified by nid. A reference on inode is also
@@ -402,6 +418,11 @@ func (i *inode) DecRef(ctx context.Context) {
 	defer ib.mu.Unlock()
 	i.inodeRefs.DecRef(func() {
 		ib.removeInodeLocked(nid) // +checklocksforce: ib.mu is locked above.
+		i.inlineTailMu.Lock()
+		if i.inlineTail.Length() != 0 {
+			i.fs.memoryFile.DecRef(i.inlineTail)
+		}
+		i.inlineTailMu.Unlock()
 	})
 }
 
@@ -761,6 +782,11 @@ func (d *dentry) Watches() *vfs.Watches {
 	return &d.inode.watches
 }
 
+// LandlockSlot implements vfs.DentryImpl.LandlockSlot.
+func (d *dentry) LandlockSlot() vfs.LandlockSlot {
+	return &d.inode.landlock
+}
+
 // OnZeroWatches implements vfs.DentryImpl.OnZeroWatches.
 func (d *dentry) OnZeroWatches(ctx context.Context) {
 	// If no watches are left on this dentry, try caching it.
@@ -779,12 +805,15 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		// ELOOP, also per may_open().
 		return nil, linuxerr.EACCES
 	}
+	if d.inode.fileType() == linux.S_IFREG && ats.MayWrite() {
+		return nil, linuxerr.EROFS
+	}
+	if err := rp.CheckOpenExistingFile(ctx, &d.vfsd, linux.FileMode(d.inode.fileType()), false /* copiesUpForWrite */, opts); err != nil {
+		return nil, err
+	}
 
 	switch d.inode.fileType() {
 	case linux.S_IFREG:
-		if ats&vfs.MayWrite != 0 {
-			return nil, linuxerr.EROFS
-		}
 		var fd regularFileFD
 		fd.LockFD.Init(&d.inode.locks)
 		if err := fd.vfsfd.Init(&fd, opts.Flags, rp.Credentials(), rp.Mount(), &d.vfsd, &vfs.FileDescriptionOptions{AllowDirectIO: true}); err != nil {
@@ -793,14 +822,6 @@ func (d *dentry) open(ctx context.Context, rp *vfs.ResolvingPath, opts *vfs.Open
 		return &fd.vfsfd, nil
 
 	case linux.S_IFDIR:
-		// Can't open directories with O_CREAT.
-		if opts.Flags&linux.O_CREAT != 0 {
-			return nil, linuxerr.EISDIR
-		}
-		// Can't open directories writably.
-		if ats&vfs.MayWrite != 0 {
-			return nil, linuxerr.EISDIR
-		}
 		if opts.Flags&linux.O_DIRECT != 0 {
 			return nil, linuxerr.EINVAL
 		}

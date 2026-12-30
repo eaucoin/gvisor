@@ -144,6 +144,15 @@ type DentryImpl interface {
 	// a filesystem operation that holds filesystem locks, so OnZeroWatches
 	// must not acquire those locks.
 	OnZeroWatches(ctx context.Context)
+
+	// LandlockSlot returns the slot that locates the Landlock object of the
+	// file corresponding to the Dentry, or nil if Landlock rules cannot name
+	// the file. Dentries that represent the same file to Landlock rules return
+	// slots that locate the same object.
+	//
+	// The caller does not need to hold a reference on the dentry.
+	// LandlockSlot must not acquire locks.
+	LandlockSlot() LandlockSlot
 }
 
 // IncRef increments d's reference count.
@@ -212,11 +221,15 @@ func (d *Dentry) OnZeroWatches(ctx context.Context) {
 // PrepareDeleteDentry must be called before attempting to delete the file
 // represented by d. If PrepareDeleteDentry succeeds, the caller must call
 // AbortDeleteDentry or CommitDeleteDentry depending on the deletion's outcome.
+//
+// mntns is the caller's mount namespace. It is nil if the caller has none, in
+// which case no mount point blocks the deletion.
+//
 // +checklocksacquire:d.mu
 func (vfs *VirtualFilesystem) PrepareDeleteDentry(mntns *MountNamespace, d *Dentry) error {
 	vfs.lockMounts()
 	defer vfs.unlockMounts(context.Background())
-	if mntns.mountpoints[d] != 0 {
+	if mntns != nil && mntns.mountpoints[d] != 0 {
 		return linuxerr.EBUSY // +checklocksforce: inconsistent return.
 	}
 	d.mu.Lock()

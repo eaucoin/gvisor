@@ -105,6 +105,10 @@ type Config struct {
 	// DO NOT call it directly, use GetOverlay2() instead.
 	Overlay2 Overlay2 `flag:"overlay2"`
 
+	// TarTimestampResolution is the resolution of modification times in tar
+	// archives of overlay upper layers and filesystem checkpoints.
+	TarTimestampResolution TarTimestampResolution `flag:"tar-timestamp-resolution"`
+
 	// FSGoferHostUDS is deprecated: use host-uds=all.
 	FSGoferHostUDS bool `flag:"fsgofer-host-uds"`
 
@@ -158,6 +162,9 @@ type Config struct {
 	// GVisorGRO enables gVisor's generic receive offload.
 	GVisorGRO bool `flag:"gvisor-gro"`
 
+	// TCPDelayedACK controls whether netstack TCP delays ACKs.
+	TCPDelayedACK TCPDelayedACK `flag:"tcp-delayed-ack"`
+
 	// TXChecksumOffload indicates that TX Checksum Offload is enabled.
 	TXChecksumOffload bool `flag:"tx-checksum-offload"`
 
@@ -180,10 +187,23 @@ type Config struct {
 	// PCAP is a file to which network packets should be logged in PCAP format.
 	PCAP string `flag:"pcap-log"`
 
+	// Netgofer controls whether and how netgofer is used for networking via UDS.
+	// passt mode (see PasstBinary) also runs netgofer.
+	// Note: It is experimental and currently only proxies outbound TCP and UDP
+	// traffic. Active connections cannot be preserved across save/restore.
+	Netgofer NetgoferMode `flag:"netgofer"`
+
 	// NetworkProxyPath, if set, is the path of an external UDS that the
 	// sentry attaches its primary network interface to instead of creating
 	// an AF_PACKET socket.
 	NetworkProxyPath string `flag:"network-proxy-path"`
+
+	// PasstBinary is the absolute path of the passt binary
+	// (https://passt.top). In rootless mode with sandbox networking, runsc
+	// starts passt and netgofer (in passt mode) for outbound IPv4 access. If
+	// empty, runsc uses DefaultPasstBinary when available. Active connections
+	// cannot be preserved across save/restore.
+	PasstBinary string `flag:"passt-binary"`
 
 	// Platform is the platform to run on.
 	Platform string `flag:"platform"`
@@ -302,6 +322,10 @@ type Config struct {
 	// duration of the container execution. Requires ProfileEnabled.
 	ProfileHeap string `flag:"profile-heap"`
 
+	// ProfileHeapRate sets the Sentry's heap sampling interval in bytes.
+	// Zero keeps the Go runtime default. Requires ProfileEnable when nonzero.
+	ProfileHeapRate int `flag:"profile-heap-rate"`
+
 	// ProfileMutex collects a mutex profile to the passed file for the
 	// duration of the container execution. Requires ProfileEnabled.
 	ProfileMutex string `flag:"profile-mutex"`
@@ -309,6 +333,9 @@ type Config struct {
 	// TraceFile collects a Go runtime execution trace to the passed file
 	// for the duration of the container execution.
 	TraceFile string `flag:"trace"`
+
+	// GCTrace sets GODEBUG=gctrace=<N> for the sandbox process when > 0.
+	GCTrace int `flag:"gctrace"`
 
 	// NumNetworkChannels controls the number of AF_PACKET sockets that map
 	// to the same underlying network device. This allows netstack to better
@@ -349,6 +376,9 @@ type Config struct {
 	// Don't configure cgroups.
 	IgnoreCgroups bool `flag:"ignore-cgroups"`
 
+	// DeviceCgroup controls host device confinement in the sandbox cgroup.
+	DeviceCgroup DeviceCgroupPolicy `flag:"device-cgroup"`
+
 	// InSandboxCgroup indicates the cgroup setup inside the sandbox.
 	InSandboxCgroup InSandboxCgroupType `flag:"in-sandbox-cgroup"`
 
@@ -378,6 +408,10 @@ type Config struct {
 	// IOUring enables support for the IO_URING API calls to perform
 	// asynchronous I/O operations.
 	IOUring bool `flag:"iouring"`
+
+	// Landlock controls whether the Landlock syscalls are available. See
+	// LandlockMode.
+	Landlock LandlockMode `flag:"landlock"`
 
 	// DirectFS sets up the sandbox to directly access/mutate the filesystem from
 	// the sentry. Sentry runs with escalated privileges. Gofer process still
@@ -635,6 +669,10 @@ type Config struct {
 	// should be allowed.
 	AllowRootfsTarAnnotation bool `flag:"allow-rootfs-tar-annotation"`
 
+	// UTSNamespacePolicy controls how non-empty UTS namespace paths in root
+	// container specs are handled.
+	UTSNamespacePolicy UTSNamespacePolicy `flag:"uts-namespace-policy"`
+
 	// ControlRPCStopTimeout is the grace period given to in-flight RPCs on
 	// the sandbox control (urpc) socket when the sandbox is shutting down.
 	// New RPCs are rejected immediately, but ongoing RPCs are allowed to run
@@ -652,11 +690,26 @@ type Config struct {
 	SharedRootDir string `flag:"shared-root"`
 }
 
-// UseNetworkProxy reports whether the primary sandbox network interface should
-// be attached to a unix domain socket instead of AF_PACKET socket.
+// UseNetworkProxy reports whether --netgofer or --network-proxy-path attaches
+// the primary sandbox network interface to a Unix domain socket instead of an
+// AF_PACKET socket. It does not include rootless passt mode (see PasstBinary).
 func (c *Config) UseNetworkProxy() bool {
-	return c.NetworkProxyPath != ""
+	return c.Netgofer.Enabled() || c.NetworkProxyPath != ""
 }
+
+const (
+	// DefaultPasstBinary is the passt binary that runsc uses when --passt-binary
+	// is empty. Distribution packages of passt install it here.
+	DefaultPasstBinary = "/usr/bin/passt"
+
+	// MinPasstRelease is the oldest passt release that runsc accepts.
+	//
+	// Starting in this release (passt commit b7ad19347fd7), passt connects each
+	// UDP flow socket to its peer. Older releases use an unconnected socket
+	// bound to the sandbox source port, letting any host send datagrams to the
+	// sandbox.
+	MinPasstRelease = "2024_07_26"
+)
 
 // platformDevicePaths is the parsed value of --platform_device_path.
 type platformDevicePaths struct {
@@ -706,8 +759,8 @@ func (c *Config) PlatformDeviceFor(platform string) string {
 
 // Validate checks that the Config is in a consistent state, e.g. that no
 // interdependent or mutually-exclusive flag values conflict. Note that
-// Config.Override does not validate, so callers must call Validate once they
-// are done overriding.
+// Config.Override and Config.ApplyBundles do not validate, so callers must call
+// Validate once they are done overriding.
 func (c *Config) Validate() error {
 	paths, err := parsePlatformDevicePaths(c.PlatformDevicePath)
 	if err != nil {
@@ -733,7 +786,10 @@ func (c *Config) Validate() error {
 	if c.PauseExternalNetworking && c.Network != NetworkSandbox {
 		return fmt.Errorf("pause-external-networking flag is only supported with sandbox networking")
 	}
-	if c.UseNetworkProxy() {
+	if c.RDMAProxy && c.UseNetworkProxy() {
+		return fmt.Errorf("rdmaproxy flag is incompatible with netgofer and network-proxy-path flags")
+	}
+	if c.NetworkProxyPath != "" {
 		if !filepath.IsAbs(c.NetworkProxyPath) {
 			return fmt.Errorf("network-proxy-path must be an absolute path, got %q", c.NetworkProxyPath)
 		}
@@ -743,6 +799,20 @@ func (c *Config) Validate() error {
 		if c.XDP.Mode != XDPModeOff {
 			return fmt.Errorf("network-proxy-path flag is incompatible with XDP")
 		}
+	}
+	if c.Netgofer.Enabled() {
+		if c.NetworkProxyPath != "" {
+			return fmt.Errorf("netgofer and network-proxy-path flags cannot both be set")
+		}
+		if c.Network != NetworkSandbox {
+			return fmt.Errorf("netgofer flag is only supported with sandbox networking")
+		}
+		if c.XDP.Mode != XDPModeOff {
+			return fmt.Errorf("netgofer flag is incompatible with XDP")
+		}
+	}
+	if c.PasstBinary != "" && !filepath.IsAbs(c.PasstBinary) {
+		return fmt.Errorf("passt-binary must be an absolute path, got %q", c.PasstBinary)
 	}
 	if c.TBFBurst > maxQDiscTBFBurst {
 		return fmt.Errorf("qdisc-tbf-burst must be <= %d, got: %d", maxQDiscTBFBurst, c.TBFBurst)
@@ -764,11 +834,20 @@ func (c *Config) Validate() error {
 	if c.ProfileCPU != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-cpu flag requires enabling profiling with profile flag")
 	}
+	if c.ProfileHeapRate < 0 {
+		return fmt.Errorf("profile-heap-rate must be >= 0")
+	}
+	if c.ProfileHeapRate != 0 && !c.ProfileEnable {
+		return fmt.Errorf("profile-heap-rate flag requires enabling profiling with profile flag")
+	}
 	if c.ProfileHeap != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-heap flag requires enabling profiling with profile flag")
 	}
 	if c.ProfileMutex != "" && !c.ProfileEnable {
 		return fmt.Errorf("profile-mutex flag requires enabling profiling with profile flag")
+	}
+	if c.GCTrace < 0 || c.GCTrace > math.MaxInt32 {
+		return fmt.Errorf("gctrace must be in [0, %d], got: %d", math.MaxInt32, c.GCTrace)
 	}
 	if c.FSGoferHostUDS && c.HostUDS != HostUDSNone {
 		// Deprecated flag was used together with flag that replaced it.
@@ -1502,6 +1581,55 @@ func (n GoferNetworkNamespace) String() string {
 	return string(n)
 }
 
+// DeviceCgroupPolicy controls how runsc applies the sandbox's host device rules.
+type DeviceCgroupPolicy int
+
+const (
+	// DeviceCgroupEnforce requires the rules to be installed.
+	DeviceCgroupEnforce DeviceCgroupPolicy = iota
+	// DeviceCgroupBestEffort attempts to install the rules and warns on failure.
+	DeviceCgroupBestEffort
+	// DeviceCgroupSkip skips installing the rules.
+	DeviceCgroupSkip
+)
+
+// Set implements flag.Value.
+func (p *DeviceCgroupPolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = DeviceCgroupEnforce
+	case "best-effort":
+		*p = DeviceCgroupBestEffort
+	case "skip":
+		*p = DeviceCgroupSkip
+	default:
+		return fmt.Errorf("invalid device cgroup policy %q", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to a copy of p.
+func (p DeviceCgroupPolicy) Ptr() *DeviceCgroupPolicy {
+	return &p
+}
+
+// Get implements flag.Getter.
+func (p *DeviceCgroupPolicy) Get() any { return *p }
+
+// String implements flag.Value.
+func (p DeviceCgroupPolicy) String() string {
+	switch p {
+	case DeviceCgroupEnforce:
+		return "enforce"
+	case DeviceCgroupBestEffort:
+		return "best-effort"
+	case DeviceCgroupSkip:
+		return "skip"
+	default:
+		panic(fmt.Sprintf("invalid device cgroup policy %d", p))
+	}
+}
+
 // InSandboxCgroupType tells which cgroup setup to use inside the sandbox.
 type InSandboxCgroupType int
 
@@ -1838,6 +1966,100 @@ func (n InodeNumbers) String() string {
 	default:
 		panic(fmt.Sprintf("Invalid inode numbers mode %d", n))
 	}
+}
+
+// TCPDelayedACK controls whether netstack TCP delays ACKs.
+//
+// TODO: Remove this flag once delayed ACKs have run in production without
+// issues.
+type TCPDelayedACK int
+
+const (
+	// TCPDelayedACKEnabled delays ACKs like Linux.
+	TCPDelayedACKEnabled TCPDelayedACK = iota
+
+	// TCPDelayedACKDisabled sends every ACK immediately.
+	TCPDelayedACKDisabled
+)
+
+func tcpDelayedACKPtr(v TCPDelayedACK) *TCPDelayedACK {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (d *TCPDelayedACK) Set(v string) error {
+	switch v {
+	case "enabled":
+		*d = TCPDelayedACKEnabled
+	case "disabled":
+		*d = TCPDelayedACKDisabled
+	default:
+		return fmt.Errorf("invalid TCP delayed ACK mode %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (d *TCPDelayedACK) Get() any {
+	return *d
+}
+
+// String implements flag.Value.
+func (d TCPDelayedACK) String() string {
+	switch d {
+	case TCPDelayedACKEnabled:
+		return "enabled"
+	case TCPDelayedACKDisabled:
+		return "disabled"
+	default:
+		panic(fmt.Sprintf("Invalid TCP delayed ACK mode %d", d))
+	}
+}
+
+// TarTimestampResolution is the resolution of modification times in tar
+// archives of sandbox filesystems.
+type TarTimestampResolution int
+
+const (
+	// TarTimestampSeconds rounds modification times to whole seconds.
+	TarTimestampSeconds TarTimestampResolution = iota
+
+	// TarTimestampNanoseconds keeps nanosecond modification times. Each tar
+	// entry gets a PAX extended header, which adds about 1 KiB per entry.
+	TarTimestampNanoseconds
+)
+
+func tarTimestampResolutionPtr(v TarTimestampResolution) *TarTimestampResolution {
+	return &v
+}
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (r *TarTimestampResolution) Set(v string) error {
+	switch v {
+	case "seconds":
+		*r = TarTimestampSeconds
+	case "nanoseconds":
+		*r = TarTimestampNanoseconds
+	default:
+		return fmt.Errorf("invalid tar timestamp resolution %q", v)
+	}
+	return nil
+}
+
+// Get implements flag.Value.
+func (r *TarTimestampResolution) Get() any {
+	return *r
+}
+
+// String implements flag.Value.
+func (r TarTimestampResolution) String() string {
+	switch r {
+	case TarTimestampSeconds:
+		return "seconds"
+	case TarTimestampNanoseconds:
+		return "nanoseconds"
+	}
+	panic(fmt.Sprintf("Invalid tar timestamp resolution %d", r))
 }
 
 // OverlayMedium describes how overlay medium is configured.
@@ -2836,6 +3058,110 @@ func (p SignalUnkillablePolicy) String() string {
 	}
 }
 
+// LandlockMode tells whether the Landlock syscalls are available in the
+// sandbox.
+type LandlockMode int
+
+// LandlockMode values.
+const (
+	// LandlockDisabled makes the Landlock syscalls fail with ENOSYS.
+	LandlockDisabled LandlockMode = iota
+
+	// LandlockEnabled makes the Landlock syscalls available. A task that has
+	// restricted itself fails the filesystem operations that the sentry does
+	// not check against its Landlock domain.
+	LandlockEnabled
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (m *LandlockMode) Set(v string) error {
+	switch v {
+	case "disabled":
+		*m = LandlockDisabled
+	case "enabled":
+		*m = LandlockEnabled
+	default:
+		return fmt.Errorf("invalid landlock mode %q (must be one of: disabled, enabled)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to m.
+// Useful in flag declaration line.
+func (m LandlockMode) Ptr() *LandlockMode {
+	return &m
+}
+
+// Get implements flag.Getter.
+func (m *LandlockMode) Get() any {
+	return *m
+}
+
+// String implements flag.Value.
+func (m LandlockMode) String() string {
+	switch m {
+	case LandlockDisabled:
+		return "disabled"
+	case LandlockEnabled:
+		return "enabled"
+	default:
+		panic(fmt.Sprintf("invalid landlock mode %d", m))
+	}
+}
+
+// UTSNamespacePolicy dictates how a non-empty UTS namespace path in a root
+// container spec should be handled.
+type UTSNamespacePolicy int
+
+const (
+	// UTSNamespacePolicyEnforce rejects root container specs that specify a
+	// non-empty UTS namespace path, because runsc virtualizes UTS state and
+	// does not join host or external UTS namespaces.
+	UTSNamespacePolicyEnforce UTSNamespacePolicy = iota
+
+	// UTSNamespacePolicyIgnore ignores non-empty UTS namespace paths in root
+	// container specs and continues using the sandbox's virtualized UTS
+	// namespace. This is useful for runtimes like CRI-O that pin a new per-pod
+	// UTS namespace via pinns.
+	UTSNamespacePolicyIgnore
+)
+
+// Set implements flag.Value. Set(String()) should be idempotent.
+func (p *UTSNamespacePolicy) Set(v string) error {
+	switch v {
+	case "enforce":
+		*p = UTSNamespacePolicyEnforce
+	case "ignore":
+		*p = UTSNamespacePolicyIgnore
+	default:
+		return fmt.Errorf("invalid UTS namespace policy %q (must be one of: enforce, ignore)", v)
+	}
+	return nil
+}
+
+// Ptr returns a pointer to `p`.
+// Useful in flag declaration line.
+func (p UTSNamespacePolicy) Ptr() *UTSNamespacePolicy {
+	return &p
+}
+
+// Get implements flag.Get.
+func (p *UTSNamespacePolicy) Get() any {
+	return *p
+}
+
+// String implements flag.String.
+func (p UTSNamespacePolicy) String() string {
+	switch p {
+	case UTSNamespacePolicyEnforce:
+		return "enforce"
+	case UTSNamespacePolicyIgnore:
+		return "ignore"
+	default:
+		panic(fmt.Sprintf("invalid UTS namespace policy %d", p))
+	}
+}
+
 // XDP holds configuration for whether and how to use XDP.
 type XDP struct {
 	Mode      XDPMode
@@ -2963,4 +3289,70 @@ func (p StateEnginePolicy) String() string {
 	default:
 		panic(fmt.Sprintf("invalid state engine policy %d", p))
 	}
+}
+
+// NetgoferMode specifies whether and how the netgofer UDS proxy is used.
+type NetgoferMode int
+
+const (
+	// NetgoferModeOff disables the netgofer UDS proxy. passt mode (see
+	// PasstBinary) still runs netgofer.
+	NetgoferModeOff NetgoferMode = iota
+
+	// NetgoferModeProxy runs netgofer in user-space Netstack TCP/UDP proxy mode.
+	NetgoferModeProxy
+
+	// NetgoferModeProxyLoopback runs netgofer in user-space Netstack TCP/UDP proxy
+	// mode and allows loopback traffic (e.g. Docker Compose embedded DNS at
+	// 127.0.0.11:53 or local host resolvers) over the UDS proxy link.
+	NetgoferModeProxyLoopback
+)
+
+// Enabled reports whether UDS proxy networking is enabled.
+func (n NetgoferMode) Enabled() bool {
+	return n != NetgoferModeOff
+}
+
+// Ptr returns a pointer to n.
+func (n NetgoferMode) Ptr() *NetgoferMode {
+	return &n
+}
+
+// AllowLoopback reports whether loopback traffic is allowed over the UDS proxy.
+func (n NetgoferMode) AllowLoopback() bool {
+	return n == NetgoferModeProxyLoopback
+}
+
+// Get implements flag.Getter.
+func (n *NetgoferMode) Get() any {
+	return *n
+}
+
+// String implements flag.Getter.
+func (n NetgoferMode) String() string {
+	switch n {
+	case NetgoferModeOff:
+		return "off"
+	case NetgoferModeProxy:
+		return "proxy"
+	case NetgoferModeProxyLoopback:
+		return "proxy-loopback"
+	default:
+		panic(fmt.Sprintf("invalid netgofer mode %d", n))
+	}
+}
+
+// Set implements flag.Getter. Set(String()) should be idempotent.
+func (n *NetgoferMode) Set(v string) error {
+	switch v {
+	case "", "off":
+		*n = NetgoferModeOff
+	case "proxy":
+		*n = NetgoferModeProxy
+	case "proxy-loopback":
+		*n = NetgoferModeProxyLoopback
+	default:
+		return fmt.Errorf("invalid netgofer mode %q (must be one of: off, proxy, proxy-loopback)", v)
+	}
+	return nil
 }

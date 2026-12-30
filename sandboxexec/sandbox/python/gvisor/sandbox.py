@@ -100,6 +100,11 @@ class Mount:
     )
 
 
+def _runsc_env() -> Dict[str, str]:
+  """Returns the environment for `runsc` commands."""
+  return {**os.environ, "GOMAXPROCS": "2"}
+
+
 def _normalize_env(
     env: Optional[Union[List[str], Dict[str, str]]],
     base_env: Optional[Dict[str, str]] = None,
@@ -294,6 +299,7 @@ class Sandbox:
       env: Optional[Union[List[str], Dict[str, str]]] = None,
       mounts: Optional[Sequence[Union[Mount, Dict[str, Any]]]] = None,
       working_dir: str = "/",
+      shared_root: Optional[str] = None,
   ):
     """Initializes and starts a new sandbox.
 
@@ -308,13 +314,20 @@ class Sandbox:
       mounts: Optional sequence of Mount objects or dicts defining mounts.
       working_dir: The initial working directory inside the sandbox. Relative
         paths are normalized relative to container root ('/'). Defaults to "/".
+      shared_root: An existing directory for sharing the gofers' empty network
+        namespace across sandboxes. Relative paths are resolved from the
+        caller's working directory. After all users finish, the caller must
+        unmount every bind mount on null-netns before removing the directory.
+        Concurrent starts can stack multiple mounts on that file.
 
     Raises:
       Error: If sandbox creation fails.
-      ValueError: If an invalid network mode, working_dir, mount, or environment
-        variable format is provided.
+      ValueError: If shared_root is empty or an invalid network mode,
+        working_dir, mount, or environment variable format is provided.
       TypeError: If env, mounts, or network has an invalid type.
     """
+    if shared_root is not None and not shared_root:
+      raise ValueError("shared_root must not be empty")
     if isinstance(network, NetworkMode):
       self._network = network.value
     elif isinstance(network, str):
@@ -383,6 +396,11 @@ class Sandbox:
 
       # Launch the sandbox in detached mode.
       args = ["--root", self._state_dir]
+      if shared_root is None:
+        # A pinned namespace would keep the runtime directory busy after close.
+        args.append("--gofer-network-namespace=new")
+      else:
+        args.extend(["--shared-root", os.path.abspath(shared_root)])
       if os.geteuid() != 0:
         args.append("--ignore-cgroups")
 
@@ -399,6 +417,7 @@ class Sandbox:
         with open(stderr_path, "w+b") as stderr_file:
           subprocess.run(
               [self._runsc_path] + args,
+              env=_runsc_env(),
               check=True,
               stdout=subprocess.DEVNULL,
               stderr=stderr_file,
@@ -592,6 +611,7 @@ class Sandbox:
     try:
       result = subprocess.run(
           [self._runsc_path] + runsc_args,
+          env=_runsc_env(),
           capture_output=True,
           text=True,
           check=True,
@@ -612,12 +632,18 @@ class Sandbox:
     if self._state_dir:
       kill_args = ["--root", self._state_dir, "kill", self._id, "SIGKILL"]
       subprocess.run(
-          [self._runsc_path] + kill_args, capture_output=True, check=False
+          [self._runsc_path] + kill_args,
+          env=_runsc_env(),
+          capture_output=True,
+          check=False,
       )
 
       delete_args = ["--root", self._state_dir, "delete", "--force", self._id]
       delete_result = subprocess.run(
-          [self._runsc_path] + delete_args, capture_output=True, check=False
+          [self._runsc_path] + delete_args,
+          env=_runsc_env(),
+          capture_output=True,
+          check=False,
       )
       if delete_result.returncode != 0:
         # We might want to log this, but we continue cleanup anyway.

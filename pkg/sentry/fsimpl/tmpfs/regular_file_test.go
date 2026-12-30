@@ -18,12 +18,19 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"os"
 	"testing"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/fspath"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/lock"
+	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
+	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 	"gvisor.dev/gvisor/pkg/usermem"
 )
@@ -323,5 +330,321 @@ func TestTruncate(t *testing.T) {
 	}
 	if got := statAfterTruncateUp.Ctime.ToNsec(); got <= statAfterTruncateDown.Ctime.ToNsec() {
 		t.Errorf("fd.Stat got Ctime %v, want > %v", got, stat.Ctime)
+	}
+}
+
+// newDiskBackedFileFD creates a new file in a new tmpfs mount that stores file
+// data in a disk-backed MemoryFile. It returns the FD and the MemoryFile.
+func newDiskBackedFileFD(ctx context.Context, tb testing.TB) (*vfs.FileDescription, *pgalloc.MemoryFile) {
+	tb.Helper()
+	file, err := os.CreateTemp(tb.TempDir(), "tmpfs-disk-backed")
+	if err != nil {
+		tb.Fatalf("os.CreateTemp failed: %v", err)
+	}
+	mf, err := pgalloc.NewMemoryFile(file, pgalloc.MemoryFileOpts{
+		DelayedEviction:         pgalloc.DelayedEvictionDisabled,
+		DisableMemoryAccounting: true,
+		DiskBackedFile:          true,
+	})
+	if err != nil {
+		file.Close()
+		tb.Fatalf("pgalloc.NewMemoryFile failed: %v", err)
+	}
+	tb.Cleanup(mf.Destroy)
+
+	creds := auth.CredentialsFromContext(ctx)
+	vfsObj := &vfs.VirtualFilesystem{}
+	if err := vfsObj.Init(ctx); err != nil {
+		tb.Fatalf("VFS init: %v", err)
+	}
+	vfsObj.MustRegisterFilesystemType("tmpfs", FilesystemType{}, &vfs.RegisterFilesystemTypeOptions{
+		AllowUserMount: true,
+	})
+	mntns, err := vfsObj.NewMountNamespace(ctx, creds, "", "tmpfs", &vfs.MountOptions{
+		GetFilesystemOptions: vfs.GetFilesystemOptions{
+			InternalData: FilesystemOpts{MemoryFile: mf},
+		},
+	}, nil)
+	if err != nil {
+		tb.Fatalf("failed to create tmpfs root mount: %v", err)
+	}
+	tb.Cleanup(func() { mntns.DecRef(ctx) })
+	root := mntns.Root(ctx)
+	tb.Cleanup(func() { root.DecRef(ctx) })
+
+	fd, err := vfsObj.OpenAt(ctx, creds, &vfs.PathOperation{
+		Root:  root,
+		Start: root,
+		Path:  fspath.Parse("file"),
+	}, &vfs.OpenOptions{
+		Flags: linux.O_RDWR | linux.O_CREAT | linux.O_EXCL,
+		Mode:  linux.ModeRegular | 0644,
+	})
+	if err != nil {
+		tb.Fatalf("failed to create file: %v", err)
+	}
+	tb.Cleanup(func() { fd.DecRef(ctx) })
+	return fd, mf
+}
+
+// TestDiskBackedWriteHostFault tests a write to a file in a disk-backed
+// MemoryFile, when the host raises SIGBUS for some of the pages that the
+// write touches.
+func TestDiskBackedWriteHostFault(t *testing.T) {
+	// The write is smaller than hostWriteThreshold, so it is copied through
+	// the internal mappings of the MemoryFile.
+	size := 2 * int(hostarch.PageSize)
+	for _, okPages := range []int{0, 1} {
+		t.Run(fmt.Sprintf("SIGBUS after %d pages", okPages), func(t *testing.T) {
+			ctx := contexttest.Context(t)
+			fd, mf := newDiskBackedFileFD(ctx, t)
+
+			// Allocate the file data.
+			if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(make([]byte, size)), 0, vfs.WriteOptions{}); err != nil || n != int64(size) {
+				t.Fatalf("fd.PWrite: got (%d, %v), want (%d, nil)", n, err, size)
+			}
+			rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+			rf.dataMu.RLock()
+			fr := rf.data.FirstSegment().FileRange()
+			rf.dataMu.RUnlock()
+			if fr.Length() != uint64(size) {
+				t.Fatalf("got file data in MemoryFile range %v, want one range of %d bytes", fr, size)
+			}
+
+			// The host raises SIGBUS when a page of a file mapping after the
+			// end of the file is touched. Truncate the backing file so that
+			// only the first okPages pages of the file data are before its
+			// end.
+			if err := mf.File().Truncate(int64(fr.Start) + int64(okPages)*int64(hostarch.PageSize)); err != nil {
+				t.Fatalf("Truncate failed: %v", err)
+			}
+
+			// Overwrite the file data.
+			data := make([]byte, size)
+			for i := range data {
+				data[i] = byte(i%255 + 1)
+			}
+			if n, err := fd.PWrite(ctx, usermem.BytesIOSequence(data), 0, vfs.WriteOptions{}); err != nil || n != int64(size) {
+				t.Fatalf("fd.PWrite: got (%d, %v), want (%d, nil)", n, err, size)
+			}
+
+			// Read the file data.
+			got := make([]byte, size)
+			if n, err := fd.PRead(ctx, usermem.BytesIOSequence(got), 0, vfs.ReadOptions{}); err != nil || n != int64(size) {
+				t.Fatalf("fd.PRead: got (%d, %v), want (%d, nil)", n, err, size)
+			}
+			if !bytes.Equal(got, data) {
+				t.Errorf("fd.PRead got data different from the written data")
+			}
+		})
+	}
+}
+
+func TestRegularFilePagesAccounting(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	fs := rf.inode.fs
+	pgSize := uint64(hostarch.PageSize)
+	blocksPerPage := pgSize / 512
+
+	checkPages := func(step string, wantPages uint64) {
+		t.Helper()
+		if got := rf.pages.Load(); got != wantPages {
+			t.Errorf("%s: rf.pages = %d, want %d", step, got, wantPages)
+		}
+		rf.dataMu.RLock()
+		spanPages := rf.data.Span() >> hostarch.PageShift
+		rf.dataMu.RUnlock()
+		if spanPages != wantPages {
+			t.Errorf("%s: rf.data.Span()/PageSize = %d, want %d", step, spanPages, wantPages)
+		}
+		if got := fs.pagesUsed.Load(); got != wantPages {
+			t.Errorf("%s: fs.pagesUsed = %d, want %d", step, got, wantPages)
+		}
+		stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_BLOCKS})
+		if err != nil {
+			t.Fatalf("%s: fd.Stat failed: %v", step, err)
+		}
+		if wantBlocks := wantPages * blocksPerPage; stat.Blocks != wantBlocks {
+			t.Errorf("%s: stat.Blocks = %d, want %d", step, stat.Blocks, wantBlocks)
+		}
+	}
+
+	checkPages("initial", 0)
+
+	// Sparse grow allocates no pages.
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 16 * pgSize},
+	}); err != nil {
+		t.Fatalf("SetStat grow failed: %v", err)
+	}
+	checkPages("sparse grow", 0)
+
+	// Scattered writes allocate one page each; overwriting does not double-count.
+	oneByte := []byte{'x'}
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence(oneByte), int64(2*pgSize), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite page 2 failed: %v", err)
+	}
+	checkPages("write page 2", 1)
+
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence(oneByte), int64(10*pgSize), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite page 10 failed: %v", err)
+	}
+	checkPages("write page 10", 2)
+
+	if _, err := fd.PWrite(ctx, usermem.BytesIOSequence(oneByte), int64(2*pgSize+10), vfs.WriteOptions{}); err != nil {
+		t.Fatalf("PWrite overwrite page 2 failed: %v", err)
+	}
+	checkPages("overwrite page 2", 2)
+
+	// Allocate fills only missing pages; repeating is a no-op.
+	if err := fd.Allocate(ctx, 0, 4*pgSize, 3*pgSize); err != nil {
+		t.Fatalf("Allocate failed: %v", err)
+	}
+	checkPages("fallocate 3 pages", 5)
+
+	if err := fd.Allocate(ctx, 0, 4*pgSize, 3*pgSize); err != nil {
+		t.Fatalf("repeat Allocate failed: %v", err)
+	}
+	checkPages("repeat fallocate", 5)
+
+	// Shrink into the middle of page 4 drops pages 5, 6, and 10, keeping pages 2 and 4.
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 4*pgSize + 100},
+	}); err != nil {
+		t.Fatalf("SetStat shrink failed: %v", err)
+	}
+	checkPages("partial-page shrink", 2)
+
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 8 * pgSize},
+	}); err != nil {
+		t.Fatalf("SetStat regrow failed: %v", err)
+	}
+	checkPages("regrow", 2)
+
+	// Truncating to zero frees all pages.
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 0},
+	}); err != nil {
+		t.Fatalf("SetStat zero failed: %v", err)
+	}
+	checkPages("truncate to 0", 0)
+
+	// Translate accounts faulted pages accurately.
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: 4 * pgSize},
+	}); err != nil {
+		t.Fatalf("SetStat grow for Translate failed: %v", err)
+	}
+	mr := memmap.MappableRange{Start: pgSize, End: 2 * pgSize}
+	if _, err := rf.Translate(ctx, mr, mr, hostarch.Read); err != nil {
+		t.Fatalf("Translate failed: %v", err)
+	}
+	rf.dataMu.RLock()
+	wantAfterFault := rf.data.Span() >> hostarch.PageShift
+	rf.dataMu.RUnlock()
+	if wantAfterFault == 0 {
+		t.Fatalf("Translate allocated 0 pages")
+	}
+	checkPages("after Translate", wantAfterFault)
+}
+
+func TestAllocateGrowSealedPreservesPages(t *testing.T) {
+	ctx := contexttest.Context(t)
+	fd, cleanup, err := newFileFD(ctx, 0644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	rf := fd.Impl().(*regularFileFD).inode().impl.(*regularFile)
+	fs := rf.inode.fs
+	pgSize := uint64(hostarch.PageSize)
+
+	rf.dataMu.Lock()
+	rf.seals = linux.F_SEAL_GROW
+	rf.dataMu.Unlock()
+
+	if err := fd.Allocate(ctx, 0, 0, pgSize); err != linuxerr.EPERM {
+		t.Fatalf("Allocate on empty grow-sealed file: got %v, want EPERM", err)
+	}
+	if got := rf.pages.Load(); got != 0 {
+		t.Errorf("rf.pages = %d, want 0", got)
+	}
+	if got := fs.pagesUsed.Load(); got != 0 {
+		t.Errorf("fs.pagesUsed = %d, want 0", got)
+	}
+	stat, err := fd.Stat(ctx, vfs.StatOptions{Mask: linux.STATX_SIZE | linux.STATX_BLOCKS})
+	if err != nil {
+		t.Fatalf("fd.Stat: %v", err)
+	}
+	if stat.Size != 0 || stat.Blocks != 0 {
+		t.Errorf("stat = (size=%d, blocks=%d), want (0, 0)", stat.Size, stat.Blocks)
+	}
+
+	// Grow sparsely to cover the entire first chunk (4 GiB) before sealing
+	// growth, so chunk 1 has newSize <= rf.size < end and only the full-end
+	// check rejects before reserving or filling chunk 1. Cap maxSizeInPages so
+	// a regression fails with ENOSPC rather than allocating 4 GiB.
+	const chunkSize = uint64(4 << 30)
+	fs.maxSizeInPages = 16
+	rf.dataMu.Lock()
+	rf.seals = 0
+	rf.dataMu.Unlock()
+	if err := fd.SetStat(ctx, vfs.SetStatOptions{
+		Stat: linux.Statx{Mask: linux.STATX_SIZE, Size: chunkSize},
+	}); err != nil {
+		t.Fatalf("SetStat grow: %v", err)
+	}
+	rf.dataMu.Lock()
+	rf.seals = linux.F_SEAL_GROW
+	rf.dataMu.Unlock()
+
+	if err := fd.Allocate(ctx, 0, 0, chunkSize+pgSize); err != linuxerr.EPERM {
+		t.Fatalf("multi-chunk Allocate past EOF on grow-sealed file: got %v, want EPERM", err)
+	}
+	if got := rf.pages.Load(); got != 0 {
+		t.Errorf("rf.pages after rejected multi-chunk Allocate = %d, want 0", got)
+	}
+	if got := fs.pagesUsed.Load(); got != 0 {
+		t.Errorf("fs.pagesUsed after rejected multi-chunk Allocate = %d, want 0", got)
+	}
+
+	// An fallocate within the existing size still succeeds and accounts pages.
+	if err := fd.Allocate(ctx, 0, 0, pgSize); err != nil {
+		t.Fatalf("Allocate within size on grow-sealed file: %v", err)
+	}
+	if got := rf.pages.Load(); got != 1 {
+		t.Errorf("rf.pages after in-bounds Allocate = %d, want 1", got)
+	}
+}
+
+// BenchmarkDiskBackedWrite measures overwrites of populated pages of a file in
+// a disk-backed MemoryFile. The writes are smaller than hostWriteThreshold, so
+// they are copied through the internal mappings of the MemoryFile.
+func BenchmarkDiskBackedWrite(b *testing.B) {
+	for _, size := range []int{64, 4096, 32768} {
+		b.Run(fmt.Sprintf("size=%d", size), func(b *testing.B) {
+			ctx := contexttest.Context(b)
+			fd, _ := newDiskBackedFileFD(ctx, b)
+			src := usermem.BytesIOSequence(make([]byte, size))
+			if _, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); err != nil {
+				b.Fatalf("fd.PWrite failed: %v", err)
+			}
+			b.SetBytes(int64(size))
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := fd.PWrite(ctx, src, 0, vfs.WriteOptions{}); err != nil {
+					b.Fatalf("fd.PWrite failed: %v", err)
+				}
+			}
+		})
 	}
 }

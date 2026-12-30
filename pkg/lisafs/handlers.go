@@ -21,7 +21,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/abi/linux"
-	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/flipcall"
@@ -94,14 +93,15 @@ func ErrorHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 	return 0, unix.EINVAL
 }
 
-// MountHandler handles the Mount RPC. Note that there can not be concurrent
-// executions of MountHandler on a connection because the connection enforces
-// that Mount is the first message on the connection. Only after the connection
-// has been successfully mounted can other channels be created.
+// MountHandler handles the Mount RPC. A connection is only ever mounted once.
 //
 // +checklocksexclude:c.fdsMu
 // +checklocksexclude:c.server.renameMu
 func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, error) {
+	if !c.mounted.CompareAndSwap(false, true) {
+		log.Warningf("received Mount request on a connection which is mounted or is being mounted, mountPath = %q", c.mountPath)
+		return 0, unix.EBUSY
+	}
 	var (
 		mountPointFD     *ControlFD
 		mountPointHostFD = -1
@@ -154,6 +154,7 @@ func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 		mountPointFD, mountPointStat, mountPointHostFD, err = c.impl.Mount(c, mountNode)
 		return err
 	}); err != nil {
+		c.mounted.Store(false)
 		return 0, err
 	}
 
@@ -162,7 +163,7 @@ func MountHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, 
 	}
 	resp := MountResp{
 		Root: Inode{
-			ControlFD: mountPointFD.id,
+			ControlFD: c.publishFD(mountPointFD),
 			Stat:      mountPointStat,
 		},
 		SupportedMs:    c.impl.SupportedMessages(),
@@ -321,29 +322,23 @@ func WalkHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, e
 		status    = WalkSuccess
 	)
 	respMetaSize := status.SizeBytes() + numInodes.SizeBytes()
-	maxPayloadSize := respMetaSize + (len(req.Path) * (*Inode)(nil).SizeBytes())
+	inodeSize := (*Inode)(nil).SizeBytes()
+	maxPayloadSize := respMetaSize + len(req.Path)*inodeSize
 	if maxPayloadSize > int(c.maxMessageSize) {
 		// Too much to walk, can't do.
 		return 0, unix.EIO
 	}
 	payloadBuf := comm.PayloadBuf(uint32(maxPayloadSize))
 	payloadPos := respMetaSize
+	// Each child belongs to this walk until the response is ready.
+	children := make([]*ControlFD, 0, len(req.Path))
+	defer func() {
+		for _, child := range children {
+			child.DecRef(nil)
+		}
+	}()
 	if err := c.server.withRenameReadLock(func() error {
 		curDir := startDir
-		cu := cleanup.Make(func() {
-			// Destroy all newly created FDs until now. Read the new FDIDs from the
-			// payload buffer.
-			buf := comm.PayloadBuf(uint32(maxPayloadSize))[respMetaSize:]
-			var curIno Inode
-			for i := 0; i < int(numInodes); i++ {
-				buf = curIno.UnmarshalBytes(buf)
-				// Cleanup runs before withRenameReadLock releases the mutex;
-				// checklocks cannot propagate it into these passed callbacks.
-				c.removeControlFDLocked(curIno.ControlFD) // +checklocksignore
-			}
-		})
-		defer cu.Clean()
-
 		for _, name := range req.Path {
 			if err := checkSafeName(name); err != nil {
 				return err
@@ -371,17 +366,21 @@ func WalkHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32, e
 			if err != nil {
 				return err
 			}
-			// Write inode into payload buffer.
-			i := Inode{ControlFD: child.id, Stat: childStat}
-			i.MarshalUnsafe(payloadBuf[payloadPos:])
-			payloadPos += i.SizeBytes()
+			children = append(children, child)
+			// Leave room for the FDID at the start of each Inode.
+			childStat.MarshalUnsafe(payloadBuf[payloadPos+(*FDID)(nil).SizeBytes():])
+			payloadPos += inodeSize
 			numInodes++
 			curDir = child
 		}
-		cu.Release()
 		return nil
 	}); err != nil {
 		return 0, err
+	}
+	for pos := respMetaSize; len(children) != 0; pos += inodeSize {
+		id := c.publishFD(children[0])
+		children = children[1:]
+		id.MarshalUnsafe(payloadBuf[pos:])
 	}
 
 	// WalkResp writes the walk status followed by the number of inodes in the
@@ -470,7 +469,7 @@ func WalkStatHandler(c *Connection, comm Communicator, payloadLen uint32) (uint3
 			if parent != startDir {
 				// Both direct and deferred cleanup run inside withRenameReadLock;
 				// checklocks does not retain that callback's lock state.
-				c.removeControlFDLocked(parent.id) // +checklocksignore
+				parent.DecRefLocked() // +checklocksignore
 			}
 		}
 		defer closeParent()
@@ -571,7 +570,7 @@ func OpenAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	if hostOpenFD >= 0 {
 		comm.DonateFD(hostOpenFD)
 	}
-	resp := OpenAtResp{OpenFD: openFD.id}
+	resp := OpenAtResp{OpenFD: c.publishFD(openFD)}
 	respLen := uint32(resp.SizeBytes())
 	resp.MarshalUnsafe(comm.PayloadBuf(respLen))
 	return respLen, nil
@@ -630,9 +629,9 @@ func OpenCreateAtHandler(c *Connection, comm Communicator, payloadLen uint32) (u
 		comm.DonateFD(hostOpenFD)
 	}
 	resp := OpenCreateAtResp{
-		NewFD: openFD.id,
+		NewFD: c.publishFD(openFD),
 		Child: Inode{
-			ControlFD: childFD.id,
+			ControlFD: c.publishFD(childFD),
 			Stat:      childStat,
 		},
 	}
@@ -817,7 +816,7 @@ func MkdirAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32
 
 	resp := MkdirAtResp{
 		ChildDir: Inode{
-			ControlFD: childDir.id,
+			ControlFD: c.publishFD(childDir),
 			Stat:      childDirStat,
 		},
 	}
@@ -867,7 +866,7 @@ func MknodAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32
 	}
 	resp := MknodAtResp{
 		Child: Inode{
-			ControlFD: child.id,
+			ControlFD: c.publishFD(child),
 			Stat:      childStat,
 		},
 	}
@@ -917,7 +916,7 @@ func SymlinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint
 	}
 	resp := SymlinkAtResp{
 		Symlink: Inode{
-			ControlFD: symlink.id,
+			ControlFD: c.publishFD(symlink),
 			Stat:      symlinkStat,
 		},
 	}
@@ -986,7 +985,7 @@ func LinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	}
 	resp := LinkAtResp{
 		Link: Inode{
-			ControlFD: link.id,
+			ControlFD: c.publishFD(link),
 			Stat:      linkStat,
 		},
 	}
@@ -1079,7 +1078,7 @@ func ReadLinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uin
 		n       uint16
 	)
 	respMetaSize := uint32(linkLen.SizeBytes())
-	if fd.safelyRead(func() error {
+	if err := fd.safelyRead(func() error {
 		if fd.node.isDeleted() {
 			return unix.EINVAL
 		}
@@ -1259,10 +1258,10 @@ func BindAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	comm.DonateFD(hostSocketFD)
 	resp := BindAtResp{
 		Child: Inode{
-			ControlFD: childFD.id,
+			ControlFD: c.publishFD(childFD),
 			Stat:      childStat,
 		},
-		BoundSocketFD: boundSocketFD.id,
+		BoundSocketFD: c.publishFD(boundSocketFD),
 	}
 	respLen := uint32(resp.SizeBytes())
 	resp.MarshalUnsafe(comm.PayloadBuf(respLen))
@@ -1282,6 +1281,7 @@ func ListenHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	if err != nil {
 		return 0, err
 	}
+	defer sock.DecRef(nil)
 	if err := sock.controlFD.safelyRead(func() error {
 		if sock.controlFD.node.isDeleted() {
 			return unix.EINVAL
@@ -1306,6 +1306,7 @@ func AcceptHandler(c *Connection, comm Communicator, payloadLen uint32) (uint32,
 	if err != nil {
 		return 0, err
 	}
+	defer sock.DecRef(nil)
 	var (
 		newSock  int
 		peerAddr string
@@ -1362,8 +1363,12 @@ func UnlinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint3
 
 		fd.node.childrenMu.Lock()
 		childNode := fd.node.LookupChildLocked(name)
+		if childNode != nil {
+			childNode.IncRef()
+		}
 		fd.node.childrenMu.Unlock()
 		if childNode != nil {
+			defer childNode.DecRef(nil)
 			// Before we do the unlink itself, we need to ensure that there
 			// are no operations in flight on associated path node.
 			//
@@ -1375,14 +1380,16 @@ func UnlinkAtHandler(c *Connection, comm Communicator, payloadLen uint32) (uint3
 		if err := fd.impl.Unlink(name, uint32(req.Flags)); err != nil {
 			return err
 		}
-		// Since fd.node.opMu is locked for writing, there will not be a concurrent
-		// creation of a node at that position if childNode == nil. So only remove
-		// node if one existed.
+		fd.node.childrenMu.Lock()
+		removed := fd.node.removeChildLocked(name)
+		fd.node.childrenMu.Unlock()
 		if childNode != nil {
-			fd.node.childrenMu.Lock()
-			fd.node.removeChildLocked(name)
-			fd.node.childrenMu.Unlock()
 			childNode.markDeletedRecursive()
+		}
+		if removed != nil && removed != childNode {
+			removed.opMu.Lock()
+			removed.markDeletedRecursive()
+			removed.opMu.Unlock()
 		}
 		return nil
 	})
@@ -1515,6 +1522,8 @@ func renameAtCommon(c *Connection, comm Communicator, payloadLen uint32, oldDirF
 	})
 }
 
+// +checklocksexclude:n.controlFDsMu
+// +checklocksexclude:n.childrenMu
 func notifyRenameRecursive(n *Node) {
 	n.forEachFD(func(cfd *ControlFD) {
 		cfd.impl.Renamed()
@@ -1607,12 +1616,14 @@ func FGetXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uint
 	// FGetXattrResp simply is a wrapper around SizedString.
 	var valueLen primitive.Uint16
 	respMetaSize := uint32(valueLen.SizeBytes())
+	// Linux's fs/xattr.c:do_getxattr() caps the value at XATTR_SIZE_MAX.
+	bufSize := min(uint32(req.BufSize), linux.XATTR_SIZE_MAX)
 	var n uint16
 	if err := fd.safelyRead(func() error {
 		if fd.node.isDeleted() {
 			return unix.EINVAL
 		}
-		n, err = fd.impl.GetXattr(string(req.Name), uint32(req.BufSize), func(dataLen uint32) []byte {
+		n, err = fd.impl.GetXattr(string(req.Name), bufSize, func(dataLen uint32) []byte {
 			return comm.PayloadBuf(dataLen + respMetaSize)[respMetaSize:]
 		})
 		return err
@@ -1668,11 +1679,12 @@ func FListXattrHandler(c *Connection, comm Communicator, payloadLen uint32) (uin
 	defer fd.DecRef(nil)
 
 	var resp FListXattrResp
-	if fd.safelyRead(func() error {
+	if err := fd.safelyRead(func() error {
 		if fd.node.isDeleted() {
 			return unix.EINVAL
 		}
-		resp.Xattrs, err = fd.impl.ListXattr(req.Size)
+		// Linux's fs/xattr.c:listxattr() caps the list at XATTR_LIST_MAX.
+		resp.Xattrs, err = fd.impl.ListXattr(min(req.Size, linux.XATTR_LIST_MAX))
 		return err
 	}); err != nil {
 		return 0, err

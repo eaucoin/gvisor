@@ -35,6 +35,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
 	"gvisor.dev/gvisor/pkg/sentry/platform"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/sentry/usage"
 	"gvisor.dev/gvisor/pkg/usermem"
@@ -281,7 +282,7 @@ type restoredPages struct {
 	pf *pagesReader
 
 	// ar is the restored memory, whose page i holds the byte restoredByte(i)
-	// throughout, at pages file offset i*hostarch.PageSize.
+	// throughout, at pages file offset i*checkpointimage.PageSize.
 	ar hostarch.AddrRange
 
 	// loaded receives the result of loading. wantLoadErr is true if the test
@@ -322,7 +323,7 @@ func restoredByte(i uint64) byte {
 // leaves the other slot to awaited reads.
 func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restoredPages {
 	t.Helper()
-	size := opts.pages * hostarch.PageSize
+	size := opts.pages * checkpointimage.PageSize
 
 	// Save the pages.
 	src := newHugeTestMemoryFile(t, opts.huge)
@@ -332,7 +333,7 @@ func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restored
 	}
 	contents := make([]byte, size)
 	for i := uint64(0); i < opts.pages; i++ {
-		copy(contents[i*hostarch.PageSize:], bytes.Repeat([]byte{restoredByte(i)}, hostarch.PageSize))
+		copy(contents[i*checkpointimage.PageSize:], bytes.Repeat([]byte{restoredByte(i)}, checkpointimage.PageSize))
 	}
 	if _, err := unix.Pwrite(src.FD(), contents, int64(fr.Start)); err != nil {
 		t.Fatalf("Pwrite: %v", err)
@@ -400,7 +401,7 @@ func restorePages(ctx context.Context, t *testing.T, opts restoreOpts) *restored
 	// Map the restored pages from a hugepage-aligned address, at the start of
 	// a mapping larger than a huge page, which MMap does not populate.
 	mopts := memmap.MMapOpts{
-		Length:   max(size, 2*hostarch.HugePageSize),
+		Length:   max(size, 2*hugePageSize),
 		Addr:     1 << 30,
 		Fixed:    true,
 		Private:  !opts.shared,
@@ -488,12 +489,12 @@ func (rp *restoredPages) finish(ctx context.Context, t *testing.T) {
 
 // pagesOf returns the pages file range of the restored pages [i, i+n).
 func pagesOf(i, n uint64) memmap.FileRange {
-	return memmap.FileRange{i * hostarch.PageSize, (i + n) * hostarch.PageSize}
+	return memmap.FileRange{i * checkpointimage.PageSize, (i + n) * checkpointimage.PageSize}
 }
 
 // page returns the address of the restored page i.
 func (rp *restoredPages) page(i uint64) hostarch.Addr {
-	return rp.ar.Start + hostarch.Addr(i*hostarch.PageSize)
+	return rp.ar.Start + hostarch.Addr(i*checkpointimage.PageSize)
 }
 
 // faultResult is the outcome of a fault handled in its own goroutine.
@@ -590,7 +591,7 @@ func faultEnds(t *testing.T, fault *faultResult) error {
 // if they differ.
 func readPage(ctx context.Context, t *testing.T, mm *MemoryManager, addr hostarch.Addr) byte {
 	t.Helper()
-	b := make([]byte, hostarch.PageSize)
+	b := make([]byte, checkpointimage.PageSize)
 	if _, err := mm.CopyIn(ctx, addr, b, usermem.IOOpts{}); err != nil {
 		t.Fatalf("CopyIn(%#x): %v", addr, err)
 	}
@@ -687,7 +688,7 @@ func TestFaultWaitingForLoadRacesMRemap(t *testing.T) {
 	if err := faultEnds(t, fault); !linuxerr.Equals(linuxerr.EFAULT, err) {
 		t.Errorf("HandleUserFault on moved memory: got %v, want EFAULT", err)
 	}
-	if got, want := readPage(ctx, t, rp.mm, newAddr+7*hostarch.PageSize), restoredByte(7); got != want {
+	if got, want := readPage(ctx, t, rp.mm, newAddr+7*checkpointimage.PageSize), restoredByte(7); got != want {
 		t.Errorf("the moved page holds %d, want %d", got, want)
 	}
 }
@@ -716,7 +717,7 @@ func TestFaultWaitingForLoadRacesFork(t *testing.T) {
 	if at, ok := rp.as.mappedAs(rp.page(5)); !ok || !at.Write {
 		t.Errorf("the page written is mapped %v (%t), want writable", at, ok)
 	}
-	if _, err := rp.mm.CopyOut(ctx, rp.page(5), bytes.Repeat([]byte{99}, hostarch.PageSize), usermem.IOOpts{}); err != nil {
+	if _, err := rp.mm.CopyOut(ctx, rp.page(5), bytes.Repeat([]byte{99}, checkpointimage.PageSize), usermem.IOOpts{}); err != nil {
 		t.Fatalf("CopyOut: %v", err)
 	}
 	if got, want := readPage(ctx, t, rp.mm, rp.page(5)), byte(99); got != want {
@@ -757,7 +758,7 @@ func TestFaultWaitingForLoadDirtyTracking(t *testing.T) {
 	fault := startFault(ctx, t, rp.mm, rp.page(17), hostarch.Write)
 	within(t, rp, "re-arming dirty tracking", func() {
 		rp.mm.mf.SwapDirty(true)
-		rp.mm.ArmDirtyTracking(hostarch.PageSize)
+		rp.mm.ArmDirtyTracking(checkpointimage.PageSize)
 	})
 	rp.letLoad()
 	if err := faultEnds(t, fault); err != nil {
@@ -781,7 +782,7 @@ func TestFaultWaitingForLoadRetriesBounded(t *testing.T) {
 	ctx := contexttest.Context(t)
 	// Units of pages that a fault maps while they load, past the first MiB,
 	// whose background read is not let complete.
-	const unitPages = asyncLoadingMapUnit / hostarch.PageSize
+	const unitPages = asyncLoadingMapUnit / checkpointimage.PageSize
 	rp := restorePages(ctx, t, restoreOpts{pages: 256 + (maxFaultLoadWaits+1)*unitPages})
 	defer rp.finish(ctx, t)
 	unit := func(k uint64) uint64 { return 256 + k*unitPages }
@@ -832,7 +833,7 @@ func TestFaultWaitingForLoadFails(t *testing.T) {
 	// The awaited read of the fault's pages, past the first MiB, whose
 	// background read waits, fails.
 	fault := startFault(ctx, t, rp.mm, rp.page(256+3), hostarch.Read)
-	unit := pagesOf(256, asyncLoadingMapUnit/hostarch.PageSize)
+	unit := pagesOf(256, asyncLoadingMapUnit/checkpointimage.PageSize)
 	rp.pf.waitStarted(t, unit)
 	rp.pf.failRange(unit)
 	if err := faultEnds(t, fault); !linuxerr.Equals(linuxerr.EIO, err) {
@@ -901,7 +902,7 @@ func TestFaultsWaitingForSameLoad(t *testing.T) {
 // loaded.
 func TestFaultWaitsForLoadUnlockedHuge(t *testing.T) {
 	ctx := contexttest.Context(t)
-	const hugePages = hostarch.HugePageSize / hostarch.PageSize
+	const hugePages = hugePageSize / checkpointimage.PageSize
 	rp := restorePages(ctx, t, restoreOpts{pages: 2 * hugePages, huge: true})
 	defer rp.finish(ctx, t)
 
@@ -974,7 +975,7 @@ func TestFaultWaitsForLoadUnlockedShared(t *testing.T) {
 // background read, which wait, take both of the pages file's slots.
 func TestFaultWaitingForLoadWokenByDecommit(t *testing.T) {
 	ctx := contexttest.Context(t)
-	const hugePages = hostarch.HugePageSize / hostarch.PageSize
+	const hugePages = hugePageSize / checkpointimage.PageSize
 	rp := restorePages(ctx, t, restoreOpts{pages: 2 * hugePages, huge: true})
 	defer rp.finish(ctx, t)
 
@@ -999,10 +1000,10 @@ func TestFaultWaitingForLoadWokenByDecommit(t *testing.T) {
 	// MADV_DONTNEED of all of the second huge page but its first page, then of
 	// its first page: each decommits part of the huge page in place.
 	within(t, rp, "MADV_DONTNEED", func() {
-		if err := rp.mm.Decommit(rp.page(hugePages+1), (hugePages-1)*hostarch.PageSize); err != nil {
+		if err := rp.mm.Decommit(rp.page(hugePages+1), (hugePages-1)*checkpointimage.PageSize); err != nil {
 			t.Fatalf("Decommit(pages %d-%d): %v", hugePages+1, 2*hugePages-1, err)
 		}
-		if err := rp.mm.Decommit(rp.page(hugePages), hostarch.PageSize); err != nil {
+		if err := rp.mm.Decommit(rp.page(hugePages), checkpointimage.PageSize); err != nil {
 			t.Fatalf("Decommit(page %d): %v", hugePages, err)
 		}
 	})
@@ -1049,7 +1050,7 @@ func pageFileRange(t *testing.T, mm *MemoryManager, addr hostarch.Addr) memmap.F
 	if !pseg.Ok() {
 		t.Fatalf("no pma maps %#x", addr)
 	}
-	return pseg.fileRangeOf(hostarch.AddrRange{addr, addr + hostarch.PageSize})
+	return pseg.fileRangeOf(hostarch.AddrRange{addr, addr + checkpointimage.PageSize})
 }
 
 // TestFaultWaitingForLoadHoldsNoReference checks that a fault waiting for its
@@ -1067,7 +1068,7 @@ func TestFaultWaitingForLoadHoldsNoReference(t *testing.T) {
 	// for a read that cannot start.
 	rp.pf.waitStarted(t, pagesOf(0, 256))
 	first := startFault(ctx, t, rp.mm, rp.page(256+3), hostarch.Read)
-	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/hostarch.PageSize))
+	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/checkpointimage.PageSize))
 	page := uint64(256 + 40)
 	second := startFault(ctx, t, rp.mm, rp.page(page), hostarch.Read)
 	waitForStacks(t, second, 2, loadWaitFrame)
@@ -1098,7 +1099,7 @@ func TestFaultWaitingForLoadOfFreedPages(t *testing.T) {
 	// pages wait for a read that cannot start.
 	rp.pf.waitStarted(t, pagesOf(0, 256))
 	first := startFault(ctx, t, rp.mm, rp.page(256+3), hostarch.Read)
-	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/hostarch.PageSize))
+	rp.pf.waitStarted(t, pagesOf(256, asyncLoadingMapUnit/checkpointimage.PageSize))
 	page := uint64(256 + 40)
 	second := startFault(ctx, t, rp.mm, rp.page(page), hostarch.Read)
 	waitForStacks(t, second, 2, loadWaitFrame)
@@ -1127,7 +1128,7 @@ func TestWriteFaultWaitingForLoadLeavesPageClean(t *testing.T) {
 	ctx := contexttest.Context(t)
 	rp := restorePages(ctx, t, restoreOpts{pages: 32, dirtyTracked: true})
 	defer rp.finish(ctx, t)
-	rp.mm.ArmDirtyTracking(hostarch.PageSize)
+	rp.mm.ArmDirtyTracking(checkpointimage.PageSize)
 
 	fault := startFault(ctx, t, rp.mm, rp.page(17), hostarch.Write)
 	if n := rp.mf.DirtyBytes(); n != 0 {

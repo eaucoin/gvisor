@@ -1,11 +1,14 @@
 # Licenses of gVisor's external dependencies, as declared in MODULE.bazel and
 # go.mod.
-# Regenerate with: make run TARGETS=//tools/licensecheck/main:licensecheck ARGS=--mode=fetch
-# Check completeness with ARGS=--mode=verify.
+# Regenerate with: bazel run //tools/licensecheck/main:licensecheck -- --mode=fetch
+# In the Make builder, use: make license-check ARGS=--mode=fetch
+# Check completeness with: make license-check
 # Entries whose license cannot be fetched automatically are maintained by hand and preserved
 # by --mode=fetch, so you can hand-edit the file for these.
 # license_source selects an immutable upstream notice for a pinned binary artifact;
 # changing its artifact URL/hash requires renewing that explicit source audit.
+# A local LicenseRef records terms reviewed from the artifact itself.
+# Re-audit these terms when the artifact URL or SHA256 changes.
 - dependency: abseil-cpp
   version: https://github.com/abseil/abseil-cpp/releases/download/20260817.0/abseil-cpp-20260817.0.tar.gz
   retrieved: "2026-10-06"
@@ -79,10 +82,10 @@
   sha256: cadcf7ea4efe3a68728893813643cebe1185e5b1d4be5b96245f65c9a4d5ea41
   license: MIT
 - dependency: bazel_lib
-  version: https://github.com/bazel-contrib/bazel-lib/releases/download/v3.2.2/bazel-lib-v3.2.2.tar.gz
-  retrieved: "2026-10-06"
-  commit: cac2d7855949d1b222fa26888892fbbe1d31015d
-  sha256: 3d62bf30b95b71a566d9ebca50ee78d370b12522d244235b41166f65b142705d
+  version: https://github.com/bazel-contrib/bazel-lib/releases/download/v3.4.0/bazel-lib-v3.4.0.tar.gz
+  retrieved: "2026-10-30"
+  commit: c511ac0a18bc16d98969b92b38fcea4ecbde96e9
+  sha256: 3f4abcf708b83ca040cb6b36fa5f8871d60f136b5f7d3c697b6da3343b9ec1da
   license: Apache-2.0
 - dependency: bazel_skylib
   version: https://github.com/bazelbuild/bazel-skylib/releases/download/1.9.2/bazel-skylib-1.9.2.tar.gz
@@ -90,6 +93,12 @@
   commit: 3de43ed45e1c7923d53c4db56ca3de3e46601580
   sha256: 37cdfbc6faefea94f7b37760a305c98c08981116c2bc9e821e3b423221fad8c8
   license: Apache-2.0
+- dependency: buildifier_prebuilt
+  version: https://github.com/keith/buildifier-prebuilt/releases/download/10.3.0.2/buildifier-prebuilt.10.3.0.2.tar.gz
+  retrieved: "2026-12-15"
+  commit: 7b3283de0afe9947b4e089a34ccb62abca5c6646
+  sha256: 3e213ee20ae264bc602a8d80f4256def35cf588dd7c36fa972cc10439d3d3a97
+  license: MIT
 - dependency: buildkite_pipeline_schema
   version: https://raw.githubusercontent.com/buildkite/pipeline-schema/3413455899dadd5f721f481ca247bc55e78bf5b9/schema.json
   retrieved: "2026-10-26"
@@ -174,12 +183,12 @@
   commit: f4b10eef3a7b114033d52c8d83ad43b105a150b3
   sha256: 2c8a2520ef58c3d2a6e9e0392ec2cea37adb17db4e00c903d48415fd809397f8
   license: Apache-2.0
-- dependency: envoy_api
-  version: https://github.com/envoyproxy/data-plane-api/archive/84e84367f2560cdb47b9bb78fd3e615feb80c3e4.tar.gz
-  retrieved: "2026-10-06"
-  commit: 84e84367f2560cdb47b9bb78fd3e615feb80c3e4
-  sha256: fc3e24880c8ff2ac1564e24aa6d691d2224feadc04f39bb8919a16f28f12eb14
-  license: Apache-2.0
+- dependency: cpplint
+  version: https://github.com/cpplint/cpplint/archive/refs/tags/2.0.2.tar.gz
+  retrieved: "2026-10-29"
+  commit: 350702a4d39395571bd118c9a3cff0a573488d61
+  sha256: fc6d0cd40f934b58e8e0bb5eb5f1f2b651880b5fbc0e93a54e6fb6503f733b3d
+  license: BSD-3-Clause
 - dependency: gazelle
   version: https://github.com/bazel-contrib/bazel-gazelle/releases/download/v0.51.3/bazel-gazelle-v0.51.3.tar.gz
   retrieved: "2026-09-25"
@@ -728,6 +737,12 @@
   commit: 217fd62d44a79db8f842113234ae9383b8374983
   sha256: b5922c5ceedb86debbb05a3c2c78616273c9f45f127dada540dbb1a61d7e0b02
   license: Apache-2.0
+- dependency: github.com/rakyll/hey
+  version: v0.1.5
+  retrieved: "2026-10-21"
+  commit: e64ec7a3ad1ef8bc828fe61e1fb324cc2e74c604
+  sha256: f5354b335ebda92ca7829cab90b6134daae4bf4e1d90ebc705fd3d7a529bcf0a
+  license: Apache-2.0
 - dependency: github.com/sirupsen/logrus
   version: v1.9.3
   retrieved: "2026-08-27"
@@ -783,10 +798,10 @@
   sha256: 55c8ce068257aa0d263aad7470113dafcd50f955ee754fc853c2fdcd31ad096f
   license: Apache-2.0
 - dependency: github_workflow_schema
-  version: https://raw.githubusercontent.com/SchemaStore/schemastore/166136b96a14f103a948053903e9339e63ad9170/src/schemas/json/github-workflow.json
-  retrieved: "2026-08-27"
-  commit: 166136b96a14f103a948053903e9339e63ad9170
-  sha256: 7499ccb3e75975504ea1ee7c70291e0c9f6c1f684678091d013061fe263e3ddb
+  version: https://raw.githubusercontent.com/SchemaStore/schemastore/498a42a4f41f467d8cdc36a5b5c546605a8935c3/src/schemas/json/github-workflow.json
+  retrieved: "2026-11-19"
+  commit: 498a42a4f41f467d8cdc36a5b5c546605a8935c3
+  sha256: 0528a890c1a6f4209444c421dbb752888a934a540f2a677146d78ed7f2321cbf
   license: Apache-2.0
 - dependency: go.opencensus.io
   version: v0.24.0
@@ -877,10 +892,16 @@
   sha256: 0077abedf9a4798c50e015045b5cc092b8001be6d994fc59781c4b0d6ae94507
   license: MIT
 - dependency: golang.org/x/crypto
-  version: v0.57.0
-  retrieved: "2026-10-07"
-  commit: 3f62bf119e84c6e35e8518a2958089ade622d1a3
-  sha256: 856c916b92f1fc5b53983c04f6249f632f56c47ebc003bbcdfc503500dfb58b8
+  version: v0.59.0
+  retrieved: "2026-11-23"
+  commit: 6c966a7517bfc4fa0f268afb1fe663013ed932a5
+  sha256: b5cff645013a39d6b3348dce3c53eb452de71309f9a6831c5b12b3f8d6caf1d2
+  license: BSD-3-Clause
+- dependency: golang.org/x/crypto/x509roots/fallback
+  version: v0.0.0-20261123192653-4dc4fb521066
+  retrieved: "2026-11-27"
+  commit: 4dc4fb521066771bf29f551e6bc3912493c58b7c
+  sha256: 6eb20fcbf98a5c09b60ae18e617bd8c914bee1c192c6569b52ac40c6b64f7236
   license: BSD-3-Clause
 - dependency: golang.org/x/exp
   version: v0.0.0-20250711185948-6ae5c78190dc
@@ -895,16 +916,16 @@
   sha256: 9bd73f186851c6229484f486981f608d16e2b86acbbef6f4f7cc0480a508a4a4
   license: BSD-3-Clause
 - dependency: golang.org/x/mod
-  version: v0.41.0
-  retrieved: "2026-10-07"
-  commit: d0a27b2d4a48460806692bf5c87fc157c3c65292
-  sha256: 201e678d0a35b18b246abe58d80017b75d60be21cbaf4cbb9e963b48872565a9
+  version: v0.43.0
+  retrieved: "2026-11-23"
+  commit: d4f320b9266480df5ed3d791e0c68e64c58c5dde
+  sha256: 11b3093d75f4fccd371a6f87f8739eb61671b293ad1e8fa1f33ba5d9206fb717
   license: BSD-3-Clause
 - dependency: golang.org/x/net
-  version: v0.60.0
-  retrieved: "2026-10-08"
-  commit: 18ece0ce30bc35fa81fe72028bf309bb3ff3f4a5
-  sha256: 052e0453db47a96ae9567503e7c95ea925ab52682cb1cec31250541f7160107e
+  version: v0.63.0
+  retrieved: "2026-11-23"
+  commit: e573c118f8a9bddf68306f814cd38dbe11bf7b10
+  sha256: e155ed7fbcd5c8b799daca68c0a7bdf31eb793bda052eda207d1faf25863fffc
   license: BSD-3-Clause
 - dependency: golang.org/x/oauth2
   version: v0.36.0
@@ -913,34 +934,34 @@
   sha256: 15bf65ff103e5dafc809d78cd037a1d1e88ccb8451824e851156002a13304504
   license: BSD-3-Clause
 - dependency: golang.org/x/sync
-  version: v0.23.0
-  retrieved: "2026-10-07"
-  commit: f75267d8412fc1dfd12b343644a7ea46e4d9c85d
-  sha256: c19a11baba5c1a093cb4fd2f6d0d8d79673c97a82cb0fe2d693c9b6ad84f0f82
+  version: v0.25.0
+  retrieved: "2026-11-23"
+  commit: 1f920df1e8fcf601d1aaf0f2ea500e1d2ccce105
+  sha256: c27da17d7e217dec0c2f8c715e5ce2b92815fa76fc08da13c41a73dd6a67dfe0
   license: BSD-3-Clause
 - dependency: golang.org/x/sys
-  version: v0.48.0
-  retrieved: "2026-10-07"
-  commit: 613e2570718ecde85c04e69ebd5585c3881c442c
-  sha256: 3a47e06431ba1e24d5b2aca3a7ce31fd13faff34df3e5d8e63f105ff9d0c1786
+  version: v0.50.0
+  retrieved: "2026-11-23"
+  commit: 00227f1d192842e243cba7763c1f9a1fcb1c4344
+  sha256: b115e8a144a7c9d1df3ffb8af20b283e162844b5b624a97ee342955cca69b9e6
   license: BSD-3-Clause
 - dependency: golang.org/x/telemetry
-  version: v0.0.0-20260924152758-ed294f943157
-  retrieved: "2026-10-07"
-  commit: ed294f9431572147af3f0aaa3fe932a93b698664
-  sha256: fd337baf7135f8e4c98ea04830184b23b81bd1f6b86c925f82a7d0fcbb54c971
+  version: v0.0.0-20261116191925-e77a43154acb
+  retrieved: "2026-11-23"
+  commit: e77a43154acb43940f8b0526a1ed64122397faa2
+  sha256: 2e2cff6262b94644f07ba0b14dc3386711d6998e4b778934f65f1375c8337f49
   license: BSD-3-Clause
 - dependency: golang.org/x/term
-  version: v0.46.0
-  retrieved: "2026-10-07"
-  commit: 6226200ed12cba417a9d9e799c2a7179d3fc0e27
-  sha256: 9147fdd982f1aed1392183d5b48055f4f74c85d496604766c7f0b1d3bbd61c7c
+  version: v0.48.0
+  retrieved: "2026-11-23"
+  commit: 91b12352ff53e31b89c322da2261ab29e7af83f1
+  sha256: 3f6dfe1b6031005d556ad54027c191636299aa4496fd631d1b1dcd23ada8bec7
   license: BSD-3-Clause
 - dependency: golang.org/x/text
-  version: v0.42.0
-  retrieved: "2026-10-07"
-  commit: fafe4a06967e06550e69ee42787d9902845d2a3f
-  sha256: a7b64e003056b6470303f408202098d8f3714a115f23091b8cac85edeb265476
+  version: v0.44.0
+  retrieved: "2026-11-23"
+  commit: 6070ac32abcdd1670599eeb3ee4d513c8184a513
+  sha256: e51c60a7d121a493048b1638023983ce183bd5d70df1db495423ce1415663202
   license: BSD-3-Clause
 - dependency: golang.org/x/time
   version: v0.15.0
@@ -949,10 +970,10 @@
   sha256: 8cfb20e915fa5d6c3fd264304233f8d71a3385e48a37819239c532ad9da27f84
   license: BSD-3-Clause
 - dependency: golang.org/x/tools
-  version: v0.51.0
-  retrieved: "2026-10-07"
-  commit: ea2f152dc35325e4b9b639583972375972350a84
-  sha256: 176a49a54ed781feb196235cc640f0454884f4e59d0b859ab4ecc9169cde513c
+  version: v0.53.0
+  retrieved: "2026-11-23"
+  commit: 611c7a41af35fc968bbb59e3b70933d90a04624c
+  sha256: 8709a234f7409f076fe077d6ff68952202a7a238b7212d094458efe988e7861c
   license: BSD-3-Clause
 - dependency: golang.org/x/xerrors
   version: v0.0.0-20220907171357-04be3eba64a2
@@ -1002,12 +1023,6 @@
   commit: a6b4a9f00b36c19af9997d68a1cf6e0b5b3d032c
   sha256: acc5c7c0fbed855c4aaa2d7c3c36fb82b0c15c28f4e151e3f679c2fc0aa404af
   license: Apache-2.0
-- dependency: google_root_pem
-  version: https://pki.goog/roots.pem
-  retrieved: "2026-08-25"
-  commit: ""
-  sha256: ""
-  license: NOASSERTION
 - dependency: googletest
   version: https://github.com/google/googletest/releases/download/v1.18.0/googletest-1.18.0.tar.gz
   retrieved: "2026-10-06"
@@ -1043,19 +1058,19 @@
     - Apache-2.0
     - MIT
 - dependency: grpc
-  version: https://github.com/grpc/grpc/archive/refs/tags/v1.84.0.tar.gz
-  retrieved: "2026-10-06"
-  commit: 3252a89f10d8e92997862167ca7d095ecda85973
-  sha256: 17a4d25717f4871eb71cfdf191f7491f66a59c8ebc782ab53d52fcbfc478959f
+  version: https://github.com/grpc/grpc/archive/refs/tags/v1.86.1.tar.gz
+  retrieved: "2026-12-15"
+  commit: a06dd0e97b42bebc077fb49c369bffe8308c578e
+  sha256: b53ea98ecd8f5faeb0243aa51e9890ebe2e3350c7c1fbb32b5704cea08d95f29
   license:
     - Apache-2.0
     - BSD-3-Clause
     - MPL-2.0
 - dependency: honnef.co/go/tools
-  version: v0.5.1
-  retrieved: "2026-10-21"
-  commit: 56172d41b117cc2c2f99f65fe0a790c8d7d7ea66
-  sha256: d728ff392fc5b6f676a30c36e9d0a5b85f6f2e06b4ebbb121c27d965cbdffa11
+  version: v0.8.2
+  retrieved: "2026-11-23"
+  commit: 54455593555daf6bfcf3c480faaada7de3145357
+  sha256: 9a35d66f729999f9ba90052c35cccfc23f35c5ee416232009c04d6321cda48db
   license:
     - BSD-3-Clause
     - MIT
@@ -1109,20 +1124,32 @@
   commit: f5dcbae736e5d7f83a35718e01be1a8e3010fa39
   sha256: 7ab5feffbf78557f626f2e3e3204788528394494715a30fc2070fcddc2051b7b
   license: BSD-2-Clause
+- dependency: libpluginstack
+  version: https://github.com/alipay/tldk/archive/cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88.tar.gz
+  retrieved: "2026-09-26"
+  commit: cec8ff773c2ee609a1fcbc389aecb4dbb4e3bb88
+  sha256: 00bc2824cbc3024c4e5514ebac7ecab6598dd60e444af9dfeece079bc5b96980
+  license:
+    - Apache-2.0
+    - BSD-3-Clause
+    - CC0-1.0
 - dependency: llvm
-  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.24/hermetic-llvm-v0.8.24.tar.gz
-  retrieved: "2026-10-02"
-  commit: 39e71f9391895169b05ccd62cbb1956ae5322ff3
-  sha256: 64d421959bba30cb3bcdd1e57a01b8ef2f12b93db3d1ab4a34fe5f4d2ca78aa4
+  version: https://github.com/hermeticbuild/hermetic-llvm/releases/download/v0.8.27/hermetic-llvm-v0.8.27.tar.gz
+  retrieved: "2026-11-13"
+  commit: c44867b992ec69b6caa2d2778e327e9c8fd85e4c
+  sha256: 54f3c47b5a8aef7bf8922fc2333d6d221fb6101102a447c95035da0f549f1460
   license: MIT
-- dependency: llvm-raw
-  version: https://github.com/llvm/llvm-project/archive/cb2f0d0a5f14c183e7182aba0f0e54a518de9e3f.tar.gz
-  retrieved: "2026-08-27"
-  commit: cb2f0d0a5f14c183e7182aba0f0e54a518de9e3f
-  sha256: e8ece380fdb57dc6f8e42df9db872a1ade5056c5379075e3e2f99c89200aea69
+- dependency: llvm-project
+  version: https://github.com/hermeticbuild/llvm-redist/releases/download/llvmorg-23.1.2-r1/llvm-project-23.1.2.src.tar.zst
+  retrieved: "2026-11-05"
+  commit: 85ac560262434c9ccfc0c183ec22d4138ed647fb
+  sha256: 271da53a2feb0cb221a9276a14268a3b76ad802c7fc8fb1098291a43b06e4c56
   license:
     - Apache-2.0 WITH LLVM-exception
-    - MIT
+    - BSD-3-Clause
+    - CC0-1.0
+    - NCSA
+    - Spencer-94
 - dependency: ltp
   version: https://github.com/linux-test-project/ltp/releases/download/20260930/ltp-full-20260930.tar.xz
   retrieved: "2026-10-22"
@@ -1141,11 +1168,19 @@
   commit: 2d4b4996f0bf52376704c49264164e166213159e
   sha256: dbad4a23abcca6171e47b79edc53bd6a41067a3b75f9e8b104656b459ff25046
   license: Apache-2.0
+- dependency: plugin_dpdk
+  version: https://github.com/DPDK/dpdk/archive/refs/tags/v18.11.tar.gz
+  retrieved: "2026-09-26"
+  commit: 0da7f445df445630c794897347ee360d6fe6348b
+  sha256: 0026a9bc67f37f07969101bdf72fd5921169b4744f765118e5db57cace645bee
+  license:
+    - BSD-3-Clause
+    - GPL-2.0-only
 - dependency: protobuf
-  version: https://github.com/protocolbuffers/protobuf/releases/download/v35.1/protobuf-35.1.bazel.tar.gz
-  retrieved: "2026-10-06"
-  commit: 35cd01f9fe9afbeea38cc7b979a3b6bfcde82c03
-  sha256: 75b7b0b36b630c7b6e3aeb07b2e58993fb9494fbb2b08bba0891aaa231d4e4d1
+  version: https://github.com/protocolbuffers/protobuf/releases/download/v37.0/protobuf-37.0.bazel.tar.gz
+  retrieved: "2026-12-15"
+  commit: 0ff1aa5eaf4fca1b1c1c6c857182328d02c475b3
+  sha256: d1d9b86d029c772cf8260a504fca9b258edd0df50cef9a0bdf354b265539d44b
   license: BSD-3-Clause
 - dependency: protoc-gen-validate
   version: https://github.com/bufbuild/protoc-gen-validate/archive/refs/tags/v1.3.0.tar.gz
@@ -1293,17 +1328,29 @@
   sha256: 58d31d097b72207702458bcd5927337e3428bad3f97d3075ff6c7b4ca13ecf50
   license: GPL-2.0-only
   license_source: https://raw.githubusercontent.com/qemu/qemu/98b060da3a4f92b2a994ead5b16a87e783baf77c/COPYING
+- dependency: rt_tests
+  version: https://www.kernel.org/pub/linux/utils/rt-tests/rt-tests-2.11.tar.xz
+  retrieved: "2026-11-02"
+  commit: ""
+  sha256: c01ce99d4b86a99ef83fb75ddc97ddd7669eb85996a2c35bc9ad9e83ecad47bc
+  license: GPL-2.0-only
 - dependency: rules_cc
   version: https://github.com/bazelbuild/rules_cc/releases/download/0.2.25/rules_cc-0.2.25.tar.gz
   retrieved: "2026-10-02"
   commit: 77064f0caa37d0fb2232f54feb5fba275aeebbd3
   sha256: bd7124a844d0403b4b353bcea34d6c8b2ba88dc26881c26c9ee668da89b71846
   license: Apache-2.0
+- dependency: rules_foreign_cc
+  version: https://github.com/bazel-contrib/rules_foreign_cc/releases/download/0.16.0/rules_foreign_cc-0.16.0.tar.gz
+  retrieved: "2026-09-26"
+  commit: 931cb33cf882380394a9c32dcd548259a2a0a357
+  sha256: 327b3fcacde97b9665424db2b6c37e6f8da59ecc783dc5b8683c69396f820a12
+  license: Apache-2.0
 - dependency: rules_go
-  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.63.0/rules_go-v0.63.0.zip
-  retrieved: "2026-09-29"
-  commit: 9792f1c079a7602347e0fd966542b6d6b35a6c64
-  sha256: c3e253237109ab2e2a8d3cb075688b98a6e6fce43d849849648e8e3a84f20d6f
+  version: https://github.com/bazel-contrib/rules_go/releases/download/v0.66.0/rules_go-v0.66.0.zip
+  retrieved: "2026-12-13"
+  commit: 10a759531aa6474114ffcc5a1d28fed26d8e2d8d
+  sha256: f27f6f8c2efc359ca23ee8c149180c75d6fefe6435236046c769fc387e8c8297
   license: Apache-2.0
 - dependency: rules_img
   version: https://github.com/bazel-contrib/rules_img/releases/download/v0.3.23/rules_img-v0.3.23.tar.gz
@@ -1364,6 +1411,18 @@
     - Apache-2.0
     - BSD-3-Clause
     - MIT
+- dependency: tar.bzl
+  version: https://github.com/bazel-contrib/tar.bzl/releases/download/v0.10.9/tar.bzl-v0.10.9.tar.gz
+  retrieved: "2026-11-07"
+  commit: 00abfca5723f527a2651c36d059188f702bbd392
+  sha256: 8a3b78120510962fc74b577aaaf52412537cfbc25c88a596a375bd409e66b98a
+  license: Apache-2.0
+- dependency: with_cfg.bzl
+  version: https://github.com/fmeum/with_cfg.bzl/releases/download/v1.1.0/with_cfg.bzl-v1.1.0.tar.gz
+  retrieved: "2026-12-07"
+  commit: 88acbb89a425d9dd503e8903f784a1c431427180
+  sha256: eb8e85492a7be76eb2dbd9dd136e8d5f182dffe3df19ace1ba641ad6330e3395
+  license: Apache-2.0
 - dependency: xds
   version: https://github.com/cncf/xds/archive/ee656c7534f5d7dc23d44dd611689568f72017a6.tar.gz
   retrieved: "2026-08-27"

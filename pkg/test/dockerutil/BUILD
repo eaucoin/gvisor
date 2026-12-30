@@ -5,17 +5,6 @@ package(
     licenses = ["notice"],
 )
 
-# We copy the `run_sniffer` binary here because `go:embed` can only embed
-# from the current directory or subdirectories, not parents of it.
-genrule(
-    name = "run_sniffer_bin",
-    srcs = [
-        "//tools/ioctl_sniffer:run_sniffer",
-    ],
-    outs = ["run_sniffer_copy"],
-    cmd = "cat < $(SRCS) > $@",
-)
-
 go_library(
     name = "dockerutil",
     testonly = 1,
@@ -26,10 +15,6 @@ go_library(
         "gpu.go",
         "profile.go",
     ],
-    embedsrcs = [
-        ":run_sniffer_bin",  # keep
-    ],
-    nogo = False,
     visibility = ["//:sandbox"],
     deps = [
         "//pkg/sync",
@@ -56,6 +41,13 @@ go_test(
 )
 
 go_test(
+    name = "shard_test",
+    size = "small",
+    srcs = ["shard_test.go"],
+    deps = [":dockerutil"],
+)
+
+go_test(
     name = "profile_test",
     size = "large",
     srcs = [
@@ -68,4 +60,11 @@ go_test(
     nogo = False,
     tags = ["manual"],
     visibility = ["//:sandbox"],
+)
+
+go_test(
+    name = "name_sharding_test",
+    size = "small",
+    srcs = ["name_sharding_test.go"],
+    embed = [":dockerutil"],
 )

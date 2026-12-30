@@ -19,8 +19,8 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/atomicbitops"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 )
 
 // holdYields has yields end only by a wake until the returned function is
@@ -43,7 +43,7 @@ func holdYields(t *testing.T) func() {
 func faultAt(t *testing.T, r *testPagesFile, l *testLoad, f *MemoryFile, fr memmap.FileRange, off uint64) (testRead, time.Duration) {
 	t.Helper()
 	at := time.Duration(r.nanotime())
-	done := awaitAsync(f, memmap.FileRange{fr.Start + off, fr.Start + off + hostarch.PageSize})
+	done := awaitAsync(f, memmap.FileRange{fr.Start + off, fr.Start + off + checkpointimage.PageSize})
 	waitForWaiters(t, l.apfl, 1)
 	r.waitSubmitted(int64(off))
 	for rd := r.advanceToNext(); rd.off != int64(off); rd = r.advanceToNext() {
@@ -133,7 +133,7 @@ func TestAsyncLoadYieldEnds(t *testing.T) {
 	t.Cleanup(func() { releaseAll(t, restored) })
 	r.waitPending()
 	for off := uint64(size - stride); off > 0; off -= stride {
-		if restored.IsLoaded(memmap.FileRange{fr.Start + off, fr.Start + off + hostarch.PageSize}) {
+		if restored.IsLoaded(memmap.FileRange{fr.Start + off, fr.Start + off + checkpointimage.PageSize}) {
 			break
 		}
 		if _, ok := r.readAt(int64(off)); ok {

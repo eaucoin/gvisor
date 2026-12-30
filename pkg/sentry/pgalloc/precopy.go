@@ -20,8 +20,8 @@ import (
 	"time"
 
 	"github.com/cespare/xxhash/v2"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 )
 
@@ -93,8 +93,8 @@ func (f *MemoryFile) StartPrecopy(pf *AsyncPagesFileSave) (*Precopy, error) {
 	return &Precopy{
 		amfs:   &asyncMemoryFileSave{f: f, pf: pf, sf: sf},
 		limit:  limit,
-		copies: make([]uint64, limit/hostarch.PageSize),
-		hashes: make([]uint64, limit/hostarch.PageSize),
+		copies: make([]uint64, limit/checkpointimage.PageSize),
+		hashes: make([]uint64, limit/checkpointimage.PageSize),
 	}, nil
 }
 
@@ -166,7 +166,7 @@ func (p *Precopy) Copy(s *DirtySet, deadline time.Time) (uint64, error) {
 	}
 	var n uint64
 	for _, d := range dirty {
-		for page := d.Start / hostarch.PageSize; page < d.End/hostarch.PageSize; page++ {
+		for page := d.Start / checkpointimage.PageSize; page < d.End/checkpointimage.PageSize; page++ {
 			p.copies[page] = copyUnknown
 		}
 		if !loaded {
@@ -184,8 +184,8 @@ func (p *Precopy) Copy(s *DirtySet, deadline time.Time) (uint64, error) {
 // p does not know (see lookup), intersected with fr, in increasing order.
 func (p *Precopy) forEachUnknown(fr memmap.FileRange, fn func(memmap.FileRange)) {
 	var run memmap.FileRange
-	for off := fr.Start; off < min(fr.End, p.limit); off += hostarch.PageSize {
-		if p.copies[off/hostarch.PageSize] != copyUnknown {
+	for off := fr.Start; off < min(fr.End, p.limit); off += checkpointimage.PageSize {
+		if p.copies[off/checkpointimage.PageSize] != copyUnknown {
 			if run.Length() != 0 {
 				fn(run)
 				run = memmap.FileRange{}
@@ -195,7 +195,7 @@ func (p *Precopy) forEachUnknown(fr memmap.FileRange, fn func(memmap.FileRange))
 		if run.Length() == 0 {
 			run.Start = off
 		}
-		run.End = off + hostarch.PageSize
+		run.End = off + checkpointimage.PageSize
 	}
 	// Pages at or beyond limit were never copied.
 	if fr.End > p.limit {
@@ -251,8 +251,8 @@ func (p *Precopy) copy(fr memmap.FileRange) uint64 {
 	pf.saveOff += fr.Length()
 	pf.mu.Unlock()
 	pf.stStatus.Notify(apsSTPending)
-	for page := fr.Start / hostarch.PageSize; page < fr.End/hostarch.PageSize; page++ {
-		p.copies[page] = 1 + off + page*hostarch.PageSize - fr.Start
+	for page := fr.Start / checkpointimage.PageSize; page < fr.End/checkpointimage.PageSize; page++ {
+		p.copies[page] = 1 + off + page*checkpointimage.PageSize - fr.Start
 	}
 	p.unhashed = append(p.unhashed, fr)
 	return fr.Length()
@@ -266,10 +266,10 @@ func (p *Precopy) Wait() error {
 	}
 	f := p.amfs.f
 	for _, fr := range p.unhashed {
-		page := fr.Start / hostarch.PageSize
+		page := fr.Start / checkpointimage.PageSize
 		f.forEachMappingSlice(fr, func(bs []byte) {
-			for ; len(bs) != 0; bs = bs[hostarch.PageSize:] {
-				p.hashes[page] = xxhash.Sum64(bs[:hostarch.PageSize])
+			for ; len(bs) != 0; bs = bs[checkpointimage.PageSize:] {
+				p.hashes[page] = xxhash.Sum64(bs[:checkpointimage.PageSize])
 				page++
 			}
 		})
@@ -286,7 +286,7 @@ func (p *Precopy) lookup(off uint64) (pagesOff, hash uint64, hasCopy, known bool
 	if off >= p.limit {
 		return 0, 0, false, false
 	}
-	page := off / hostarch.PageSize
+	page := off / checkpointimage.PageSize
 	switch c := p.copies[page]; c {
 	case 0:
 		return 0, 0, false, true

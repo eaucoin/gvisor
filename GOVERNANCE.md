@@ -5,6 +5,7 @@ a secure isolation boundary between untrusted workloads and the host operating
 system, without imposing the overhead or the operational complexity of a virtual
 machine. This document explains how the project is run.
 
+*   [CNCF](#cncf)
 *   [Values](#values)
 *   [Contributors](#contributors)
 *   [Maintainers](#maintainers)
@@ -16,11 +17,24 @@ machine. This document explains how the project is run.
 *   [Communication channels](#communication-channels)
 *   [Code of Conduct](#code-of-conduct)
 *   [Security Response Team](#security-response-team)
-    *   [Security disclosure](#security-disclosure)
 *   [Voting](#voting)
     *   [Org-balanced voting](#org-balanced-voting)
 *   [When to evolve this governance](#when-to-evolve-this-governance)
 *   [Modifying this charter](#modifying-this-charter)
+
+## CNCF
+
+gVisor is a [Cloud Native Computing Foundation (CNCF)](https://www.cncf.io/)
+Sandbox project, organized as gVisor Series of LF Projects, LLC. For the
+trademark policy and other project policies, see
+[lfprojects.org/policies](https://lfprojects.org/policies/).
+
+The project follows the
+[CNCF charter](https://github.com/cncf/foundation/blob/main/charter.md) and CNCF
+policies. Within the scope of these policies, the gVisor project governs itself
+as described in this document. The maintainers administer the project's
+resources, such as the GitHub repository, the website, CI infrastructure, and
+communication channels, on behalf of the project.
 
 ## Values
 
@@ -70,12 +84,12 @@ project and build trust in the community.
 ## Maintainers
 
 gVisor maintainers have approval authority on the
-[project GitHub repository](https://github.com/google/gvisor). They review and
+[project GitHub repository](https://github.com/gvisor/gvisor). They review and
 approve changes, and can assign issues and add additional reviewers. The current
 maintainers are listed in
-[MAINTAINERS.md](https://github.com/google/gvisor/tree/master/MAINTAINERS.md),
+[MAINTAINERS.md](https://github.com/gvisor/gvisor/tree/master/MAINTAINERS.md),
 which is generated from
-[`governance/maintainers.yaml`](https://github.com/google/gvisor/tree/master/governance/maintainers.yaml).
+[`governance/maintainers.yaml`](https://github.com/gvisor/gvisor/tree/master/governance/maintainers.yaml).
 Maintainers collectively manage the project's resources and contributors.
 
 Any maintainer may approve a change, regardless of their affiliation, and no
@@ -110,9 +124,9 @@ To become a maintainer you need to demonstrate the following:
     code review, etc),
 *   understanding of the project's codebase and coding and documentation style.
 
-A new maintainer must be proposed by an existing maintainer by sending a message
-to the [gvisor-dev](mailto:gvisor-dev@googlegroups.com) mailing list. The
-nomination is approved by a majority vote of existing maintainers, subject to
+A new maintainer must be proposed by an existing maintainer in one of the public
+[communication channels](#communication-channels). The nomination is approved by
+a majority vote of existing maintainers, subject to
 [org-balanced voting](#org-balanced-voting).
 
 Existing maintainers will also pro-actively identify contributors who have
@@ -125,7 +139,7 @@ group. Where two candidates are comparably qualified, maintainers should prefer
 the candidate whose employer is less represented in the current roster.
 
 Maintainers who are selected will be added to
-[`governance/maintainers.yaml`](https://github.com/google/gvisor/tree/master/governance/maintainers.yaml),
+[`governance/maintainers.yaml`](https://github.com/gvisor/gvisor/tree/master/governance/maintainers.yaml),
 granted the necessary GitHub rights, and offered access to the project's private
 maintainer channels.
 
@@ -154,7 +168,7 @@ A maintainer who steps back from active participation is converted to
 Emeritus maintainers are recognized for their past contributions and may still
 be consulted on project matters, but do not have voting rights or merge access.
 Emeritus maintainers are listed in a separate section of
-[MAINTAINERS.md](https://github.com/google/gvisor/tree/master/MAINTAINERS.md).
+[MAINTAINERS.md](https://github.com/gvisor/gvisor/tree/master/MAINTAINERS.md).
 
 An emeritus maintainer may be reinstated to active maintainer status by a simple
 majority vote of existing maintainers, subject to
@@ -181,11 +195,15 @@ announced ahead of time via the
 on the [community calendar](https://gvisor.dev/community/). Anyone can join.
 Time zones permitting, maintainers are expected to participate.
 
-Maintainers will also have closed meetings in order to discuss security reports
-or Code of Conduct violations. Such meetings should be scheduled by any
-maintainer on receipt of a security issue or Code of Conduct report. All current
-maintainers must be invited to such closed meetings, except for any maintainer
-who is accused of a Code of Conduct violation.
+Maintainers will also have closed meetings in order to discuss Code of Conduct
+violations. Such meetings should be scheduled by any maintainer on receipt of a
+Code of Conduct report. All current maintainers must be invited to such closed
+meetings, except maintainers who are excluded under the
+[Code of Conduct](#code-of-conduct) section.
+
+The [Security Response Team](#security-response-team) has closed meetings in
+order to discuss security reports. The [security policy](SECURITY.md) specifies
+who can get information about an issue under embargo.
 
 ## Communication channels
 
@@ -194,22 +212,22 @@ The project maintains the following channels:
 *   [gvisor-users](mailto:gvisor-users@googlegroups.com): public, general
     purpose user list, used for announcements and meeting invitations.
 *   [gvisor-dev](mailto:gvisor-dev@googlegroups.com): public, general purpose
-    development list. Maintainer nominations and votes are held here.
+    development list.
 *   [#gvisor](https://cloud-native.slack.com/archives/C0CCKLKSN31): public Slack
     channel in the CNCF workspace, for user questions and general discussion.
 *   [#gvisor-dev](https://cloud-native.slack.com/archives/C0CCZ4S4V62): public
     Slack channel in the CNCF workspace, for development discussion.
-*   [GitHub issues](https://github.com/google/gvisor/issues): public bug reports
+*   [GitHub issues](https://github.com/gvisor/gvisor/issues): public bug reports
     and feature requests.
-*   [gvisor-security](mailto:gvisor-security@googlegroups.com): **private**
-    security list. Access is restricted to maintainers of the core gVisor
-    project, subject to the [security disclosure](#security-disclosure) policy
-    below. It is private so that vulnerabilities can be fixed before they are
-    disclosed publicly.
-*   [GitHub security advisories](https://github.com/google/gvisor/security/advisories):
+*   [GitHub security advisories](https://github.com/gvisor/gvisor/security/advisories):
     **private** vulnerability reporting via GitHub. Reports are visible only to
-    the reporter and the Security Response Team until disclosed, subject to the
-    [security disclosure](#security-disclosure) policy below.
+    the reporter, the Security Response Team, and the contributors that the
+    [security policy](SECURITY.md) permits, until disclosed. They are private so
+    that vulnerabilities can be fixed before they are disclosed publicly.
+*   [Security distributor list](g3doc/security_distributors.md): **private**
+    list for early notification of security issues under embargo. It is private
+    because its messages contain vulnerabilities that are not yet disclosed.
+    Organizations that meet the published criteria can apply.
 *   [gvisor-syzkaller](mailto:gvisor-syzkaller@googlegroups.com): **private**
     syzkaller bug tracking list. It is private because automated fuzzing reports
     may contain undisclosed vulnerabilities. Access is not limited to
@@ -225,48 +243,38 @@ and accept it in your email.
 All participation in the gVisor project, including in the communication channels
 listed above, is governed by the [Code of Conduct](CODE_OF_CONDUCT.md).
 
-Code of Conduct violations by community members will be reported and resolved as
-described in that document. Maintainers will discuss reports in private. If a
-maintainer is directly involved in a report, that maintainer is excluded from
-the discussion, and the remaining maintainers will designate two uninvolved
-maintainers to resolve it.
+The CNCF Code of Conduct describes how to report violations. The CNCF Code of
+Conduct Committee sends reports about incidents within gVisor to the
+maintainers, who act as the project's Code of Conduct responders. They handle
+reports as the
+[CNCF Code of Conduct Committee jurisdiction policy](https://github.com/cncf/foundation/blob/main/code-of-conduct/coc-committee-jurisdiction-policy.md)
+and the
+[CNCF incident resolution procedures](https://github.com/cncf/foundation/blob/main/code-of-conduct/coc-incident-resolution-procedures.md)
+describe.
+
+Maintainers discuss reports in private. A maintainer who is directly involved in
+a report, or has a hard conflict of interest as defined in the CNCF incident
+resolution procedures, is excluded from the discussion and from votes about that
+report, and does not count toward the total for those votes, including
+organizational votes. A soft conflict of interest, such as working for the same
+employer as a person involved, does not exclude a maintainer, but the maintainer
+discloses it to the other maintainers. The maintainers who are not excluded
+designate two of them to resolve the report. If fewer than two maintainers are
+not excluded, or when the jurisdiction policy requires it, the maintainers
+transfer the report to the CNCF Code of Conduct Committee.
 
 ## Security Response Team
 
 The maintainers appoint a Security Response Team to handle security reports. It
-currently consists of those maintainers subscribed to the
-[gvisor-security](mailto:gvisor-security@googlegroups.com) list; individual
-maintainers opt to participate based on need and expertise. The maintainers will
-review who is assigned to this at least once a year.
+currently consists of those maintainers with access to the non-public
+[GitHub security advisories](https://github.com/gvisor/gvisor/security/advisories)
+of the project; individual maintainers opt to participate based on need and
+expertise. The maintainers will review who is assigned to this at least once a
+year.
 
 The Security Response Team is responsible for handling all reports of security
-holes and breaches according to the [security policy](SECURITY.md), and for the
-disclosure process described below.
-
-### Security disclosure
-
-Security issues reach the team either through external reports to the security
-list or GitHub security advisories, or through internal project audits. Access
-to the list, to non-public advisories, and to audit results is limited to the
-Security Response Team.
-
-Once the team becomes aware of a potential security issue, they will assess the
-scope and potential impact. If reported externally, they will determine a
-reasonable embargo period with the reporter.
-
-During the embargo period, the team will prioritize a fix for the security
-issue. They may choose to disclose the issue to additional trusted contributors
-in order to facilitate a fix, subjecting them to the embargo, or notify affected
-users in order to give them an advanced opportunity to mitigate the issue. The
-inclusion of specific users in this disclosure is left to the discretion of the
-maintainers and contributors involved, and depends on the scale of known project
-use and exposure.
-
-Once a fix is widely available or the embargo period ends, the team will make
-technical details about the vulnerability and associated fixes available.
-
-Please follow the [security issue reporting rules](SECURITY.md) when reporting
-security issues.
+holes and breaches. The [security policy](SECURITY.md) gives the rules for
+reports, embargo, and disclosure.
 
 ## Voting
 
@@ -274,10 +282,10 @@ While most business in gVisor is conducted by
 "[lazy consensus](https://community.apache.org/committers/lazyConsensus.html)",
 periodically the maintainers may need to vote on specific actions or changes.
 
-A vote can be taken on the [gvisor-dev](mailto:gvisor-dev@googlegroups.com)
-mailing list, or in private among the maintainers for security or conduct
-matters. Votes may also be taken at a community meeting. Any maintainer may
-demand a vote be taken.
+A vote can be taken in one of the public
+[communication channels](#communication-channels), or in private among the
+maintainers for security or conduct matters. Votes may also be taken at a
+community meeting. Any maintainer may demand a vote be taken.
 
 Most votes require a simple majority of all active maintainers to succeed,
 except where otherwise noted. Two-thirds majority votes mean at least two-thirds
@@ -309,9 +317,9 @@ organization voted.
 
 **Determining organization.** A maintainer's organization is their current
 employer as recorded in
-[`governance/maintainers.yaml`](https://github.com/google/gvisor/tree/master/governance/maintainers.yaml)
+[`governance/maintainers.yaml`](https://github.com/gvisor/gvisor/tree/master/governance/maintainers.yaml)
 and rendered in
-[MAINTAINERS.md](https://github.com/google/gvisor/tree/master/MAINTAINERS.md).
+[MAINTAINERS.md](https://github.com/gvisor/gvisor/tree/master/MAINTAINERS.md).
 Independent contractors and self-employed contributors are each treated as their
 own organization. Companies that own one another are treated as a single
 organization. If a maintainer's affiliation is unclear, the Maintainer Council

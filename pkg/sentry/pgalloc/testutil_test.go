@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -46,6 +44,11 @@ import (
 // self-describing patterns, saving and loading through stateio, an invariant
 // check, and a pages file reader that models a storage device in virtual
 // time.
+
+const (
+	page         = checkpointimage.PageSize
+	hugePageSize = 512 * page
+)
 
 // testMemoryFileOpts are options to newTestMemoryFile.
 type testMemoryFileOpts struct {
@@ -130,9 +133,9 @@ func writePattern(t *testing.T, f *MemoryFile, fr memmap.FileRange, gen uint64) 
 	t.Helper()
 	off := fr.Start
 	f.forEachMappingSlice(fr, func(bs []byte) {
-		for i := 0; i < len(bs); i += hostarch.PageSize {
-			patternPage(bs[i:i+hostarch.PageSize], off, gen)
-			off += hostarch.PageSize
+		for i := 0; i < len(bs); i += checkpointimage.PageSize {
+			patternPage(bs[i:i+checkpointimage.PageSize], off, gen)
+			off += checkpointimage.PageSize
 		}
 	})
 }
@@ -143,7 +146,7 @@ type pageGens map[uint64]uint64
 
 // set records that every page in fr has generation gen.
 func (g pageGens) set(fr memmap.FileRange, gen uint64) {
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		if gen == 0 {
 			delete(g, off)
 		} else {
@@ -172,10 +175,10 @@ func (g pageGens) checkPages(t *testing.T, f *MemoryFile, fr memmap.FileRange) {
 	if _, err := safemem.CopySeq(safemem.BlockSeqOf(safemem.BlockFromSafeSlice(data)), ims); err != nil {
 		t.Fatalf("reading %v: %v", fr, err)
 	}
-	want := make([]byte, hostarch.PageSize)
+	want := make([]byte, checkpointimage.PageSize)
 	bad := 0
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
-		got := data[off-fr.Start:][:hostarch.PageSize]
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
+		got := data[off-fr.Start:][:checkpointimage.PageSize]
 		gen := g[off]
 		patternPage(want, off, gen)
 		if !bytes.Equal(got, want) {
@@ -186,7 +189,7 @@ func (g pageGens) checkPages(t *testing.T, f *MemoryFile, fr memmap.FileRange) {
 		}
 	}
 	if bad != 0 {
-		t.Errorf("%d of %d pages in %v differ", bad, fr.Length()/hostarch.PageSize, fr)
+		t.Errorf("%d of %d pages in %v differ", bad, fr.Length()/checkpointimage.PageSize, fr)
 	}
 }
 

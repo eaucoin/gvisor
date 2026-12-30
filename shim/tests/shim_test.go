@@ -26,7 +26,7 @@ import (
 	"time"
 
 	eventtypes "github.com/containerd/containerd/api/events"
-	task "github.com/containerd/containerd/api/runtime/task/v2"
+	task "github.com/containerd/containerd/api/runtime/task/v3"
 	tasktype "github.com/containerd/containerd/api/types/task"
 	typeurl "github.com/containerd/typeurl/v2"
 	specs "github.com/opencontainers/runtime-spec/specs-go"
@@ -174,7 +174,7 @@ func TestCreateContainerWithoutType(t *testing.T) {
 	}
 }
 
-func createAndWaitForContainer(ctx context.Context, client task.TaskService, container *shimutils.Container, opts *anypb.Any) error {
+func createAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, container *shimutils.Container, opts *anypb.Any) error {
 	errGroup := errgroup.Group{}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -221,7 +221,7 @@ func createAndWaitForContainer(ctx context.Context, client task.TaskService, con
 	return errGroup.Wait()
 }
 
-func startAndWaitForContainer(ctx context.Context, client task.TaskService, containerID string, containerd *shimutils.MockContainerd) error {
+func startAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
 	errGroup := errgroup.Group{}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -254,7 +254,7 @@ func startAndWaitForContainer(ctx context.Context, client task.TaskService, cont
 	return errGroup.Wait()
 }
 
-func killAndWaitForContainer(ctx context.Context, client task.TaskService, containerID string, containerd *shimutils.MockContainerd) error {
+func killAndWaitForContainer(ctx context.Context, client task.TTRPCTaskService, containerID string, containerd *shimutils.MockContainerd) error {
 	errGroup := errgroup.Group{}
 
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -286,7 +286,7 @@ func killAndWaitForContainer(ctx context.Context, client task.TaskService, conta
 // setupSandbox is a helper that creates and starts a new sandbox container
 // using the provided MockContainerd. It returns the created container and the
 // task service client. It fails the test if any setup step fails.
-func setupSandbox(t *testing.T, containerd *shimutils.MockContainerd) (*shimutils.Container, task.TaskService) {
+func setupSandbox(t *testing.T, containerd *shimutils.MockContainerd) (*shimutils.Container, task.TTRPCTaskService) {
 	t.Helper()
 	sandboxSpec := shimutils.NewSandboxSpec()
 	sandbox, err := shimutils.NewContainer(sandboxSpec, containerd)
@@ -376,8 +376,9 @@ func TestPauseResumeSandbox(t *testing.T) {
 	}
 }
 
-// TestPidsSandbox verifies that we can query the list of processes (PIDs)
-// running inside a sandbox, and that it returns at least one valid PID.
+// TestPidsSandbox verifies that querying the list of PIDs of a sandbox returns
+// only the PID that State reports for the sandbox process, and not the PIDs
+// that processes have inside the sandbox.
 func TestPidsSandbox(t *testing.T) {
 	for _, tc := range []testCase{
 		{
@@ -402,11 +403,13 @@ func TestPidsSandbox(t *testing.T) {
 				t.Fatalf("failed to get pids: %v", err)
 			}
 
-			if len(pidsResp.Processes) == 0 {
-				t.Fatalf("expected at least one pid, got 0")
+			stateResp, err := client.State(t.Context(), &task.StateRequest{ID: sandbox.ID()})
+			if err != nil {
+				t.Fatalf("failed to get state: %v", err)
 			}
-
-			t.Logf("Pids in sandbox: %+v", pidsResp.Processes)
+			if len(pidsResp.Processes) != 1 || pidsResp.Processes[0].Pid != stateResp.Pid {
+				t.Fatalf("got pids %+v, want only the sandbox process (PID %d)", pidsResp.Processes, stateResp.Pid)
+			}
 
 			if err := killAndWaitForContainer(t.Context(), client, sandbox.ID(), containerd); err != nil {
 				t.Fatalf("failed to kill sandbox: %v", err)
@@ -522,6 +525,19 @@ func TestExecContainer(t *testing.T) {
 
 			if err := startAndWaitForContainer(t.Context(), client, container.ID(), containerd); err != nil {
 				t.Fatalf("failed to start container: %v", err)
+			}
+
+			// Just the sentry PID.
+			pidsResp, err := client.Pids(t.Context(), &task.PidsRequest{ID: container.ID()})
+			if err != nil {
+				t.Fatalf("failed to get pids: %v", err)
+			}
+			stateResp, err := client.State(t.Context(), &task.StateRequest{ID: sandbox.ID()})
+			if err != nil {
+				t.Fatalf("failed to get sandbox state: %v", err)
+			}
+			if len(pidsResp.Processes) != 1 || pidsResp.Processes[0].Pid != stateResp.Pid {
+				t.Errorf("got pids %+v, want only the sandbox process (PID %d)", pidsResp.Processes, stateResp.Pid)
 			}
 
 			procSpec := &specs.Process{

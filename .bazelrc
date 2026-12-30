@@ -12,17 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+# Run 4x HOST_CPUS worth of parallel jobs.
+build --jobs=HOST_CPUS*4
+
 # Ensure a strong hash function.
 startup --host_jvm_args=-Dbazel.DigestFunction=SHA256
+
+# With a private registry, pass --module_mirrors= to skip this public mirror.
+common --module_mirrors=https://bcr.cloudflaremirrors.com
 
 # Start Python programs with the declared interpreter, without requiring a host
 # Python interpreter to bootstrap it.
 build --@rules_python//python/config_settings:bootstrap_impl=script
 
-# Build with C++17.
-# com_google_protobuf is compiled with a few warnings.
-build --cxxopt=-std=c++17 --cxxopt=-Wno-error=maybe-uninitialized
-build --host_cxxopt=-std=c++17 --host_cxxopt=-Wno-error=maybe-uninitialized
+# Build C with GNU17 and C++ with C++17.
+build --conlyopt=-std=gnu17 --cxxopt=-std=c++17
+build --host_conlyopt=-std=gnu17 --host_cxxopt=-std=c++17
+
+# Build C/C++ sources in the main repository (labels that start with "//")
+# without C++ exceptions. External dependencies keep their own flags.
+build --per_file_copt=^//@-fno-exceptions
+build --host_per_file_copt=^//@-fno-exceptions
+
+# Libraries such as GoogleTest export third-party headers through cc_library's
+# includes attribute. Treat those directories as system headers so that a
+# warning in an included dependency does not fail a gVisor build under -Werror.
+build --features=system_include_paths --host_features=system_include_paths
 
 # Display the current git revision in the info block.
 build --stamp --workspace_status_command tools/workspace_status.sh
@@ -31,34 +46,92 @@ build:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:
 test:race --@io_bazel_rules_go//go/config:race --@io_bazel_rules_go//go/config:pure=false
 
 # Build with the runtime lock-order checker (the "lockdep" go build tag).
-build:lockdep --define=lockdep=true
-test:lockdep --define=lockdep=true
+build:lockdep --//tools:enable_lockdep
 
 build --@io_bazel_rules_go//go/config:pure
 test --@io_bazel_rules_go//go/config:pure
 
 # Set bazel_rule as non-pure when cgo is used.
-build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --define=plugin_tldk=true --define=network_plugins=true
+build:plugin-tldk --@io_bazel_rules_go//go/config:pure=false --//external/tools/plugin-stack:tldk
 
 # By default, exclude nogo targets from building. They will still be included
 # by default for all tests.
 build --build_tag_filters=-nogo
 
+# Build the package targets and run their unit tests.
+test:unit-tests --test_tag_filters=-nogo,-requires-kvm --build_tag_filters=-nogo,-network_plugins
+test:unit-tests //:all //pkg/... //tools/... //runsc/...
+test:unit-tests //vdso/... //sandboxexec/... //examples/... //test/runner/... //test/trace/...
+test:unit-tests //test/secfuzz:secfuzz_test
+
 # Select the ordinary syscall tests used by public CI.
 test:syscalls-amd64 --test_tag_filters=-allsave,-runsc_slimvm
+# Select the AMD64 syscall tests run under lockdep (gVisor platforms only,
+# excluding save/restore and nogotsan tests).
+test:syscalls-amd64-lockdep --test_tag_filters=-allsave,-runsc_slimvm,-nogotsan
 test:syscalls-arm64 --test_tag_filters=-allsave,runsc_ptrace,runsc_systrap
-build:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
-build:syscalls-arm64-64k --//tools/bazeldefs:page_size=64k
+# ARM64 binaries support both 4K and 64K pages, so 64K page hosts run the same
+# binaries as 4K page hosts; only the selected platforms differ.
+test:syscalls-arm64-64k --test_tag_filters=-allsave,runsc_systrap
 
 # Set flags for x86_64.
-build:x86_64 --crosstool_top=@crosstool//:toolchains
 build:x86_64 --cpu=k8
 build:x86_64 --platforms=//tools/bazeldefs:linux_amd64
 
 # Set flags for aarch64.
-build:aarch64 --crosstool_top=@crosstool//:toolchains
 build:aarch64 --cpu=aarch64
 build:aarch64 --platforms=//tools/bazeldefs:linux_arm64
+
+# Keep remote connections healthy.
+common:remote --grpc_keepalive_time=10s
+common:remote --experimental_remote_execution_keepalive
+
+# Allow an uncached LLVM source archive to finish downloading.
+common:remote --remote_timeout=120
+
+# Use BuildBuddy for all remote APIs.
+common:remote --bes_results_url=https://app.buildbuddy.io/invocation/
+common:remote --bes_backend=grpcs://remote.buildbuddy.io
+common:remote --experimental_remote_downloader=grpcs://remote.buildbuddy.io
+common:remote --remote_cache=grpcs://remote.buildbuddy.io
+common:remote --remote_executor=grpcs://remote.buildbuddy.io
+
+# Use the Linux execution platform's standard system paths.
+common:remote --action_env=PATH=/bin:/usr/bin
+
+# Minimize network traffic.
+common:remote --remote_cache_compression
+common:remote --experimental_remote_cache_chunking
+
+# Builds cannot use minimal: with it, the files that a build requests are not
+# in bazel-bin, so a person or script that builds a target cannot use its
+# outputs. Tests can: the BuildBuddy invocation page shows their logs, and
+# downloading the outputs of many test runs can fill a coordinator's disk.
+common:remote --remote_download_outputs=toplevel
+test:remote --remote_download_outputs=minimal
+
+# Record remote builds for cache and execution diagnostics.
+common:remote --remote_grpc_log=bazel-remote-grpc.log
+common:remote --execution_log_compact_file=execution_log.binpb.zst
+common:remote --noslim_profile
+common:remote --experimental_profile_include_target_label
+common:remote --experimental_profile_include_primary_output
+
+# Keep remote backends fed; throttling also waits for remote uploads.
+# https://github.com/bazelbuild/bazel/issues/28734
+common:remote --noexperimental_throttle_remote_action_building
+common:remote --jobs=400
+
+# remote selects no executors; remote_<arch> selects the executors'
+# architecture. It makes their Linux toolchains available for remote actions
+# and, since Bazel defaults the target platform to the client host, makes
+# tests target that platform too.
+common:remote_amd64 --config=remote
+common:remote_amd64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_amd64
+test:remote_amd64 --platforms=//tools/bazeldefs:rbe_linux_amd64
+common:remote_arm64 --config=remote
+common:remote_arm64 --extra_execution_platforms=//tools/bazeldefs:rbe_linux_arm64
+test:remote_arm64 --platforms=//tools/bazeldefs:rbe_linux_arm64
 
 # Use prebuilt protoc to speed up builds.
 common --@com_google_protobuf//bazel/toolchains:prefer_prebuilt_protoc

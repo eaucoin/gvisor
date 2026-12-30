@@ -39,6 +39,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/socket/netstack"
 	"gvisor.dev/gvisor/pkg/sentry/socket/unix/transport"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
+	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/syserr"
 	"gvisor.dev/gvisor/pkg/usermem"
 	"gvisor.dev/gvisor/pkg/waiter"
@@ -65,6 +66,11 @@ type Socket struct {
 	// bound, they cannot be modified.
 	abstractName  string
 	abstractBound bool
+
+	// bindMu serializes Bind, so that the endpoint's bound state that Bind
+	// checks before reserving an address or creating a socket file holds
+	// until Bind binds the endpoint.
+	bindMu sync.Mutex `state:"nosave"`
 }
 
 var _ = socket.Socket(&Socket{})
@@ -152,7 +158,9 @@ func (s *Socket) GetSockOpt(t *kernel.Task, level, name int, _ hostarch.Addr, ou
 func (s *Socket) blockingAccept(t *kernel.Task, peerAddr *transport.Address) (transport.Endpoint, *syserr.Error) {
 	// Register for notifications.
 	e, ch := waiter.NewChannelEntry(waiter.ReadableEvents)
-	s.EventRegister(&e)
+	if err := s.EventRegister(&e); err != nil {
+		return nil, syserr.FromError(err)
+	}
 	defer s.EventUnregister(&e)
 
 	// Try to accept the connection; if it fails, then wait until we get a
@@ -228,6 +236,15 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		return syserr.ErrInvalidArgument
 	}
 
+	// A bound socket fails before any address is reserved or any socket file
+	// is created. Only Bind binds the endpoint, so with bindMu held, binding
+	// it below cannot fail because it is bound.
+	s.bindMu.Lock()
+	defer s.bindMu.Unlock()
+	if addr, _ := s.ep.GetLocalAddress(); addr.Addr != "" {
+		return syserr.ErrAlreadyBound
+	}
+
 	// If path is empty, the socket is autobound to an abstract address.
 	if isAbstract(p) {
 		// Abstract socket. See net/unix/af_unix.c:unix_bind_abstract().
@@ -277,9 +294,10 @@ func (s *Socket) Bind(t *kernel.Task, sockaddr []byte) *syserr.Error {
 		return syserr.FromError(err)
 	}
 	if err := s.ep.Bind(transport.Address{Addr: p}); err != nil {
-		if unlinkErr := t.Kernel().VFS().UnlinkAt(t, t.Credentials(), &pop); unlinkErr != nil {
-			log.Warningf("failed to unlink socket file created for bind(%q): %v", p, unlinkErr)
-		}
+		// The checks above rule this out. The socket file stays: by now,
+		// another task may have put a different file at the path, and bind
+		// never removes a file.
+		log.Warningf("bind(%q) failed after creating the socket file: %v", p, err)
 		return err
 	}
 	return nil
@@ -673,6 +691,15 @@ func (s *Socket) SendMsg(t *kernel.Task, src usermem.IOSequence, to []byte, flag
 				w.Control.Credentials = control.MakeCreds(t)
 			}
 		}
+	}
+
+	// CopyInTo does not call w for an empty src, so send empty packets directly.
+	if src.NumBytes() == 0 && s.stype != linux.SOCK_STREAM {
+		n, notify, err := s.ep.SendMsg(t, [][]byte{}, w.Control, w.To)
+		if notify != nil {
+			notify()
+		}
+		return int(n), err
 	}
 
 	n, err := src.CopyInTo(t, &w)

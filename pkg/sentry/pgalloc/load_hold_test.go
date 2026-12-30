@@ -19,9 +19,9 @@ import (
 	"time"
 
 	"google.golang.org/protobuf/proto"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	pgallocpb "gvisor.dev/gvisor/pkg/sentry/pgalloc/pgalloc_metadata_go_proto"
+	"gvisor.dev/gvisor/pkg/sentry/state/checkpointimage"
 )
 
 // startHeldLoad starts loading an image of size bytes, whose working set is
@@ -138,7 +138,7 @@ func TestLoadHoldAwaited(t *testing.T) {
 	hold, r, restored, fr, l, finish := startHeldLoad(t, size, memmap.FileRange{Start: 0, End: 64 * kib})
 	r.advanceToNext()
 	r.waitPending()
-	page := memmap.FileRange{Start: fr.End - hostarch.PageSize, End: fr.End}
+	page := memmap.FileRange{Start: fr.End - checkpointimage.PageSize, End: fr.End}
 	at := time.Duration(r.nanotime())
 	done := awaitAsync(restored, page)
 	waitForWaiters(t, l.apfl, 1)

@@ -49,16 +49,48 @@ header ?= echo --- $(1) >&2
 REMOTE_IMAGE_PREFIX ?= us-central1-docker.pkg.dev/gvisor-presubmit/gvisor-presubmit-images
 LOCAL_IMAGE_PREFIX  ?= gvisor.dev/images
 BAZEL_IMAGE_CONTEXTS := \
-  benchmarks_alpine=//images:benchmark_alpine_context \
   basic_alpine=//images/basic:alpine_context \
   basic_busybox=//images/basic:busybox_context \
   basic_fsstress=//images/basic:fsstress_context \
+  basic_httpd=//images/basic:httpd_context \
+  basic_mysql=//images/basic:mysql_context \
+  basic_nginx=//images/basic:nginx_context \
+  basic_python=//images/basic:python_context \
+  basic_redis=//images/basic:redis_context \
+  basic_symlink-resolv=//images/basic:symlink_resolv_context \
   basic_tmpfile=//images/basic:tmpfile_context \
-  benchmarks_bun-spawn=//images/benchmarks/bun-spawn:bun_spawn_context
+  basic_tomcat=//images/basic:tomcat_context \
+  basic_ubuntu=//images/basic:ubuntu_context \
+  benchmarks_alpine=//images:benchmark_alpine_context \
+  benchmarks_bun-spawn=//images/benchmarks/bun-spawn:bun_spawn_context \
+  benchmarks_hackbench=//images/benchmarks/hackbench:hackbench_context \
+  benchmarks_hey=//images/benchmarks/hey:hey_context \
+  benchmarks_httpd=//images/benchmarks:httpd_context \
+  benchmarks_nginx=//images/benchmarks:nginx_context \
+  benchmarks_profile-helper=//images/benchmarks/profile-helper:profile_helper_context \
+  benchmarks_redis=//images/basic:benchmark_redis_context \
+  compatibility_gitea_gitea=//images/compatibility:gitea_context \
+  compatibility_gitea_postgres=//images/compatibility:gitea_postgres_context \
+  compatibility_kafka_kafka=//images/compatibility:kafka_context \
+  compatibility_keycloak_keycloak=//images/compatibility:keycloak_context \
+  compatibility_mariadb_mariadb=//images/compatibility:mariadb_context \
+  compatibility_mosquitto_mosquitto=//images/compatibility:mosquitto_context \
+  compatibility_nextcloud_mariadb=//images/compatibility:nextcloud_mariadb_context \
+  compatibility_nextcloud_nextcloud=//images/compatibility:nextcloud_context \
+  compatibility_postgresql_postgresql=//images/compatibility:postgresql_context \
+  compatibility_rabbitmq_rabbitmq=//images/compatibility:rabbitmq_context \
+  compatibility_redis_redis=//images/compatibility:redis_context \
+  compatibility_valkey_valkey=//images/compatibility:valkey_context \
+  compatibility_wordpress_mysql=//images/compatibility:wordpress_mysql_context \
+  compatibility_wordpress_wordpress=//images/compatibility:wordpress_context \
+  gpu_ollama_client=//images/gpu/ollama/client:client_context \
+  ubi10-init=//images:ubi10_init_context
 ifeq ($(ARCH),x86_64)
 BAZEL_IMAGE_CONTEXTS += benchmarks_syscallbench=//images/benchmarks/syscallbench:syscallbench_context
 endif
 BAZEL_IMAGES        := $(foreach entry,$(BAZEL_IMAGE_CONTEXTS),$(word 1,$(subst =, ,$(entry))))
+CUDA_CONTEXT_IMAGES := gpu_cuda-tests gpu_cuda-tests-12-8
+BAZEL_COPY_IMAGES   := $(BAZEL_IMAGES) $(CUDA_CONTEXT_IMAGES)
 ALL_IMAGES          := $(BAZEL_IMAGES) $(subst /,_,$(subst images/,,$(shell find images/ -name Dockerfile -o -name Dockerfile.$(ARCH) | sed 's,/[^/]*$$,,' | sort -u)))
 NON_TEST_IMAGES     := gpu/ollama/bench\|gpu/vllm\|gpu/triton\|tpu/vllm
 TEST_IMAGES         := $(BAZEL_IMAGES) $(subst /,_,$(subst images/,,$(shell find images/ -name Dockerfile -o -name Dockerfile.$(ARCH) | sed 's,/[^/]*$$,,' | sort -u | grep -v "$(NON_TEST_IMAGES)")))
@@ -75,6 +107,18 @@ SHARDED_GPU_IMAGES  := $(shell echo "$(GPU_TEST_IMAGES)" | tr ' ' '\n' | sort | 
 SHARDED_ALL_IMAGES  := $(shell echo "$(TEST_IMAGES)" | tr ' ' '\n' | sort | awk 'NR % $(TOTAL_PARTITIONS) == ($(PARTITION) % $(TOTAL_PARTITIONS))' | tr '\n' ' ')
 SUB_IMAGES          := $(foreach image,$(ALL_IMAGES),$(if $(findstring _,$(image)),$(image),))
 IMAGE_GROUPS        := $(sort $(foreach image,$(SUB_IMAGES),$(firstword $(subst _, ,$(image)))))
+
+image_list_goals := list-all-images list-all-test-images list-cpu-images list-gpu-images
+image_check_goals := test-all-test-images test-cpu-images test-gpu-images
+image_check_bazel_images := $(filter $(BAZEL_COPY_IMAGES), \
+  $(if $(filter test-all-test-images,$(MAKECMDGOALS)),$(SHARDED_ALL_IMAGES)) \
+  $(if $(filter test-cpu-images,$(MAKECMDGOALS)),$(SHARDED_CPU_IMAGES)) \
+  $(if $(filter test-gpu-images,$(MAKECMDGOALS)),$(SHARDED_GPU_IMAGES)))
+# Load the Bazel wrappers for ordinary goals and for image checks that need
+# Bazel-built contexts. Start one builder before the parallel image checks.
+bazel_wrapper_goals := $(strip \
+  $(filter-out $(image_list_goals) $(image_check_goals),$(or $(MAKECMDGOALS),default)) \
+  $(image_check_bazel_images))
 
 # If set to 'true', will skip loading any image from remote.
 # This will only work if local images already exist in Docker.
@@ -277,7 +321,7 @@ $(_image_context_targets):
 .PHONY: $(_image_context_targets)
 
 _cuda_context_options = $(_image_context_options) --@io_bazel_rules_go//go/config:race=false
-_cuda_context_targets := $(foreach op,$(_image_context_operations),$(addprefix $(op)-,gpu_cuda-tests gpu_cuda-tests-12-8 gpu_ollama_client))
+_cuda_context_targets := $(foreach op,$(_image_context_operations),$(addprefix $(op)-,$(CUDA_CONTEXT_IMAGES)))
 $(_cuda_context_targets):
 	@set -eu; image_context_dir=$$(mktemp -d); trap 'rm -rf "$$image_context_dir"' EXIT; \
 	$(MAKE) --no-print-directory -C "$(dir $(_image_root_makefile))" -f "$(_image_root_makefile)" copy \

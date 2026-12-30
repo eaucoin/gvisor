@@ -1,4 +1,5 @@
-load("//tools:defs.bzl", "go_library", "go_test")
+load("@bazel_lib//lib:run_binary.bzl", "run_binary")
+load("//tools:defs.bzl", "go_library", "go_library_srcs", "go_test")
 
 package(
     default_applicable_licenses = ["//:license"],
@@ -28,6 +29,7 @@ go_library(
         "sys_inotify.go",
         "sys_iouring.go",
         "sys_key.go",
+        "sys_landlock.go",
         "sys_membarrier.go",
         "sys_mempolicy.go",
         "sys_mmap.go",
@@ -133,6 +135,27 @@ go_library(
     ],
 )
 
+go_library_srcs(
+    name = "zsysnum_linux",
+    srcs = [
+        "zsysnum_linux_amd64.go",
+        "zsysnum_linux_arm64.go",
+    ],
+    library = "@org_golang_x_sys//unix:go_default_library",
+)
+
+run_binary(
+    name = "linux_syscalls_test",
+    srcs = [":zsysnum_linux"],
+    outs = ["linux_syscalls_test.go"],
+    args = [
+        "--package=linux",
+        "--out=$(execpath linux_syscalls_test.go)",
+        "$(execpaths :zsysnum_linux)",
+    ],
+    tool = "//pkg/sentry/syscalls/linux/genlinuxsyscalls",
+)
+
 go_test(
     name = "linux_test",
     size = "small",
@@ -140,7 +163,16 @@ go_test(
         "linux64_amd64_test.go",
         "linux64_arm64_test.go",
         "linux64_test.go",
+        "linux_syscalls_test.go",
+        "sys_socket_test.go",
     ],
     embed = [":linux"],
-    deps = ["//pkg/sentry/seccheck"],
+    deps = [
+        "//pkg/sentry/fsimpl/host",
+        "//pkg/sentry/fsimpl/testutil",
+        "//pkg/sentry/kernel",
+        "//pkg/sentry/seccheck",
+        "//pkg/sentry/vfs",
+        "@org_golang_x_sys//unix:go_default_library",
+    ],
 )

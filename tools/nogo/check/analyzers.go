@@ -94,9 +94,6 @@ var (
 	// use "findAnalyzer".
 	allAnalyzers = make(map[*analysis.Analyzer]analyzer)
 
-	// renderAnalyzers is a list of analyzers used during template render.
-	renderAnalyzers = make(map[*analysis.Analyzer]analyzer)
-
 	// allFactTypes is a list of all fact types, useful as a filter.
 	allFactTypes = make(map[reflect.Type]bool)
 )
@@ -189,11 +186,5 @@ func init() {
 		for _, a := range analyzers {
 			register(allAnalyzers, &plainAnalyzer{a.Analyzer})
 		}
-	}
-
-	// Template rendering does not require all analyzers.
-	register(renderAnalyzers, &plainAnalyzer{checkconst.Analyzer})
-	for _, a := range staticcheck.Analyzers {
-		register(renderAnalyzers, &plainAnalyzer{a.Analyzer})
 	}
 }

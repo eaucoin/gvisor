@@ -8,6 +8,8 @@ resource footprint. For containerized infrastructure, this can provide a
 turn-key solution for sandboxing untrusted workloads: there are no changes to
 the fundamental resource model.
 
+> NOTE: Looking to optimize gVisor performance? Check the [Production guide].
+
 gVisor imposes runtime costs over native containers. These costs come in two
 forms: additional cycles and memory usage, which may manifest as increased
 latency, reduced throughput or density, or not at all. In general, these costs
@@ -271,9 +273,10 @@ operations are less of an issue. The above figure shows the total time required
 for an `ffmpeg` container to start, load and transcode a 27MB input video.
 
 [ab]: https://en.wikipedia.org/wiki/ApacheBench
-[benchmark-tools]: https://github.com/google/gvisor/tree/master/test/benchmarks
+[benchmark-tools]: https://github.com/gvisor/gvisor/tree/master/test/benchmarks
 [gce]: https://cloud.google.com/compute/
 [cnn]: https://github.com/aymericdamien/TensorFlow-Examples/blob/master/examples/3_NeuralNetworks/convolutional_network.py
 [docker]: https://docker.io
 [redis-benchmark]: https://redis.io/topics/benchmarks
 [vfs]: https://en.wikipedia.org/wiki/Virtual_file_system
+[Production guide]: /docs/user_guide/production/

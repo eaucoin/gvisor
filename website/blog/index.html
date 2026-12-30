@@ -12,7 +12,7 @@ pagination:
   <div class="blog-meta">
     {% include byline.html authors=post.authors date=post.date %}
   </div>
-  <p>{{ post.excerpt }}</p>
+  <div>{{ post.excerpt }}</div>
   <p><a href="{{ post.url }}">Read more &raquo;</a></p>
 </div>
 {% endfor %}
@@ -24,4 +24,4 @@ pagination:
 <hr>
 
 If you would like to contribute to the gVisor blog check out the
-<a href="https://github.com/google/gvisor/tree/master/website/blog">instructions</a>.
+<a href="https://github.com/gvisor/gvisor/tree/master/website/blog">instructions</a>.

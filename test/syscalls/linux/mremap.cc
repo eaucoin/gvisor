@@ -434,6 +434,56 @@ TEST(MremapTest, MustMove_Copy) {
   EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
 }
 
+// An empty source range doesn't overlap the destination, so a copy onto the
+// source itself unmaps the source before it is looked up again.
+TEST(MremapTest, MustMove_CopyOntoSource) {
+  Mapping const m =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_SHARED));
+
+  const auto rest = [&] {
+    void* ptr = MremapSafe(m.ptr(), 0, kPageSize, MREMAP_MAYMOVE | MREMAP_FIXED,
+                           m.ptr());
+    int const err = errno;
+    TEST_CHECK_MSG(ptr == MAP_FAILED, "mremap succeeded");
+    TEST_CHECK_MSG(err == EFAULT, "mremap failed with wrong errno");
+    MaybeSave();
+    TEST_CHECK(!IsMapped(m.addr()));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
+// A private mapping cannot be copied.
+TEST(MremapTest, Copy_PrivateFails) {
+  Mapping const src =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+
+  EXPECT_THAT(Mremap(src.ptr(), 0, kPageSize, 0, nullptr),
+              PosixErrorIs(EINVAL, _));
+  EXPECT_THAT(Mremap(src.ptr(), 0, kPageSize, MREMAP_MAYMOVE, nullptr),
+              PosixErrorIs(EINVAL, _));
+  EXPECT_TRUE(IsMapped(src.addr()));
+}
+
+TEST(MremapTest, MustMove_CopyPrivateFails) {
+  Mapping const src =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+  Mapping const dst =
+      ASSERT_NO_ERRNO_AND_VALUE(MmapAnon(kPageSize, PROT_NONE, MAP_PRIVATE));
+
+  // Remainder of this test executes in a subprocess, because mremap can unmap
+  // dst before it fails.
+  const auto rest = [&] {
+    void* ptr = MremapSafe(src.ptr(), 0, kPageSize,
+                           MREMAP_MAYMOVE | MREMAP_FIXED, dst.ptr());
+    int const err = errno;
+    TEST_CHECK_MSG(ptr == MAP_FAILED, "mremap succeeded");
+    TEST_CHECK_MSG(err == EINVAL, "mremap failed with wrong errno");
+    MaybeSave();
+    TEST_CHECK(IsMapped(src.addr()));
+  };
+  EXPECT_THAT(InForkedProcess(rest), IsPosixErrorOkAndHolds(0));
+}
+
 void ExpectAllBytesAre(absl::string_view v, char c) {
   for (size_t i = 0; i < v.size(); i++) {
     ASSERT_EQ(v[i], c) << "at offset " << i;

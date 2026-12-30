@@ -18,6 +18,7 @@ import (
 	"fmt"
 
 	"golang.org/x/sync/errgroup"
+
 	"gvisor.dev/gvisor/pkg/seccomp"
 	"gvisor.dev/gvisor/pkg/seccomp/precompiledseccomp"
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
@@ -34,6 +35,10 @@ const (
 
 	// selfPIDVarName is the variable name for the current process ID.
 	selfPIDVarName = "self_pid"
+
+	// procSelfFDVarName is the variable name for `Options.ProcSelfFD` used in
+	// the precompiled seccomp filters.
+	procSelfFDVarName = "proc_self_fd"
 )
 
 // allPrecompiledPlatforms returns a list of `platform.SeccompInfo` instances
@@ -85,13 +90,17 @@ func optionsToPrecompile() ([]Options, error) {
 			return []Options{netstack, hostNet, hostNetRaw}, nil
 		},
 
-		// Precompile options with DirectFS enabled & disabled.
+		// Precompile options for each level of host filesystem access.
 		func(opt Options) ([]Options, error) {
-			directfs := opt
-			directfs.HostFilesystem = true
-			noDirectfs := opt
-			noDirectfs.HostFilesystem = false
-			return []Options{directfs, noDirectfs}, nil
+			readWrite := opt
+			readWrite.HostFS = HostFSReadWrite
+			readWriteExistingFiles := opt
+			readWriteExistingFiles.HostFS = HostFSReadWriteExistingFiles
+			readOnly := opt
+			readOnly.HostFS = HostFSReadOnly
+			none := opt
+			none.HostFS = HostFSNone
+			return []Options{readWrite, readWriteExistingFiles, readOnly, none}, nil
 		},
 
 		// Expand NVProxy and its possible configurations.
@@ -152,6 +161,15 @@ func optionsToPrecompile() ([]Options, error) {
 			tracking := opt
 			tracking.InternalWriteTracking = true
 			return []Options{opt, tracking}, nil
+		},
+
+		// A device proxy opens host device files for writing on a directory
+		// FD. Of the directfs levels, only HostFSReadWrite allows that.
+		func(opt Options) ([]Options, error) {
+			if opt.HostFS != HostFSNone && opt.HostFS != HostFSReadWrite && (opt.NVProxy || opt.TPUProxy || opt.RDMAProxy) {
+				return nil, nil
+			}
+			return []Options{opt}, nil
 		},
 	} {
 		var newOpts []Options

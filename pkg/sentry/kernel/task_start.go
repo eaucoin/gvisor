@@ -72,8 +72,20 @@ type TaskConfig struct {
 	// NoNewPrivs determines if the task can gain new privileges.
 	NoNewPrivs bool
 
+	// Scheduler is the scheduling policy of the new task.
+	Scheduler uint
+
 	// Niceness is the niceness of the new task.
 	Niceness int
+
+	// IOPrio is the I/O priority of the new task.
+	IOPrio int
+
+	// NumaPolicy is the NUMA memory policy of the new task.
+	NumaPolicy linux.NumaPolicy
+
+	// NumaNodeMask is the NUMA node mask associated with NumaPolicy.
+	NumaNodeMask uint64
 
 	// NetworkNamespace is the network namespace to be used for the new task.
 	NetworkNamespace *inet.Namespace
@@ -171,6 +183,9 @@ func (ts *TaskSet) NewTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cleanup()
 		return nil, err
 	}
+	// The new task holds a reference on its Landlock domain. The domain
+	// remains alive until here because the caller's credentials refer to it.
+	t.LandlockDomain().IncRef()
 	return t, nil
 }
 
@@ -194,6 +209,29 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		if inhTTY != nil {
 			inhTTY.DecRef(ctx)
 		}
+	}()
+
+	// Reserve cgroup PIDs controller charge. This is either committed when the
+	// new task enters the cgroup below, or rolled back on failure.
+	// Register the defer before cu.Clean() so rollback and DecRef run after
+	// locks in cu are released.
+	var (
+		t                  *Task
+		cg                 Cgroup
+		charged, committed bool
+	)
+	defer func() {
+		if !charged {
+			return
+		}
+		if !committed {
+			if err := cg.Charge(t, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
+				panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
+			}
+		}
+		// Ref from ChargeFor. Note that we need to drop this outside of
+		// TaskSet.mu critical sections.
+		cg.DecRef(ctx)
 	}()
 
 	var cu cleanup.Cleanup
@@ -228,7 +266,7 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		cachedKillSeq = cgroup2.KillSeq()
 	}
 
-	t := &Task{
+	t = &Task{
 		taskNode: taskNode{
 			tg:       tg,
 			parent:   cfg.Parent,
@@ -244,7 +282,11 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		ptraceTracees:   make(map[*Task]struct{}),
 		allowedCPUMask:  cfg.AllowedCPUMask.Copy(),
 		ioUsage:         &usage.IO{},
+		scheduler:       cfg.Scheduler,
 		niceness:        cfg.Niceness,
+		ioprio:          cfg.IOPrio,
+		numaPolicy:      cfg.NumaPolicy,
+		numaNodeMask:    cfg.NumaNodeMask,
 		utsns:           cfg.UTSNamespace,
 		ipcns:           cfg.IPCNamespace,
 		cgroupns:        cfg.CgroupNamespace,
@@ -275,35 +317,6 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		t.pid.t.Store(t)
 	}
 
-	// Reserve cgroup PIDs controller charge. This is either committed when the
-	// new task enters the cgroup below, or rolled back on failure.
-	// We may also get here from a non-task context (for example, when
-	// creating the init task, or from the exec control command). In these cases
-	// we skip charging the pids controller, as non-userspace task creation
-	// bypasses pid limits.
-	var (
-		cg                 Cgroup
-		charged, committed bool
-	)
-	if srcT != nil {
-		var err error
-		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
-			return nil, err
-		}
-		if charged {
-			defer func() {
-				if !committed {
-					if err := cg.Charge(t, cg.Dentry, CgroupControllerPIDs, CgroupResourcePID, -1); err != nil {
-						panic(fmt.Sprintf("Failed to clean up PIDs charge on task creation failure: %v", err))
-					}
-				}
-				// Ref from ChargeFor. Note that we need to drop this outside of
-				// TaskSet.mu critical sections.
-				cg.DecRef(ctx)
-			}()
-		}
-	}
-
 	// If the task was the first to be added to the thread group, check if
 	// it needs to be notified of CPU limits being exceeded.
 	// We use a defer here because we need to do this without holding the
@@ -319,6 +332,20 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 	// the system atomically.
 	ts.mu.Lock()
 	defer ts.mu.Unlock()
+
+	// We may also get here from a non-task context (for example, when
+	// creating the init task, or from the exec control command). In these cases
+	// we skip charging the pids controller, as non-userspace task creation
+	// bypasses pid limits.
+	//
+	// Charge under TaskSet.mu so srcT cannot migrate between cgroups or have
+	// its cgroup hierarchy modified before t enters srcT's cgroups below.
+	if srcT != nil {
+		var err error
+		if charged, cg, err = srcT.ChargeFor(t, CgroupControllerPIDs, CgroupResourcePID, 1); err != nil {
+			return nil, err
+		}
+	}
 
 	// GetTTY takes the bond reference under srcT's signal mutex, so
 	// the IncRef cannot race with a final DecRef.
@@ -362,9 +389,14 @@ func (ts *TaskSet) newTask(ctx context.Context, cfg *TaskConfig) (*Task, error) 
 		// If instead we see the post-kill seq no, then we will find the parent
 		// to have been killed() below.
 		cachedKillSeq = cgroup2.KillSeq()
-		if srcT != nil && srcT.killed() {
-			return nil, linuxerr.EINTR
-		}
+	}
+
+	// Reject task creation if the calling task already has SIGKILL pending.
+	// Together with ts.mu serialization against SendContainerSignal and
+	// cgroup.kill's KillSeq check above, this ensures racing forks cannot
+	// escape a container-wide or cgroup-wide SIGKILL.
+	if srcT != nil && srcT.killed() {
+		return nil, linuxerr.EINTR
 	}
 
 	abort, commitCgroupV2, err := cgroup2.CanEnter(ctx, t)

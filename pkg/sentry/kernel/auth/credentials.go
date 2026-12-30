@@ -64,6 +64,10 @@ type Credentials struct {
 
 	// The user namespace associated with the owner of the credentials.
 	UserNamespace *UserNamespace
+
+	// LandlockDomain is the Landlock security domain enforced on the owner of
+	// the credentials, or nil if the owner has no Landlock domain.
+	LandlockDomain LandlockDomain
 }
 
 // NewAnonymousCredentials returns a set of credentials with no capabilities in
@@ -161,6 +165,20 @@ func NewUserCredentials(kuid KUID, kgid KGID, extraKGIDs []KGID, capabilities *T
 func (c *Credentials) Fork() *Credentials {
 	nc := new(Credentials)
 	*nc = *c // Copy-by-value; this is legal for all fields.
+	return nc
+}
+
+// WithoutLandlockDomain returns credentials equal to c but without a Landlock
+// domain: c itself if c is nil or has no domain, and otherwise a copy of c
+// whose LandlockDomain is nil. They let the sentry do work that is not the
+// task's own, such as populating a new filesystem instance, without checking
+// it against the task's domain.
+func (c *Credentials) WithoutLandlockDomain() *Credentials {
+	if c == nil || c.LandlockDomain == nil {
+		return c
+	}
+	nc := c.Fork()
+	nc.LandlockDomain = nil
 	return nc
 }
 

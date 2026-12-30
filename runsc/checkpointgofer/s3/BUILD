@@ -52,7 +52,7 @@ go_test(
         "served_test.go",
         "url_test.go",
     ],
-    library = ":s3",
+    embed = [":s3"],
     deps = [
         "//pkg/atomicbitops",
         "//pkg/log",

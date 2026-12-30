@@ -29,8 +29,10 @@ import (
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/coverage"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/log"
 	"gvisor.dev/gvisor/pkg/rdma"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
 	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
@@ -64,8 +66,7 @@ type InternalData struct {
 	EnableTPUProxyPaths bool
 	// RDMASysfs, when non-nil, is the host sysfs snapshot from which the
 	// RDMA device topology (/sys/devices/pci..., /sys/class/infiniband*,
-	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices,
-	// /sys/devices/system/node) is constructed.
+	// /sys/class/net, /sys/class/pci_bus, /sys/bus/pci/devices) is constructed.
 	RDMASysfs *rdma.Snapshot
 	// TestSysfsPathPrefix is a prefix for the sysfs paths. It is useful for
 	// unit testing.
@@ -97,6 +98,22 @@ func (FilesystemType) Release(ctx context.Context) {}
 
 // GetFilesystem implements vfs.FilesystemType.GetFilesystem.
 func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, creds *auth.Credentials, source string, opts vfs.GetFilesystemOptions) (*vfs.Filesystem, *vfs.Dentry, error) {
+	k := kernel.KernelFromContext(ctx)
+	// Mounting sysfs requires CAP_SYS_ADMIN in the user namespace that owns
+	// the mounting task's network namespace. Sentry-internal mounts are exempt.
+	if !opts.InternalMount {
+		owner := k.RootNetworkNamespace().UserNamespace()
+		if t := kernel.TaskFromContext(ctx); t != nil {
+			if netns := t.GetNetworkNamespace(); netns != nil {
+				owner = netns.UserNamespace()
+				netns.DecRef(ctx)
+			}
+		}
+		if err := vfs.CheckMountCapability(ctx, creds, owner); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	devMinor, err := vfsObj.GetAnonBlockDevMinor()
 	if err != nil {
 		return nil, nil, err
@@ -119,7 +136,6 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	fs.MaxCachedDentries = maxCachedDentries
 	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
 
-	k := kernel.KernelFromContext(ctx)
 	fsDirChildren := make(map[string]kernfs.Inode)
 	// Create an empty directory to serve as the mount point for cgroupfs when
 	// cgroups are available. This emulates Linux behaviour, see
@@ -136,7 +152,8 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 	}
 	devicesSub := map[string]kernfs.Inode{} // /sys/devices
 	systemSub := map[string]kernfs.Inode{   // /sys/devices/system
-		"cpu": cpuDir(ctx, fs, creds),
+		"cpu":  cpuDir(ctx, fs, creds),
+		"node": fs.buildNUMATopology(ctx, creds, k.ApplicationCores()),
 	}
 
 	busSub := make(map[string]kernfs.Inode)     // /sys/bus
@@ -156,6 +173,11 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			if err != nil {
 				return nil, nil, err
 			}
+			dr := vfio.TPUDeviceRemappingFromContext(ctx)
+			if dr == nil {
+				dr = vfio.CurrentTPUDeviceRemapping(vfsObj)
+			}
+			applyTPUDeviceRemappingToPCIInfos(pciInfos, dr)
 
 			sysDevicesSub, err := fs.mirrorSysDevicesDir(ctx, creds, sysDevicesPath, pciInfos)
 			if err != nil {
@@ -181,7 +203,7 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 				pciDevices[name] = sub
 			}
 
-			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+			iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -212,21 +234,9 @@ func (fsType FilesystemType) GetFilesystem(ctx context.Context, vfsObj *vfs.Virt
 			for name, sub := range rdmaDirs.busPCIDrivers {
 				pciDrivers[name] = sub
 			}
-			if rdmaDirs.node != nil {
-				systemSub["node"] = rdmaDirs.node
-			}
 		}
 	}
-	if len(pciDevices) > 0 || len(pciDrivers) > 0 {
-		pciSub := map[string]kernfs.Inode{}
-		if len(pciDevices) > 0 {
-			pciSub["devices"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDevices)
-		}
-		if len(pciDrivers) > 0 {
-			pciSub["drivers"] = fs.newDir(ctx, creds, defaultSysDirMode, pciDrivers)
-		}
-		busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, pciSub)
-	}
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevices, pciDrivers)
 	devicesSub["system"] = fs.newDir(ctx, creds, defaultSysDirMode, systemSub)
 
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
@@ -276,64 +286,92 @@ func cpuDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) kernfs
 	return fs.newLazyCPURootDir(ctx, creds, cores)
 }
 
-// fullCPUMask returns a "hex format ASCII string", consistent with Linux's
-// include/linux/cpumask.h:cpumap_print_to_pagebuf(list=false) =>
-// lib/bitmap.c:bitmap_print_to_pagebuf(list=false), representing a CPU bitmask
-// in which all `cores` CPUs are set.
+// fullCPUMask returns the cpuMask in which all `cores` CPUs are set.
 func fullCPUMask(cores uint) string {
-	var (
-		b   strings.Builder
-		sep string
-	)
-	if rem := cores % 32; rem != 0 {
-		cores -= rem
-		fmt.Fprintf(&b, "%x", (uint32(1)<<rem)-1)
-		sep = ","
-	}
-	for cores != 0 {
-		cores -= 32
-		fmt.Fprintf(&b, "%sffffffff", sep)
-		sep = ","
-	}
-	return b.String()
+	return cpuMask(0, cores, cores)
 }
 
-// oneCPUMask returns a "hex format ASCII string", consistent with Linux's
-// include/linux/cpumask.h:cpumap_print_to_pagebuf(list=false) =>
-// lib/bitmap.c:bitmap_print_to_pagebuf(list=false), representing a CPU bitmask
-// for `cores` CPUs in which only CPU `i` is set.
+// oneCPUMask returns the cpuMask for `cores` CPUs in which only CPU `i` is set.
 //
 // Preconditions: i < cores.
 func oneCPUMask(i, cores uint) string {
+	return cpuMask(i, i+1, cores)
+}
+
+// cpuMask returns a "hex format ASCII string", consistent with Linux's
+// include/linux/cpumask.h:cpumap_print_to_pagebuf(list=false) =>
+// lib/bitmap.c:bitmap_print_to_pagebuf(list=false), representing a CPU bitmask
+// for `cores` CPUs in which CPUs [first, end) are set.
+//
+// Preconditions: first < end <= cores.
+func cpuMask(first, end, cores uint) string {
 	var (
 		b   strings.Builder
 		sep string
 	)
-	word := func() (w uint32) {
-		if cores <= i {
-			w = uint32(1) << (i - cores)
+	// word returns the bits of CPUs [base, base+32).
+	word := func(base uint) (w uint32) {
+		for i := max(first, base); i < min(end, base+32); i++ {
+			w |= uint32(1) << (i - base)
 		}
 		return
 	}
 	if rem := cores % 32; rem != 0 {
 		cores -= rem
 		chars := (rem + 3) / 4 // 4 bits per hex character
-		fmt.Fprintf(&b, "%0*x", chars, word())
+		fmt.Fprintf(&b, "%0*x", chars, word(cores))
 		sep = ","
 	}
 	for cores != 0 {
 		cores -= 32
-		fmt.Fprintf(&b, "%s%08x", sep, word())
+		fmt.Fprintf(&b, "%s%08x", sep, word(cores))
 		sep = ","
 	}
 	return b.String()
+}
+
+// cpuListString formats CPUs [first, end) in the kernel's "%*pbl" cpulist
+// format (lib/vsprintf.c:bitmap_list_string()), as used by
+// drivers/base/cpu.c:show_cpus_attr() and the drivers/base/topology.c *_list
+// files.
+//
+// Preconditions: first < end.
+func cpuListString(first, end uint) string {
+	if end-first == 1 {
+		return fmt.Sprintf("%d\n", first)
+	}
+	return fmt.Sprintf("%d-%d\n", first, end-1)
+}
+
+// buildNUMATopology synthesizes the /sys/devices/system/node subtree. gVisor's
+// memory model has a single NUMA node containing every application CPU.
+func (fs *filesystem) buildNUMATopology(ctx context.Context, creds *auth.Credentials, cores uint) kernfs.Inode {
+	entries := map[string]kernfs.Inode{}
+	// The aggregate files (online, possible, has_cpu, ...) are all
+	// node-range lists; the single node 0 covers them all.
+	for _, name := range []string{"online", "possible", "has_cpu", "has_memory", "has_normal_memory"} {
+		entries[name] = fs.newStaticFile(ctx, creds, defaultSysMode, "0\n")
+	}
+	entries["node0"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+		"cpumap":  fs.newStaticFile(ctx, creds, defaultSysMode, fullCPUMask(cores)+"\n"),
+		"cpulist": fs.newStaticFile(ctx, creds, defaultSysMode, cpuListString(0, cores)),
+		// The only node's distance to itself (LOCAL_DISTANCE).
+		"distance": fs.newStaticFile(ctx, creds, defaultSysMode, "10\n"),
+	})
+	return fs.newDir(ctx, creds, defaultSysDirMode, entries)
 }
 
 func kernelDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) map[string]kernfs.Inode {
 	// Set up /sys/kernel/debug/kcov. Technically, debugfs should be
 	// mounted at debug/, but for our purposes, it is sufficient to keep it
 	// in sys.
-	children := make(map[string]kernfs.Inode)
+	children := map[string]kernfs.Inode{
+		"mm": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+			"transparent_hugepage": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+				"hpage_pmd_size": fs.newStaticFile(ctx, creds, defaultSysMode, fmt.Sprintf("%d\n", hostarch.HugePageSize)),
+			}),
+		}),
+	}
 	if coverage.KcovSupported() {
 		log.Debugf("Set up /sys/kernel/debug/kcov")
 		children["debug"] = fs.newDir(ctx, creds, linux.FileMode(0700), map[string]kernfs.Inode{
@@ -343,8 +381,30 @@ func kernelDir(ctx context.Context, fs *filesystem, creds *auth.Credentials) map
 	return children
 }
 
-// Recursively build out IOMMU directories from the host.
-func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo) (map[string]kernfs.Inode, error) {
+func applyTPUDeviceRemappingToPCIInfos(pciInfos map[string]*pciDeviceInfo, dr *vfio.TPUDeviceRemapping) {
+	if dr == nil {
+		return
+	}
+	for _, info := range pciInfos {
+		if info.iommuGroup == noIOMMUGroup {
+			continue
+		}
+		if guestGroup, ok := dr.OldGroupByNewGroup[uint32(info.iommuGroup)]; ok {
+			info.iommuGroup = int(guestGroup)
+		} else if _, shadowed := dr.NewGroupByOldGroup[uint32(info.iommuGroup)]; shadowed {
+			// Omit the iommu_group link when the host group is shadowed by
+			// a remapped guest group so this device does not advertise
+			// another device's remapped group directory.
+			info.iommuGroup = noIOMMUGroup
+		}
+	}
+}
+
+// Recursively build out IOMMU directories from the host. If dr is non-nil,
+// remapped host IOMMU groups are exposed under their saved guest group numbers,
+// and unmapped host groups that collide with a remapped guest group are
+// skipped.
+func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credentials, dir string, pciInfos map[string]*pciDeviceInfo, dr *vfio.TPUDeviceRemapping) (map[string]kernfs.Inode, error) {
 	subs := map[string]kernfs.Inode{}
 	dents, err := hostDirEntries(dir)
 	if err != nil {
@@ -363,11 +423,20 @@ func (fs *filesystem) mirrorIOMMUGroups(ctx context.Context, creds *auth.Credent
 		}
 		switch mode {
 		case unix.S_IFDIR:
-			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos)
+			name := dent
+			if hostGroup, err := strconv.ParseUint(dent, 10, 32); err == nil && dr != nil {
+				if guestGroup, ok := dr.OldGroupByNewGroup[uint32(hostGroup)]; ok {
+					name = strconv.FormatUint(uint64(guestGroup), 10)
+				} else if _, shadowed := dr.NewGroupByOldGroup[uint32(hostGroup)]; shadowed {
+					continue
+				}
+			}
+			// Only the top-level group directories are renamed.
+			contents, err := fs.mirrorIOMMUGroups(ctx, creds, absPath, pciInfos, nil)
 			if err != nil {
 				return nil, err
 			}
-			subs[dent] = fs.newDir(ctx, creds, defaultSysMode, contents)
+			subs[name] = fs.newDir(ctx, creds, defaultSysMode, contents)
 		case unix.S_IFREG:
 			subs[dent] = fs.newHostFile(ctx, creds, defaultSysMode, absPath)
 		case unix.S_IFLNK:
@@ -411,6 +480,15 @@ type dir struct {
 	kernfs.OrderedChildren
 
 	locks vfs.FileLocks
+}
+
+// newBusPCIDir builds /sys/bus/pci with both devices and drivers directories.
+// Linux exposes /sys/bus/pci/{devices,drivers} on any machine with a PCI bus.
+func (fs *filesystem) newBusPCIDir(ctx context.Context, creds *auth.Credentials, devices, drivers map[string]kernfs.Inode) kernfs.Inode {
+	return fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
+		"devices": fs.newDir(ctx, creds, defaultSysDirMode, devices),
+		"drivers": fs.newDir(ctx, creds, defaultSysDirMode, drivers),
+	})
 }
 
 func (fs *filesystem) newDir(ctx context.Context, creds *auth.Credentials, mode linux.FileMode, contents map[string]kernfs.Inode) kernfs.Inode {
@@ -547,16 +625,34 @@ func (d *lazyDir) children(ctx context.Context) map[string]kernfs.Inode {
 		return children
 	}
 	// For consistency with /proc/cpuinfo, pretend all CPUs are in the same
-	// socket and each CPU is a distinct core.
+	// socket and die and each CPU is a distinct core with its own cluster.
+	cpu := uint(d.cpu)
 	fullMask := fullCPUMask(d.cores) + "\n"
-	oneMask := oneCPUMask(uint(d.cpu), d.cores) + "\n"
+	fullList := cpuListString(0, d.cores)
+	oneMask := oneCPUMask(cpu, d.cores) + "\n"
+	oneList := fmt.Sprintf("%d\n", cpu)
+	topology := map[string]kernfs.Inode{
+		"cluster_cpus":         d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneMask),
+		"cluster_cpus_list":    d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneList),
+		"cluster_id":           d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fmt.Sprintf("%d\n", cpu)),
+		"core_cpus":            d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneMask),
+		"core_cpus_list":       d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneList),
+		"core_id":              d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fmt.Sprintf("%d\n", cpu)),
+		"core_siblings":        d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullMask),
+		"core_siblings_list":   d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullList),
+		"package_cpus":         d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullMask),
+		"package_cpus_list":    d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullList),
+		"physical_package_id":  d.fs.newStaticFile(ctx, d.creds, defaultSysMode, "0\n"),
+		"thread_siblings":      d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneMask),
+		"thread_siblings_list": d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneList),
+	}
+	if topologyHasDie {
+		topology["die_cpus"] = d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullMask)
+		topology["die_cpus_list"] = d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullList)
+		topology["die_id"] = d.fs.newStaticFile(ctx, d.creds, defaultSysMode, "0\n")
+	}
 	return map[string]kernfs.Inode{
-		"topology": d.fs.newDir(ctx, d.creds, defaultSysDirMode, map[string]kernfs.Inode{
-			"core_cpus":       d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneMask),
-			"core_siblings":   d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullMask),
-			"package_cpus":    d.fs.newStaticFile(ctx, d.creds, defaultSysMode, fullMask),
-			"thread_siblings": d.fs.newStaticFile(ctx, d.creds, defaultSysMode, oneMask),
-		}),
+		"topology": d.fs.newDir(ctx, d.creds, defaultSysDirMode, topology),
 	}
 }
 
@@ -642,7 +738,7 @@ type cpuFile struct {
 
 // Generate implements vfs.DynamicBytesSource.Generate.
 func (c *cpuFile) Generate(ctx context.Context, buf *bytes.Buffer) error {
-	fmt.Fprintf(buf, "0-%d\n", c.maxCores-1)
+	buf.WriteString(cpuListString(0, c.maxCores))
 	return nil
 }
 

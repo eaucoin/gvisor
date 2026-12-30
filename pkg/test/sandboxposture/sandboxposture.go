@@ -18,14 +18,20 @@
 package sandboxposture
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
+	"github.com/cilium/ebpf"
+	"github.com/cilium/ebpf/link"
 	"github.com/moby/sys/capability"
 	"golang.org/x/sys/unix"
 )
@@ -46,6 +52,24 @@ const (
 // NSJoined returns the namespace value meaning "this namespace is the one
 // registered under `name` in `Opts.NamespaceTargets`".
 func NSJoined(name string) string { return NSJoinedPrefix + name }
+
+// Normalized values for `Attrs.DeviceCgroup`.
+const (
+	// DeviceCgroupConfined means the process's cgroup denies access to devices
+	// outside a whitelist.
+	DeviceCgroupConfined = "confined"
+
+	// DeviceCgroupUnconfined means the process's cgroup allows every device.
+	DeviceCgroupUnconfined = "unconfined"
+
+	// DeviceCgroupUnknown means the process's cgroup is not visible from here,
+	// as from a cgroup namespace that does not mount it.
+	DeviceCgroupUnknown = "unknown"
+
+	// DeviceCgroupSameAsRef means the process is in the reference process's
+	// cgroups, so it has the same device access.
+	DeviceCgroupSameAsRef = "same-as-ref"
+)
 
 // Normalized values for `Credentials.Groups`.
 const (
@@ -137,6 +161,17 @@ const (
 	CoreTagOwn = "own"
 )
 
+// Normalized values for `Posture.SealedBinary`.
+const (
+	// SealedBinaryNone means no mapping of the binary is sealed.
+	SealedBinaryNone = "none"
+
+	// SealedBinaryReadOnly means the code of the binary and at least one
+	// mapping of its read-only data are sealed, and no mapping with write
+	// permission is.
+	SealedBinaryReadOnly = "read-only"
+)
+
 // FD classes reported in `FDTable.Classes`.
 const (
 	FDDirectory = "dir"
@@ -150,6 +185,9 @@ const (
 	FDFifo      = "fifo"
 	FDSymlink   = "symlink"
 	FDUnknown   = "unknown"
+
+	// FDErrorLog is an FD to the error log (`--log`) of the process.
+	FDErrorLog = "error-log"
 
 	// FDAnonPrefix prefixes anonymous inode FDs, e.g. "anon:eventfd".
 	FDAnonPrefix = "anon:"
@@ -190,6 +228,10 @@ type Posture struct {
 	// process and of its descendants (e.g. systrap stubs), or describes them
 	// if they are mixed.
 	CoreTag string
+
+	// SealedBinary classifies which mappings of the binary of the process are
+	// sealed with `mseal(2)`, or lists them if they match no class.
+	SealedBinary string
 
 	// Children counts the process's direct children by command name.
 	// Useful for debugging, not used for comparison.
@@ -349,6 +391,10 @@ type Attrs struct {
 	// the process's own user.
 	ProcFileOwner string
 
+	// DeviceCgroup is `DeviceCgroupConfined`, `DeviceCgroupUnconfined`,
+	// `DeviceCgroupUnknown` or `DeviceCgroupSameAsRef`.
+	DeviceCgroup string
+
 	// Argv is the full command line. Informational only.
 	Argv []string `posture:"info"`
 }
@@ -448,7 +494,7 @@ func Collect(opts Opts) (*Posture, error) {
 	if posture.FS, err = collectFilesystem(p, ref); err != nil {
 		return nil, fmt.Errorf("collecting filesystem view: %w", err)
 	}
-	if posture.FDs, err = collectFDs(p); err != nil {
+	if posture.FDs, err = collectFDs(p, ref); err != nil {
 		return nil, fmt.Errorf("collecting FD table: %w", err)
 	}
 	if posture.Attrs, err = collectAttrs(p, ref, status, refStatus, posture.Namespaces.User); err != nil {
@@ -459,6 +505,9 @@ func Collect(opts Opts) (*Posture, error) {
 	}
 	if posture.CoreTag, err = collectCoreTag(p, ref); err != nil {
 		return nil, fmt.Errorf("collecting core tags: %w", err)
+	}
+	if posture.SealedBinary, err = collectSealedBinary(p); err != nil {
+		return nil, fmt.Errorf("collecting sealed mappings: %w", err)
 	}
 	if posture.Children, err = collectChildren(p); err != nil {
 		return nil, fmt.Errorf("collecting children: %w", err)
@@ -1016,8 +1065,40 @@ var inodeRE = regexp.MustCompile(`\[\d+\]`)
 // been unlinked.
 const deletedSuffix = " (deleted)"
 
-func collectFDs(p *proc) (FDTable, error) {
+// errorLogFlag is the `runsc` for the error log.
+const errorLogFlag = "--log="
+
+// errorLogStat returns the metadata of the error log that `p` was started
+// with. The path is resolved in the root directory of `ref`.
+// `ok` is false if `p` has no error log.
+func errorLogStat(p, ref *proc) (st unix.Stat_t, ok bool, err error) {
+	argv, err := p.readNUL("cmdline")
+	if err != nil {
+		return st, false, fmt.Errorf("reading cmdline: %w", err)
+	}
+	for _, arg := range argv {
+		path, found := strings.CutPrefix(arg, errorLogFlag)
+		if !found {
+			continue
+		}
+		if !filepath.IsAbs(path) {
+			return st, false, fmt.Errorf("error log path %q is not absolute", path)
+		}
+		path = filepath.Join(ref.path("root"), path)
+		if err := unix.Stat(path, &st); err != nil {
+			return st, false, fmt.Errorf("stat %s: %w", path, err)
+		}
+		return st, true, nil
+	}
+	return st, false, nil
+}
+
+func collectFDs(p, ref *proc) (FDTable, error) {
 	var t FDTable
+	errorLog, hasErrorLog, err := errorLogStat(p, ref)
+	if err != nil {
+		return t, fmt.Errorf("finding error log: %w", err)
+	}
 	fdDir := p.path("fd")
 	ents, err := os.ReadDir(fdDir)
 	if err != nil {
@@ -1037,10 +1118,15 @@ func collectFDs(p *proc) (FDTable, error) {
 		}
 		var st unix.Stat_t
 		mode := uint32(0)
+		isErrorLog := false
 		if err := unix.Stat(full, &st); err == nil {
 			mode = st.Mode
+			isErrorLog = hasErrorLog && st.Dev == errorLog.Dev && st.Ino == errorLog.Ino
 		}
 		class := classifyFD(link, mode)
+		if isErrorLog {
+			class = FDErrorLog
+		}
 		classes[class]++
 		links[inodeRE.ReplaceAllString(link, "[N]")] = true
 		if class == FDDirectory {
@@ -1146,6 +1232,10 @@ var ignoredEnvRegExp = regexp.MustCompile(`^(RUNSC_(START|REEXEC)_TIME_NANOS=\d+
 
 const envGOMAXPROCSPrefix = "GOMAXPROCS="
 
+// sentryBootstrapGOMAXPROCS must match the constant of the same name in
+// runsc/sandbox/sandbox.go.
+const sentryBootstrapGOMAXPROCS = 8
+
 // EnvGOMAXPROCSFromCPUNum is the normalized `Attrs.Environ` entry for
 // `GOMAXPROCS`.
 const EnvGOMAXPROCSFromCPUNum = envGOMAXPROCSPrefix + "<--cpu-num>"
@@ -1195,12 +1285,17 @@ func collectAttrs(p, ref *proc, status, refStatus map[string]string, userNS stri
 	if err != nil {
 		return a, fmt.Errorf("reading environ: %w", err)
 	}
-	cpuNum := argValue(a.Argv, "--cpu-num")
+	// runsc passes --cpu-num only when CPU discovery succeeded.
+	wantProcs := runtime.NumCPU()
+	if n, err := strconv.Atoi(argValue(a.Argv, "--cpu-num")); err == nil {
+		wantProcs = n
+	}
+	wantGOMAXPROCS := envGOMAXPROCSPrefix + strconv.Itoa(max(1, min(wantProcs, sentryBootstrapGOMAXPROCS)))
 	for _, e := range env {
 		if ignoredEnvRegExp.MatchString(e) {
 			continue
 		}
-		if cpuNum != "" && e == envGOMAXPROCSPrefix+cpuNum {
+		if e == wantGOMAXPROCS {
 			e = EnvGOMAXPROCSFromCPUNum
 		}
 		a.Environ = append(a.Environ, e)
@@ -1249,7 +1344,28 @@ func collectAttrs(p, ref *proc, status, refStatus map[string]string, userNS stri
 	if a.ProcFileOwner, err = collectProcFileOwner(p, status); err != nil {
 		return a, err
 	}
+	if a.DeviceCgroup, err = collectDeviceCgroup(p, ref); err != nil {
+		return a, err
+	}
 	return a, nil
+}
+
+// collectDeviceCgroup classifies the device cgroup of a process that is not in
+// the reference process's cgroups. Comparing memberships needs no access to
+// cgroupfs or bpf(2), which a test runner may lack.
+func collectDeviceCgroup(p, ref *proc) (string, error) {
+	cgroups, err := p.read("cgroup")
+	if err != nil {
+		return "", fmt.Errorf("reading cgroup: %w", err)
+	}
+	refCgroups, err := ref.read("cgroup")
+	if err != nil {
+		return "", fmt.Errorf("reading reference cgroup: %w", err)
+	}
+	if cgroups == refCgroups {
+		return DeviceCgroupSameAsRef, nil
+	}
+	return deviceCgroupOf(p)
 }
 
 // statFields holds the fields of a procfs stat file that this package uses.
@@ -1549,6 +1665,88 @@ func collectCoreTag(p, ref *proc) (string, error) {
 	return fmt.Sprintf("mixed (reference has tag %d): %s", refTag, strings.Join(mixed, "; ")), nil
 }
 
+// sealsObservable reports whether this kernel has `mseal(2)` and shows seals
+// in `/proc/<pid>/smaps`.
+// The page that it seals stays mapped.
+var sealsObservable = sync.OnceValues(func() (bool, error) {
+	page, err := unix.Mmap(-1, 0, unix.Getpagesize(), unix.PROT_READ, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS)
+	if err != nil {
+		return false, fmt.Errorf("cannot map a page: %w", err)
+	}
+	if err := unix.Mseal(page, 0); err != nil {
+		_ = unix.Munmap(page)
+		if err == unix.ENOSYS {
+			return false, nil
+		}
+		return false, fmt.Errorf("cannot seal a page: %w", err)
+	}
+	smaps, err := os.ReadFile("/proc/self/smaps")
+	if err != nil {
+		return false, err
+	}
+	for _, line := range strings.Split(string(smaps), "\n") {
+		if fields := strings.Fields(line); len(fields) > 0 && fields[0] == "VmFlags:" && slices.Contains(fields, "sl") {
+			return true, nil
+		}
+	}
+	return false, nil
+})
+
+func collectSealedBinary(p *proc) (string, error) {
+	exe, err := os.Readlink(p.path("exe"))
+	if err != nil {
+		return "", err
+	}
+	smaps, err := p.read("smaps")
+	if err != nil {
+		return "", err
+	}
+	var (
+		perms    string // Of the current mapping, if it is a mapping of `exe`.
+		mappings []string
+		// Mappings with write permission, e.g. `.data`, `.bss`.
+		writableSealed bool
+		// Mappings with execute permission.
+		codeSealed, codeUnsealed bool
+		// Other mappings. A `PT_GNU_RELRO` range, if any, is not sealed.
+		dataSealed bool
+	)
+	for _, line := range strings.Split(smaps, "\n") {
+		fields := strings.Fields(line)
+		switch {
+		case len(fields) == 0:
+		case !strings.HasSuffix(fields[0], ":"):
+			// start-end perms offset dev inode [path]
+			perms = ""
+			if len(fields) > 5 && strings.Join(fields[5:], " ") == exe {
+				perms = fields[1]
+			}
+		case fields[0] == "VmFlags:" && perms != "":
+			sealed := slices.Contains(fields, "sl")
+			mappings = append(mappings, fmt.Sprintf("%s sealed=%t", perms, sealed))
+			switch {
+			case strings.Contains(perms, "w"):
+				writableSealed = writableSealed || sealed
+			case strings.Contains(perms, "x"):
+				codeSealed = codeSealed || sealed
+				codeUnsealed = codeUnsealed || !sealed
+			default:
+				dataSealed = dataSealed || sealed
+			}
+		}
+	}
+	switch {
+	case len(mappings) == 0:
+		return "", fmt.Errorf("no mapping of %q in smaps", exe)
+	case !writableSealed && !codeSealed && !dataSealed:
+		return SealedBinaryNone, nil
+	case !writableSealed && codeSealed && !codeUnsealed && dataSealed:
+		return SealedBinaryReadOnly, nil
+	default:
+		return strings.Join(mappings, ", "), nil
+	}
+}
+
 func collectChildren(p *proc) (map[string]int, error) {
 	out := make(map[string]int)
 	taskDir := p.path("task")
@@ -1570,4 +1768,163 @@ func collectChildren(p *proc) (map[string]int, error) {
 		}
 	}
 	return out, nil
+}
+
+// DeviceCgroupOf classifies the device cgroup of the given process.
+// `procRoot` defaults to "/proc".
+func DeviceCgroupOf(pid int, procRoot string) (string, error) {
+	if procRoot == "" {
+		procRoot = "/proc"
+	}
+	return deviceCgroupOf(&proc{root: procRoot, pid: pid})
+}
+
+// deviceCgroupOf reports whether the process's cgroup confines device access:
+// on cgroup v2 a device filter is attached to it or an ancestor, on cgroup v1
+// its devices controller does not allow every device.
+func deviceCgroupOf(p *proc) (string, error) {
+	raw, err := p.read("cgroup")
+	if err != nil {
+		return "", fmt.Errorf("reading cgroup: %w", err)
+	}
+	// We open cgroupfs, so our mounts matter, not the target's.
+	var mounts []cgroupMount
+	if mountinfo, err := os.ReadFile(filepath.Join(p.root, "self", "mountinfo")); err == nil {
+		if mounts, err = cgroupMounts(string(mountinfo)); err != nil {
+			return "", err
+		}
+	}
+	if len(mounts) == 0 {
+		mounts = defaultCgroupMounts
+	}
+	for _, line := range strings.Split(strings.TrimSpace(raw), "\n") {
+		fields := strings.SplitN(line, ":", 3)
+		if len(fields) != 3 {
+			return "", fmt.Errorf("malformed cgroup line %q", line)
+		}
+		switch controllers, path := fields[1], fields[2]; {
+		case fields[0] == "0" && controllers == "":
+			cgDir, err := cgroupDir(mounts, path, func(m cgroupMount) bool { return m.v2 })
+			if err == errCgroupNotVisible {
+				return DeviceCgroupUnknown, nil
+			}
+			if err != nil {
+				return "", err
+			}
+			dir, err := os.Open(cgDir)
+			if err != nil {
+				return "", err
+			}
+			defer dir.Close()
+			res, err := link.QueryPrograms(link.QueryOptions{
+				Target:     int(dir.Fd()),
+				Attach:     ebpf.AttachCGroupDevice,
+				QueryFlags: unix.BPF_F_QUERY_EFFECTIVE,
+			})
+			if err != nil {
+				return "", fmt.Errorf("querying device filters of %s: %w", path, err)
+			}
+			if len(res.Programs) > 0 {
+				return DeviceCgroupConfined, nil
+			}
+			return DeviceCgroupUnconfined, nil
+		case slices.Contains(strings.Split(controllers, ","), "devices"):
+			cgDir, err := cgroupDir(mounts, path, func(m cgroupMount) bool {
+				return slices.Contains(m.controllers, "devices")
+			})
+			if err == errCgroupNotVisible {
+				return DeviceCgroupUnknown, nil
+			}
+			if err != nil {
+				return "", err
+			}
+			list, err := os.ReadFile(filepath.Join(cgDir, "devices.list"))
+			if os.IsNotExist(err) {
+				return DeviceCgroupUnknown, nil
+			}
+			if err != nil {
+				return "", err
+			}
+			for _, rule := range strings.Split(strings.TrimSpace(string(list)), "\n") {
+				if strings.HasPrefix(rule, "a ") {
+					return DeviceCgroupUnconfined, nil
+				}
+			}
+			return DeviceCgroupConfined, nil
+		}
+	}
+	return "", fmt.Errorf("process %d is in no cgroup with device control", p.pid)
+}
+
+// cgroupMount is a cgroupfs mount.
+type cgroupMount struct {
+	// root is the cgroup at mountpoint, as named in /proc/<pid>/cgroup.
+	root        string
+	mountpoint  string
+	v2          bool
+	controllers []string
+}
+
+// defaultCgroupMounts is the standard host layout, used when mountinfo can't
+// tell.
+var defaultCgroupMounts = []cgroupMount{
+	{root: "/", mountpoint: "/sys/fs/cgroup/devices", controllers: []string{"devices"}},
+	{root: "/", mountpoint: "/sys/fs/cgroup", v2: true},
+}
+
+// cgroupMounts lists the cgroupfs mounts in mountinfo.
+func cgroupMounts(mountinfo string) ([]cgroupMount, error) {
+	var out []cgroupMount
+	for _, line := range strings.Split(mountinfo, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		// Format: ID parent major:minor root mountpoint options [optional...]
+		// - fstype source superoptions
+		sep := -1
+		if len(fields) > 6 {
+			sep = slices.Index(fields[6:], "-") + 6
+		}
+		if sep < 6 || sep+3 >= len(fields) {
+			return nil, fmt.Errorf("malformed mountinfo line %q", line)
+		}
+		m := cgroupMount{root: unescapeMount(fields[3]), mountpoint: unescapeMount(fields[4])}
+		switch fields[sep+1] {
+		case "cgroup2":
+			m.v2 = true
+		case "cgroup":
+			m.controllers = strings.Split(fields[sep+3], ",")
+		default:
+			continue
+		}
+		out = append(out, m)
+	}
+	return out, nil
+}
+
+// errCgroupNotVisible means no mount accepted by `match` contains the cgroup.
+var errCgroupNotVisible = errors.New("cgroup is not under any visible cgroupfs mount")
+
+// cgroupDir returns the directory of cgroup `path` under the first mount
+// accepted by `match` that contains it. A mount may expose only a subtree, so
+// `path` is taken relative to the mount's root.
+func cgroupDir(mounts []cgroupMount, path string, match func(cgroupMount) bool) (string, error) {
+	for _, m := range mounts {
+		if !match(m) {
+			continue
+		}
+		rel, err := filepath.Rel(m.root, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			continue
+		}
+		dir := filepath.Join(m.mountpoint, rel)
+		if _, err := os.Stat(dir); os.IsNotExist(err) {
+			continue
+		} else if err != nil {
+			return "", err
+		}
+		return dir, nil
+	}
+	return "", errCgroupNotVisible
 }

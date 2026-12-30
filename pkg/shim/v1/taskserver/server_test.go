@@ -88,7 +88,7 @@ func testCheckpoint(t *testing.T, client *ttrpc.Client, data string) (any, error
 		Id: data,
 	}
 	resp := &pb.CheckpointResponse{}
-	if err := client.Call(t.Context(), "gvisor.task.TaskService", "Checkpoint", req, resp); err != nil {
+	if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Checkpoint", req, resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -100,7 +100,7 @@ func testWait(t *testing.T, client *ttrpc.Client, data string) (any, error) {
 		WaitType: pb.WaitRequest_CHECKPOINT,
 	}
 	resp := &pb.WaitResponse{}
-	if err := client.Call(t.Context(), "gvisor.task.TaskService", "Wait", req, resp); err != nil {
+	if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Wait", req, resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -111,7 +111,7 @@ func testState(t *testing.T, client *ttrpc.Client, data string) (any, error) {
 		Id: data,
 	}
 	resp := &pb.StateResponse{}
-	if err := client.Call(t.Context(), "gvisor.task.TaskService", "State", req, resp); err != nil {
+	if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "State", req, resp); err != nil {
 		return nil, err
 	}
 	return resp, nil
@@ -120,7 +120,7 @@ func testState(t *testing.T, client *ttrpc.Client, data string) (any, error) {
 func testVersion(t *testing.T, client *ttrpc.Client, data string) (any, error) {
 	req := &pb.VersionRequest{}
 	resp := &pb.VersionResponse{}
-	if err := client.Call(t.Context(), "gvisor.task.TaskService", "Version", req, resp); err != nil {
+	if err := client.Call(t.Context(), "gvisor.task.TTRPCTaskService", "Version", req, resp); err != nil {
 		return nil, err
 	}
 	return resp, nil

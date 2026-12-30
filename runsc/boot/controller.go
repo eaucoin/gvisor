@@ -20,9 +20,11 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"path"
 	"slices"
 	"strconv"
+	"strings"
 	gtime "time"
 
 	"golang.org/x/sys/unix"
@@ -102,11 +104,13 @@ func (c *controller) registerHandlers() {
 	l := c.manager.l
 	c.srv.Register(c.manager)
 	c.srv.Register(&control.Cgroups{Kernel: l.k})
-	c.srv.Register(&control.Fs{Kernel: l.k})
+	c.srv.Register(&control.Fs{
+		Kernel:             l.k,
+		CheckDirectFSMount: l.checkDirectFSMount,
+	})
 	c.srv.Register(&control.Lifecycle{Kernel: l.k})
 	c.srv.Register(&control.Logging{})
 	c.srv.Register(&control.Proc{Kernel: l.k})
-	c.srv.Register(&control.State{Kernel: l.k})
 	c.srv.Register(&control.Usage{Kernel: l.k})
 	c.srv.Register(&control.Metrics{})
 	c.srv.Register(&debug{})
@@ -180,8 +184,11 @@ type containerManager struct {
 }
 
 // StartRoot will start the root container process.
-func (cm *containerManager) StartRoot(cid *string, _ *struct{}) error {
-	log.Debugf("containerManager.StartRoot, cid: %s", *cid)
+func (cm *containerManager) StartRoot(args *sentryapi.StartRootArgs, _ *struct{}) error {
+	log.Debugf("containerManager.StartRoot, cid: %s", args.CID)
+	if len(args.Files) > 0 {
+		cm.l.parkedFDs.setSocket(args.Files[0])
+	}
 	cm.l.mu.Lock()
 	state := cm.l.state
 	cm.l.mu.Unlock()
@@ -227,7 +234,7 @@ func (cm *containerManager) CreateSubcontainer(args *sentryapi.CreateArgs, _ *st
 }
 
 // StartSubcontainer runs a created container within a sandbox.
-func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, _ *struct{}) error {
+func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, reply *sentryapi.RestoreReply) error {
 	// Validate arguments.
 	if args == nil {
 		return errors.New("start missing arguments")
@@ -250,7 +257,7 @@ func (cm *containerManager) StartSubcontainer(args *sentryapi.StartArgs, _ *stru
 			// Translate the `runsc start` to `runsc restore`.
 			// TODO(b/441106898): Move this to the shim once single-shim-per-pod is implemented.
 			log.Warningf("StartSubcontainer called on a restoring sandbox, restoring subcontainer instead: id=%s", args.CID)
-			return cm.RestoreSubcontainer(args, nil)
+			return cm.RestoreSubcontainer(args, reply)
 		}
 		return fmt.Errorf("sandbox is not in started state, cannot start subcontainer: state=%s", state)
 	}
@@ -427,6 +434,11 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	timer.Reached("cm.Restore RPC")
 	log.Debugf("containerManager.Restore")
 
+	if o.HaveFDParkingSocket {
+		if socket, err := popRestoreFile(o); err == nil {
+			cm.l.parkedFDs.setSocket(socket)
+		}
+	}
 	cm.l.mu.Lock()
 	cu := cleanup.Make(cm.l.mu.Unlock)
 	defer cu.Clean()
@@ -450,10 +462,6 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 			return fmt.Errorf("split filesystem restore requested, but sandbox was created without filesystem restore files")
 		}
 		return fmt.Errorf("filesystem restore files were donated during sandbox creation, but split filesystem restore was not requested")
-	}
-
-	if len(o.Files) == 0 {
-		return fmt.Errorf("at least one file must be passed to Restore")
 	}
 
 	readerCPUs := cm.l.lifecycleCPUs.num
@@ -547,7 +555,7 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	cu.Clean()
 
 	if o.HaveDeviceFile {
-		cm.restorer.deviceFile, err = o.ReleaseFD(len(o.Files) - 1)
+		cm.restorer.deviceFile, err = popRestoreFD(o)
 		if err != nil {
 			return err
 		}
@@ -596,6 +604,27 @@ func (cm *containerManager) Restore(o *sentryapi.RestoreOpts, reply *sentryapi.R
 	return err
 }
 
+// popRestoreFile removes the first file from `o.Files` and returns it.
+// The files of `o` are taken in `sentryapi.RestoreOpts`'s order.
+func popRestoreFile(o *sentryapi.RestoreOpts) (*os.File, error) {
+	if len(o.Files) == 0 {
+		return nil, errors.New("too few files passed to Restore")
+	}
+	file := o.Files[0]
+	o.Files = o.Files[1:]
+	return file, nil
+}
+
+// popRestoreFD is `popRestoreFile`, but returns a duplicate of the file.
+// The underlying `*os.File` is still popped from `o`.
+func popRestoreFD(o *sentryapi.RestoreOpts) (*fd.FD, error) {
+	file, err := popRestoreFile(o)
+	if err != nil {
+		return nil, err
+	}
+	return fd.NewFromFile(file)
+}
+
 // getRestoreReaders returns the readers of the checkpoint files in o: the
 // state file and, if o.HavePagesFile, the image read from the pages metadata
 // file and the pages file of each of its layers (appropriate for `cpus`
@@ -613,7 +642,7 @@ func getRestoreReaders(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, *chec
 }
 
 func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, error) {
-	stateFile, err := o.ReleaseFD(0)
+	stateFile, err := popRestoreFD(o)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -631,14 +660,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		cu.Release()
 		return stateFile, nil, nil, nil
 	}
-	want := 3 + o.LayerFiles
-	if o.HaveDeviceFile {
-		want++
-	}
-	if len(o.Files) != want {
-		return nil, nil, nil, fmt.Errorf("got %d files, want %d", len(o.Files), want)
-	}
-	pagesMetadataFile, err := o.ReleaseFD(1)
+	pagesMetadataFile, err := popRestoreFD(o)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -662,7 +684,7 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 		}
 	})
 	for i, layer := range layers {
-		pagesFile, err := o.ReleaseFD(2 + i)
+		pagesFile, err := popRestoreFD(o)
 		if err != nil {
 			return nil, nil, nil, err
 		}
@@ -681,10 +703,11 @@ func getRestoreReadersForLocalCheckpointFiles(o *sentryapi.RestoreOpts, cpus int
 }
 
 func getRestoreReadersForCheckpointGofer(o *sentryapi.RestoreOpts) (io.ReadCloser, *checkpointimage.Image, []stateio.AsyncReader, *layersCheck, *stateipc.AsyncFileClient, error) {
-	clientFD, err := unix.Dup(int(o.Files[0].Fd()))
+	clientFile, err := popRestoreFD(o)
 	if err != nil {
-		return nil, nil, nil, nil, nil, fmt.Errorf("failed to dup checkpoint gofer client FD: %w", err)
+		return nil, nil, nil, nil, nil, fmt.Errorf("failed to get checkpoint gofer client FD: %w", err)
 	}
+	clientFD := clientFile.Release()
 	clientSock, err := unet.NewSocket(clientFD)
 	if err != nil {
 		unix.Close(clientFD)
@@ -849,12 +872,12 @@ func checkPagesFile(afc *stateipc.AsyncFileClient, i int, name string, size uint
 		return fmt.Errorf("layer %d: failed to open %s: %w", i, name, err)
 	}
 	defer ar.Close()
-	memfd, buf, err := stateio.CreateMappedMemoryFD("runsc.checkPagesFile", hostarch.PageSize)
+	memfd, buf, err := stateio.CreateMappedMemoryFD("runsc.checkPagesFile", int(hostarch.PageSize))
 	if err != nil {
 		return err
 	}
 	defer unix.Munmap(buf)
-	df, err := ar.RegisterDestinationFD(memfd, hostarch.PageSize, 0 /* discard */, nil)
+	df, err := ar.RegisterDestinationFD(memfd, uint64(hostarch.PageSize), 0 /* discard */, nil)
 	unix.Close(int(memfd))
 	if err != nil {
 		return fmt.Errorf("layer %d: %s: failed to register a buffer: %w", i, name, err)
@@ -1183,6 +1206,15 @@ func (cm *containerManager) WaitCheckpoint(*struct{}, *struct{}) error {
 	return err
 }
 
+// WaitResume waits for the latest checkpoint resume work to finish.
+// For a checkpoint taken while paused, Resume runs and reports deferred work.
+func (cm *containerManager) WaitResume(*struct{}, *struct{}) error {
+	log.Debugf("containerManager.WaitResume")
+	err := cm.l.waitResume()
+	log.Debugf("containerManager.WaitResume done, err = %v", err)
+	return err
+}
+
 func (cm *containerManager) WaitRestore(opts *sentryapi.WaitRestoreOpts, reply *sentryapi.WaitRestoreReply) error {
 	log.Debugf("containerManager.WaitRestore")
 	err := cm.l.waitRestore()
@@ -1223,14 +1255,19 @@ func (cm *containerManager) Signal(args *sentryapi.SignalArgs, _ *struct{}) erro
 // CreateTraceSession creates a new trace session.
 func (cm *containerManager) CreateTraceSession(args *sentryapi.CreateTraceSessionArgs, _ *struct{}) error {
 	log.Debugf("containerManager.CreateTraceSession: config: %+v", args.Config)
+	if len(args.SinkIndexes) != len(args.Files) {
+		return fmt.Errorf("got %d sink indexes for %d sink endpoints", len(args.SinkIndexes), len(args.Files))
+	}
 	for i, sinkFile := range args.Files {
-		if sinkFile != nil {
-			fd, err := fd.NewFromFile(sinkFile)
-			if err != nil {
-				return err
-			}
-			args.Config.Sinks[i].FD = fd
+		sinkIdx := args.SinkIndexes[i]
+		if sinkIdx < 0 || sinkIdx >= len(args.Config.Sinks) {
+			return fmt.Errorf("sink index %d of endpoint %d is out of range, session has %d sinks", sinkIdx, i, len(args.Config.Sinks))
 		}
+		fd, err := fd.NewFromFile(sinkFile)
+		if err != nil {
+			return err
+		}
+		args.Config.Sinks[sinkIdx].FD = fd
 	}
 	return seccheck.Create(&args.Config, args.Force)
 }
@@ -1269,6 +1306,40 @@ func (cm *containerManager) ProcfsDump(_ *struct{}, out *[]procfs.ProcessProcfsD
 		*out = append(*out, procDump)
 	}
 	return nil
+}
+
+// DrainDentryCache drains unused dentries without changing cache policy or
+// pausing guest tasks.
+func (cm *containerManager) DrainDentryCache(args *sentryapi.DrainDentryCacheArgs, _ *struct{}) error {
+	if !path.IsAbs(args.Path) || strings.ContainsRune(args.Path, 0) || len(args.Path) >= linux.PATH_MAX {
+		return fmt.Errorf("a valid absolute path shorter than PATH_MAX must be provided")
+	}
+	cm.l.mu.Lock()
+	defer cm.l.mu.Unlock()
+	ep, ok := cm.l.processes[execID{cid: args.ContainerID}]
+	if !ok {
+		return fmt.Errorf("container %q is deleted", args.ContainerID)
+	}
+	if ep.tg == nil {
+		return fmt.Errorf("container %q isn't started", args.ContainerID)
+	}
+	t := ep.tg.Leader()
+	if t == nil {
+		return fmt.Errorf("container %q has no init process", args.ContainerID)
+	}
+	ctx := t.AsyncContext()
+	root := t.FSContext().RootDirectory()
+	if !root.Ok() {
+		return fmt.Errorf("container %q init process has exited", args.ContainerID)
+	}
+	defer root.DecRef(ctx)
+	pop := vfs.PathOperation{
+		Root:               root,
+		Start:              root,
+		Path:               fspath.Parse(args.Path),
+		FollowFinalSymlink: true,
+	}
+	return t.Kernel().VFS().DrainDentryCache(ctx, t.Credentials(), &pop)
 }
 
 const initTID kernel.ThreadID = 1
@@ -1339,11 +1410,12 @@ func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error 
 		Path:  fspath.Parse(dest),
 	}
 
+	// EROFS consumes the image FD even if mounting fails.
+	cu.Release()
 	if _, err := t.Kernel().VFS().MountAt(ctx, t.Credentials(), source, &pop, fstype, &opts); err != nil {
 		return err
 	}
 	log.Infof("Mounted %q to %q type: %s, internal-options: %q, in container %q", source, dest, fstype, opts.GetFilesystemOptions.Data, args.ContainerID)
-	cu.Release()
 	return nil
 }
 
@@ -1422,8 +1494,6 @@ func (cm *containerManager) SetNetworkArgs(args *sentryapi.CreateLinksAndRoutesA
 			}
 			f := dupedFDs[fdIdx]
 			fdIdx++
-			cm.l.pinRing.Add(f.FD())
-
 			isSocket, err := fdbased.IsSocketFD(f.FD())
 			if err != nil {
 				return err

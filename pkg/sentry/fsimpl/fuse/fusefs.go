@@ -98,6 +98,9 @@ type filesystem struct {
 
 	// clock is a real-time clock used to set timestamps in file operations.
 	clock ktime.Clock
+
+	// landlock maps (nodeID, generation) pairs to LandlockObjects.
+	landlock vfs.LandlockKeyMap
 }
 
 // Name implements vfs.FilesystemType.Name.
@@ -220,6 +223,7 @@ func (fsType FilesystemType) getFilesystemHostFD(ctx context.Context, vfsObj *vf
 		conn:     conn,
 		clock:    ktime.RealtimeClockFromContext(ctx),
 	}
+	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, &fsType, fs)
 
 	rootUserNs := kernel.KernelFromContext(ctx).RootUserNamespace()
@@ -361,6 +365,7 @@ func newFUSEFilesystem(ctx context.Context, vfsObj *vfs.VirtualFilesystem, fsTyp
 		conn:     fuseFD.conn,
 		clock:    ktime.RealtimeClockFromContext(ctx),
 	}
+	fs.LookupBeforeCreate = true
 	fs.VFSFilesystem().Init(vfsObj, fsType, fs)
 	return fs, nil
 }

@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
@@ -126,7 +125,7 @@ func TestSaveLoadWait(t *testing.T) {
 
 	// A page dirtied as it loads, as a mark coarser than the writes it
 	// records dirties it.
-	dirtied := memmap.FileRange{Start: fr.Start + 3*hostarch.PageSize, End: fr.Start + 4*hostarch.PageSize}
+	dirtied := memmap.FileRange{Start: fr.Start + 3*checkpointimage.PageSize, End: fr.Start + 4*checkpointimage.PageSize}
 	mf.MarkDirty(dirtied)
 	expires("the wait of an incremental save, with a dirty page loading", func(deadline time.Time) error {
 		return k.AwaitSaveLoads(ctx, true /* incremental */, deadline)
@@ -150,7 +149,7 @@ func TestSaveLoadWait(t *testing.T) {
 		t.Errorf("the wait of a save once the pages load: %v", err)
 	}
 	for i := uint64(0); i < 16; i++ {
-		if got, want := pread(t, mf, fr.Start+i*hostarch.PageSize), byte(i+1); got != want {
+		if got, want := pread(t, mf, fr.Start+i*checkpointimage.PageSize), byte(i+1); got != want {
 			t.Errorf("page %d holds %d, want %d", i, got, want)
 		}
 	}

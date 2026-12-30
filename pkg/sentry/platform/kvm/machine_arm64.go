@@ -63,7 +63,7 @@ func (m *machine) mapUpperHalf(pageTable *pagetables.PageTables) {
 	// Leaving the top page unmapped here is fine: it only ever holds the
 	// host thread stack (accessed via the lower half), whereas the upper
 	// half is only used for kernel entry code and Go heap structs.
-	const maxUpperOffset = ring0.UserspaceSize - hostarch.PageSize
+	maxUpperOffset := ring0.UserspaceSize - hostarch.PageSize
 	applyPhysicalRegions(func(pr physicalRegion) bool {
 		if pr.virtual >= maxUpperOffset {
 			return true
@@ -184,16 +184,13 @@ func archPhysicalRegions(physicalRegions []physicalRegion) []physicalRegion {
 	return regions
 }
 
-// nonCanonical generates a canonical address return.
-//
-//go:nosplit
-func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) (hostarch.AccessType, error) {
+// +checkescape:hard
+func nonCanonical(addr uint64, signal int32, info *linux.SignalInfo) {
 	*info = linux.SignalInfo{
 		Signo: signal,
 		Code:  linux.SI_KERNEL,
 	}
-	info.SetAddr(addr) // Include address.
-	return hostarch.NoAccess, platform.ErrContextSignal
+	info.SetAddr(addr)
 }
 
 // fault generates an appropriate fault return.
@@ -231,20 +228,16 @@ func (c *vCPU) fault(signal int32, info *linux.SignalInfo) (hostarch.AccessType,
 	return accessType, platform.ErrContextSignal
 }
 
-// getMaxVCPU get max vCPU number
-func (m *machine) getMaxVCPU() {
+// initVCPUCounts sets m.userVCPUs and m.maxVCPUs.
+func (m *machine) initVCPUCounts() {
 	rmaxVCPUs := runtime.NumCPU()
 	smaxVCPUs, errno := hostsyscall.RawSyscall(unix.SYS_IOCTL, uintptr(m.fd), KVM_CHECK_EXTENSION, _KVM_CAP_MAX_VCPUS)
-	// compare the max vcpu number from runtime and syscall, use smaller one.
 	if errno != 0 {
-		m.maxVCPUs = rmaxVCPUs
-	} else {
-		if rmaxVCPUs < int(smaxVCPUs) {
-			m.maxVCPUs = rmaxVCPUs
-		} else {
-			m.maxVCPUs = int(smaxVCPUs)
-		}
+		smaxVCPUs = _KVM_NR_VCPUS
 	}
+	// The number of vCPUs that can run application code is the smaller of
+	// the host CPU count and the KVM limit.
+	m.setVCPUCounts(min(rmaxVCPUs, int(smaxVCPUs)), int(smaxVCPUs))
 }
 
 const mapEntireAddressSpaceDefault = true
@@ -261,19 +254,19 @@ func initFaultBlocks() {
 func archOverrideFaultBlocks() {}
 
 // tcrTGFlags returns the TCR_EL1 translation granule flags (TG0 and TG1)
-// matching the compiled hostarch.PageSize.
+// matching the translation granule of the page tables (pagetables.PageSize).
 //
 // In ARM64, TCR_EL1 controls the translation granule for both TTBR0 (lower/user
 // space, configured via TG0) and TTBR1 (upper/kernel space, configured via TG1).
-// These must match hostarch.PageSize so the hardware MMU walks the page tables
-// with the level dimensions expected by pkg/ring0/pagetables.
+// These must match the page table granule so the hardware MMU walks the page
+// tables with the level dimensions expected by pkg/ring0/pagetables.
 func tcrTGFlags() uint64 {
-	switch hostarch.PageSize {
+	switch pageSize := pagetables.PageSize(); pageSize {
 	case 4096:
 		return _TCR_TG0_4K | _TCR_TG1_4K
 	case 65536:
 		return _TCR_TG0_64K | _TCR_TG1_64K
 	default:
-		panic(fmt.Sprintf("unsupported page size: %d", hostarch.PageSize))
+		panic(fmt.Sprintf("unsupported page size: %d", pageSize))
 	}
 }

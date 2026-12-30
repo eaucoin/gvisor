@@ -1,86 +1,45 @@
 """Defines a rule for runtime test targets."""
 
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
 load("//tools:defs.bzl", "go_test", "local_test_tags")
 
-def _runtime_test_impl(ctx):
-    # Construct arguments.
-    args = [
+def runtime_test(name, lang, batch = 50, exclude_file = None, args = [], **kwargs):
+    """Runs a language runtime suite with the Go test runner.
+
+    Args:
+      name: Test target and runtime image name.
+      lang: Runtime understood by the proctor.
+      batch: Maximum cases per proctor invocation.
+      exclude_file: Optional CSV of cases to skip.
+      args: Additional test arguments.
+      **kwargs: Other Bazel test attributes.
+    """
+    runner_args = [
         "--lang",
-        ctx.attr.lang,
+        lang,
         "--image",
-        ctx.attr.image,
+        name,  # Resolved as images/runtimes/%s.
         "--batch",
-        str(ctx.attr.batch),
+        str(batch),
     ]
-    if ctx.attr.exclude_file:
-        args += [
-            "--exclude_file",
-            ctx.files.exclude_file[0].short_path,
-        ]
-
-    # Build a runner.
-    runner = ctx.actions.declare_file("%s-executer" % ctx.label.name)
-    runner_content = "\n".join([
-        "#!/bin/bash",
-        "%s %s $@\n" % (ctx.files._runner[0].short_path, " ".join(args)),
-    ])
-    ctx.actions.write(runner, runner_content, is_executable = True)
-
-    # Return the runner.
-    return [DefaultInfo(
-        executable = runner,
-        runfiles = ctx.runfiles(
-            files = ctx.files._runner + ctx.files.exclude_file + ctx.files._proctor + ctx.files._runsc,
-            collect_default = True,
-            collect_data = True,
-        ),
-    )]
-
-_runtime_test = rule(
-    implementation = _runtime_test_impl,
-    attrs = {
-        "image": attr.string(
-            mandatory = False,
-        ),
-        "lang": attr.string(
-            mandatory = True,
-        ),
-        "exclude_file": attr.label(
-            mandatory = False,
-            allow_single_file = True,
-        ),
-        "batch": attr.int(
-            default = 50,
-            mandatory = False,
-        ),
-        "_runner": attr.label(
-            default = "//test/runtimes/runner:runner",
-            executable = True,
-            cfg = "target",
-        ),
-        "_proctor": attr.label(
-            default = "//test/runtimes/proctor:proctor_bin",
-            executable = True,
-            cfg = "target",
-        ),
-        # Needed to invalidate the bazel cache in case of any code changes.
-        "_runsc": attr.label(
-            default = "//:release",
-            cfg = "target",
-        ),
-    },
-    test = True,
-)
-
-def runtime_test(name, **kwargs):
-    _runtime_test(
+    data = [
+        "//:release",
+        "//test/runtimes/proctor:proctor_bin",
+    ]
+    if exclude_file:
+        runner_args += ["--exclude_file", "$(rootpath %s)" % exclude_file]
+        data.append(exclude_file)
+    native_test(
         name = name,
-        image = name,  # Resolved as images/runtimes/%s.
+        src = "//test/runtimes/runner:runner",
+        out = name,
+        args = runner_args + args,
+        data = data,
         tags = [
             "no-sandbox",
             "manual",
         ] + local_test_tags,
-        **kwargs
+        **kwargs,
     )
 
 def exclude_test(name, exclude_file):

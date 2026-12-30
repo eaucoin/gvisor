@@ -16,59 +16,35 @@
 #define GVISOR_TEST_UTIL_FUSE_UTIL_H_
 
 #include <linux/fuse.h>
-#include <sys/uio.h>
 
-#include <string>
-#include <vector>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+
+#include "test/util/posix_error.h"
 
 namespace gvisor {
 namespace testing {
 
-// The fundamental generation function with a single argument. If passed by
-// std::string or std::vector<char>, it will call specialized versions as
-// implemented below.
-template <typename T>
-std::vector<struct iovec> FuseGenerateIovecs(T& first) {
-  return {(struct iovec){.iov_base = &first, .iov_len = sizeof(first)}};
-}
+// Writes a reply to the FUSE request with the given unique ID to the FUSE
+// device fd. error is 0 or a negated errno to return to the requester.
+PosixError FuseWriteReply(int fd, uint64_t unique,
+                          const void* payload = nullptr, size_t size = 0,
+                          int error = 0);
 
-// If an argument is of type std::string, it must be used in read-only scenario.
-// Because we are setting up iovec, which contains the original address of a
-// data structure, we have to drop const qualification. Usually used with
-// variable-length payload data.
-template <typename T = std::string>
-std::vector<struct iovec> FuseGenerateIovecs(std::string& first) {
-  // Pad one byte for null-terminate c-string.
-  return {(struct iovec){.iov_base = const_cast<char*>(first.c_str()),
-                         .iov_len = first.size() + 1}};
-}
+// As FuseWriteReply, but fails the test if the reply can't be written.
+void FuseRespond(int fd, uint64_t unique, const void* payload = nullptr,
+                 size_t size = 0, int error = 0);
 
-// If an argument is of type std::vector<char>, it must be used in write-only
-// scenario and the size of the variable must be greater than or equal to the
-// size of the expected data. Usually used with variable-length payload data.
-template <typename T = std::vector<char>>
-std::vector<struct iovec> FuseGenerateIovecs(std::vector<char>& first) {
-  return {(struct iovec){.iov_base = first.data(), .iov_len = first.size()}};
-}
+// Reads the FUSE_INIT request from the FUSE device fd and replies to it.
+void FuseInit(int fd);
 
-// A helper function to set up an array of iovec struct for testing purpose.
-// Use variadic class template to generalize different numbers and different
-// types of FUSE structs.
-template <typename T, typename... Types>
-std::vector<struct iovec> FuseGenerateIovecs(T& first, Types&... args) {
-  auto first_iovec = FuseGenerateIovecs(first);
-  auto iovecs = FuseGenerateIovecs(args...);
-  first_iovec.insert(std::end(first_iovec), std::begin(iovecs),
-                     std::end(iovecs));
-  return first_iovec;
-}
-
-// Create a fuse_attr filled with the specified mode and inode.
-fuse_attr DefaultFuseAttr(mode_t mode, uint64_t inode, uint64_t size = 512);
-
-// Return a fuse_entry_out FUSE server response body.
-fuse_entry_out DefaultEntryOut(mode_t mode, uint64_t node_id,
-                               uint64_t size = 512);
+// Takes ownership of an initialized device. The callback returns false to stop
+// serving requests; a fatal assertion also stops the loop. Closing the device
+// on exit aborts any client still waiting for a reply.
+void RunFuseServer(
+    int device_fd, int stop_fd,
+    const std::function<bool(int, const fuse_in_header&)>& respond);
 
 }  // namespace testing
 }  // namespace gvisor

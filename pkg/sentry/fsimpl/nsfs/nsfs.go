@@ -76,6 +76,19 @@ func (fs *filesystem) MountOptions() string {
 	return ""
 }
 
+// DentryNamespace implements vfs.NamespaceFilesystem.DentryNamespace.
+func (fs *filesystem) DentryNamespace(d *vfs.Dentry) vfs.Namespace {
+	kd, ok := d.Impl().(*kernfs.Dentry)
+	if !ok {
+		return nil
+	}
+	inode, ok := kd.Inode().(*Inode)
+	if !ok {
+		return nil
+	}
+	return inode.namespace
+}
+
 // Inode implements kernfs.Inode.
 //
 // +stateify savable
@@ -145,6 +158,17 @@ func (i *Inode) VirtualDentry() vfs.VirtualDentry {
 // Mode implements kernfs.Inode.Mode.
 func (i *Inode) Mode() linux.FileMode {
 	return nsfsMode
+}
+
+// CheckPermissions implements kernfs.Inode.CheckPermissions.
+//
+// Namespace inodes are immutable, so write access fails with EPERM before the
+// mode and the capabilities of the caller are considered.
+func (i *Inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, ats vfs.AccessTypes) error {
+	if ats.MayWrite() {
+		return linuxerr.EPERM
+	}
+	return i.InodeAttrs.CheckPermissions(ctx, creds, ats)
 }
 
 // SetStat implements kernfs.Inode.SetStat.

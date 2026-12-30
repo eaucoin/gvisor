@@ -43,6 +43,9 @@ def _sources(database, workspace):
       relative = path.relative_to(workspace)
     except ValueError:
       continue
+    # Bazel also emits CppCompile actions for assembly.
+    if relative.suffix in (".s", ".S"):
+      continue
     if relative in seen:
       continue
     seen.add(relative)
@@ -69,11 +72,18 @@ def _analyze(clang_tidy, database_dir, config_file, workspace, source):
 
   findings = []
   errors = []
-  for line in proc.stdout.splitlines():
-    if _ERROR.match(line):
-      errors.append(line)
-    elif _FINDING.match(line):
-      findings.append(line)
+  for output in (proc.stdout, proc.stderr):
+    for line in output.splitlines():
+      if _ERROR.match(line):
+        errors.append(line)
+      elif _FINDING.match(line):
+        findings.append(line)
+  if proc.returncode:
+    errors = [
+        f"{source}: clang-tidy exited with status {proc.returncode}",
+        *proc.stderr.splitlines(),
+        *proc.stdout.splitlines(),
+    ]
   return source, findings, errors
 
 
@@ -86,11 +96,13 @@ def main():
   parser.add_argument("--clang-tidy", default="clang-tidy")
   parser.add_argument("--config-file", required=True)
   parser.add_argument("--database", required=True)
+  parser.add_argument("--workspace", type=pathlib.Path)
   parser.add_argument("--jobs", type=int, default=os.cpu_count() or 1)
   args = parser.parse_args()
 
-  workspace = pathlib.Path(os.path.realpath(pathlib.Path(args.database).parent))
-  sources = _sources(args.database, workspace)
+  database = pathlib.Path(args.database).resolve()
+  workspace = args.workspace.resolve() if args.workspace else database.parent
+  sources = _sources(database, workspace)
   if not sources:
     print(f"clang-tidy: no sources in {args.database}", file=sys.stderr)
     return 1
@@ -102,7 +114,7 @@ def main():
         pool.submit(
             _analyze,
             args.clang_tidy,
-            workspace,
+            database.parent,
             args.config_file,
             workspace,
             source,
@@ -118,12 +130,11 @@ def main():
 
   if errors:
     print(
-        f"clang-tidy: {len(errors)} file(s) failed to compile; the "
-        "compilation database may be stale",
+        f"clang-tidy: analysis failed for {len(errors)} file(s).",
         file=sys.stderr,
     )
     for source in sorted(errors):
-      for line in errors[source][:5]:
+      for line in errors[source]:
         print(f"  {line}", file=sys.stderr)
     return 1
 

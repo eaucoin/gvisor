@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"fmt"
+	"net/netip"
 	"testing"
 
 	"golang.org/x/sys/unix"
@@ -31,8 +32,8 @@ import (
 )
 
 var (
-	testSrcAddrV4 = tcpip.AddrFrom4([4]byte{1, 2, 3, 4})
-	testDstAddrV4 = tcpip.AddrFrom4([4]byte{5, 6, 7, 8})
+	testSrcAddrV4 = netip.AddrFrom4([4]byte{1, 2, 3, 4})
+	testDstAddrV4 = netip.AddrFrom4([4]byte{5, 6, 7, 8})
 )
 
 const (
@@ -114,8 +115,8 @@ func TestTCPIPConnectionIDIPv4(t *testing.T) {
 // TestTCPIPConnectionIDIPv6 verifies that connection IDs are computed for well
 // formed IPv6 packets.
 func TestTCPIPConnectionIDIPv6(t *testing.T) {
-	srcAddr := tcpip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
-	dstAddr := tcpip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
+	srcAddr := netip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1})
+	dstAddr := netip.AddrFrom16([16]byte{0x20, 0x01, 0xd, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2})
 	buf := make([]byte, header.IPv6MinimumSize+header.TCPMinimumSize)
 	header.IPv6(buf).Encode(&header.IPv6Fields{
 		PayloadLength:     header.TCPMinimumSize,
@@ -195,16 +196,18 @@ func TestDispatchMalformedIPv4(t *testing.T) {
 			if len(test.ethHdr) > 0 {
 				addr = tcpip.LinkAddress(test.ethHdr[:header.EthernetAddressSize])
 			}
-			d, err := newReadVDispatcher(fds[0], &endpoint{
-				addr:       addr,
-				hdrSize:    len(test.ethHdr),
-				dispatcher: sink,
-			}, &Options{ProcessorsPerChannel: 1})
+			ep := &endpoint{
+				addr:    addr,
+				hdrSize: len(test.ethHdr),
+			}
+			d, err := newReadVDispatcher(fds[0], ep)
 			if err != nil {
 				t.Fatal(err)
 			}
 			defer d.release()
-			if ok, err := d.dispatch(); !ok || err != nil {
+			var m processorManager
+			m.start(1, false, sink)
+			if ok, err := d.dispatch(&m); !ok || err != nil {
 				t.Fatalf("d.dispatch() = %v, %v", ok, err)
 			}
 
@@ -213,6 +216,74 @@ func TestDispatchMalformedIPv4(t *testing.T) {
 			}
 			if got := len(sink.pkts); got != test.wantPkts {
 				t.Errorf("len(sink.pkts) = %d, want %d", got, test.wantPkts)
+			}
+		})
+	}
+}
+
+// BenchmarkReceiveProcessor includes enqueueing, delivery and downstream packet
+// ownership after the link header has already been parsed.
+func BenchmarkReceiveProcessor(b *testing.B) {
+	for _, tc := range []struct {
+		name      string
+		proto     tcpip.NetworkProtocolNumber
+		ethernet  bool
+		extension bool
+	}{
+		{name: "IPv4", proto: header.IPv4ProtocolNumber, ethernet: true},
+		{name: "IPv6", proto: header.IPv6ProtocolNumber, ethernet: true},
+		{name: "IPv6Extension", proto: header.IPv6ProtocolNumber, ethernet: true, extension: true},
+		{name: "HeaderlessIPv4", proto: header.IPv4ProtocolNumber},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			const batch = 8
+			data := make([]byte, 1500)
+			if tc.proto == header.IPv4ProtocolNumber {
+				copy(data, ipv4TCPPacket(5))
+				binary.BigEndian.PutUint16(data[2:], uint16(len(data)))
+			} else {
+				next := header.TCPProtocolNumber
+				offset := header.IPv6MinimumSize
+				if tc.extension {
+					next = tcpip.TransportProtocolNumber(header.IPv6HopByHopOptionsExtHdrIdentifier)
+					data[offset] = byte(header.TCPProtocolNumber)
+					offset += 8
+				}
+				header.IPv6(data).Encode(&header.IPv6Fields{
+					PayloadLength:     uint16(len(data) - header.IPv6MinimumSize),
+					TransportProtocol: next,
+					HopLimit:          64,
+					SrcAddr:           netip.AddrFrom16([16]byte{15: 1}),
+					DstAddr:           netip.AddrFrom16([16]byte{15: 2}),
+				})
+				header.TCP(data[offset:]).Encode(&header.TCPFields{
+					SrcPort: testSrcPort, DstPort: testDstPort, DataOffset: header.TCPMinimumSize,
+				})
+			}
+			sink := &fakeNetworkDispatcher{pkts: make([]*stack.PacketBuffer, 0, batch)}
+			var m processorManager
+			m.start(1, false, sink)
+			var packets [batch]*stack.PacketBuffer
+			for i := range packets {
+				packets[i] = stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(data)})
+				packets[i].NetworkProtocolNumber = tc.proto
+				defer packets[i].DecRef()
+			}
+			b.SetBytes(int64(len(data) * batch))
+			b.ReportAllocs()
+			for b.Loop() {
+				for _, pkt := range packets {
+					m.queuePacket(pkt, tc.ethernet)
+				}
+				m.wakeReady()
+				if len(sink.pkts) != batch {
+					b.Fatalf("delivered %d packets, want %d", len(sink.pkts), batch)
+				}
+				for i, pkt := range sink.pkts {
+					pkt.DecRef()
+					sink.pkts[i] = nil
+				}
+				sink.pkts = sink.pkts[:0]
 			}
 		})
 	}

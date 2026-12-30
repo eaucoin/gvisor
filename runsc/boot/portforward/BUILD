@@ -41,6 +41,7 @@ go_test(
         "portforward_fd_rw_test.go",
         "portforward_hostinet_test.go",
         "portforward_netstack_test.go",
+        "portforward_test.go",
     ],
     embed = [":portforward"],
     tags = [
@@ -59,5 +60,6 @@ go_test(
         "//pkg/usermem",
         "//pkg/waiter",
         "@org_golang_x_sync//errgroup:go_default_library",
+        "@org_golang_x_sys//unix:go_default_library",
     ],
 )

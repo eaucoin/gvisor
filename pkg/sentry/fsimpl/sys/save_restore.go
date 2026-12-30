@@ -18,7 +18,9 @@ import (
 	"path"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/sentry/devices/tpuproxy/vfio"
 	"gvisor.dev/gvisor/pkg/sentry/fsimpl/kernfs"
+	"gvisor.dev/gvisor/pkg/sentry/kernel"
 	"gvisor.dev/gvisor/pkg/sentry/kernel/auth"
 	"gvisor.dev/gvisor/pkg/sentry/vfs"
 )
@@ -64,14 +66,18 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	classSub := map[string]kernfs.Inode{
 		"power_supply": fs.newDir(ctx, creds, defaultSysDirMode, nil),
 	}
+	systemSub := map[string]kernfs.Inode{
+		"cpu":  cpuDir(ctx, fs, creds),
+		"node": fs.buildNUMATopology(ctx, creds, kernel.KernelFromContext(ctx).ApplicationCores()),
+	}
 	devicesSub := map[string]kernfs.Inode{
-		"system": fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-			"cpu": cpuDir(ctx, fs, creds),
-		}),
+		"system": fs.newDir(ctx, creds, defaultSysDirMode, systemSub),
 	}
 	busSub := make(map[string]kernfs.Inode)
 	kernelSub := kernelDir(ctx, fs, creds)
 	fs.addDMIDirs(ctx, creds, classSub, devicesSub)
+
+	dr := vfio.TPUDeviceRemappingFromContext(ctx)
 
 	sysDevicesPath := path.Join(fs.testSysfsPathPrefix, sysDevicesMainPath)
 	iommuGroupsPath := path.Join(fs.testSysfsPathPrefix, iommuGroupSysPath)
@@ -79,6 +85,7 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	if err != nil {
 		return err
 	}
+	applyTPUDeviceRemappingToPCIInfos(pciInfos, dr)
 
 	sysDevicesSub, err := fs.mirrorSysDevicesDir(ctx, creds, sysDevicesPath, pciInfos)
 	if err != nil {
@@ -100,11 +107,9 @@ func (fs *filesystem) CompleteRestore(ctx context.Context, opts vfs.CompleteRest
 	if err != nil {
 		return err
 	}
-	busSub["pci"] = fs.newDir(ctx, creds, defaultSysDirMode, map[string]kernfs.Inode{
-		"devices": fs.newDir(ctx, creds, defaultSysDirMode, pciDevicesSub),
-	})
+	busSub["pci"] = fs.newBusPCIDir(ctx, creds, pciDevicesSub, nil)
 
-	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos)
+	iommuGroups, err := fs.mirrorIOMMUGroups(ctx, creds, iommuGroupsPath, pciInfos, dr)
 	if err != nil {
 		return err
 	}

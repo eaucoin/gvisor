@@ -352,7 +352,7 @@ func TestSaveRestoreSocketSyncFailure(t *testing.T) {
 	k, l := newSaveRestoreKernel(t)
 	synced := stubSync(t, l, errors.New("the gofer is gone"))
 	l.serve(t, "ok\n", 0, false)
-	resume, err := SaveWithOpts(k, nil, &state.SaveOpts{Resume: true}, &controlapi.SaveRestoreExecOpts{Socket: hookSocket, Timeout: time.Minute, Sync: true})
+	resume, err := Save(k, nil, &state.SaveOpts{Resume: true}, &controlapi.SaveRestoreExecOpts{Socket: hookSocket, Timeout: time.Minute, Sync: true})
 	if got, want := l.request(t), "save leave-running syncs\n"; got != want {
 		t.Errorf("save request: got %q, want %q", got, want)
 	}
@@ -360,11 +360,11 @@ func TestSaveRestoreSocketSyncFailure(t *testing.T) {
 		t.Errorf("syncs: got %d, want 1", *synced)
 	}
 	if err == nil || !errors.Is(err, errSaveSyncFailed) || !strings.Contains(err.Error(), "the gofer is gone") {
-		t.Fatalf("SaveWithOpts() with a sync that fails = %v, want the sync's error", err)
+		t.Fatalf("Save() with a sync that fails = %v, want the sync's error", err)
 	}
 	// The sandbox runs on: the socket, asked the save, is told of its resume.
 	if resume == nil {
-		t.Fatalf("SaveWithOpts() with a sync that fails returned no resume, so the socket asked the save is never told the sandbox runs on")
+		t.Fatalf("Save() with a sync that fails returned no resume, so the socket asked the save is never told the sandbox runs on")
 	}
 	l.serve(t, "ok\n", 0, false)
 	if err := resume(); err != nil {

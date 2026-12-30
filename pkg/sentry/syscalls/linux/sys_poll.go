@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/marshal/primitive"
@@ -64,8 +65,8 @@ type pollState struct {
 
 // initReadiness gets the current ready mask for the file represented by the FD
 // stored in pfd.FD. If a channel is passed in, the waiter entry in "state" is
-// used to register with the file for event notifications, and a reference to
-// the file is stored in "state".
+// used to register with the file for event notifications. A successful
+// registration leaves a file reference in "state" for releaseState.
 func initReadiness(t *kernel.Task, pfd *linux.PollFD, state *pollState, ch chan struct{}) error {
 	if pfd.FD < 0 {
 		pfd.REvents = 0
@@ -78,14 +79,15 @@ func initReadiness(t *kernel.Task, pfd *linux.PollFD, state *pollState, ch chan 
 		return nil
 	}
 
-	if ch == nil {
-		defer file.DecRef(t)
-	} else {
-		state.file = file
+	fileCleanup := cleanup.Make(func() { file.DecRef(t) })
+	defer fileCleanup.Clean()
+	if ch != nil {
 		state.waiter.Init(waiter.ChannelNotifier(ch), waiter.EventMaskFromLinux(uint32(pfd.Events)))
 		if err := file.EventRegister(&state.waiter); err != nil {
 			return err
 		}
+		state.file = file
+		fileCleanup.Release()
 	}
 
 	r := file.Readiness(waiter.EventMaskFromLinux(uint32(pfd.Events)))
@@ -109,10 +111,20 @@ func releaseState(t *kernel.Task, state []pollState) {
 // pollBlock returns the remaining timeout, which is always 0 on a timeout; and 0 or
 // positive if interrupted by a signal.
 func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.Duration, uintptr, error) {
-	var ch chan struct{}
-	if timeout != 0 {
-		ch = make(chan struct{}, 1)
+	if timeout == 0 {
+		n := uintptr(0)
+		for i := range pfd {
+			if err := initReadiness(t, &pfd[i], nil, nil); err != nil {
+				return timeout, 0, err
+			}
+			if pfd[i].REvents != 0 {
+				n++
+			}
+		}
+		return timeout, n, nil
 	}
+
+	ch := make(chan struct{}, 1)
 
 	// Register for event notification in the files involved if we may
 	// block (timeout not zero). Once we find a file that has a non-zero
@@ -129,10 +141,6 @@ func pollBlock(t *kernel.Task, pfd []linux.PollFD, timeout time.Duration) (time.
 			n++
 			ch = nil
 		}
-	}
-
-	if timeout == 0 {
-		return timeout, n, nil
 	}
 
 	haveTimeout := timeout >= 0

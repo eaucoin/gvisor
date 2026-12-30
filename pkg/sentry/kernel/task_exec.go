@@ -291,22 +291,10 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 		oldTID = tracer.tg.pidns.tids[t]
 	}
 	t.promoteLocked()
-	// "POSIX timers are not preserved (timer_create(2))." - execve(2). Handle
-	// this first since POSIX timers are protected by the signal mutex, which
-	// we're about to change. Note that we have to stop and destroy timers
-	// without holding any mutexes to avoid circular lock ordering.
-	var its []*IntervalTimer
-	oldSignalHandlers := t.tg.signalHandlers
-	oldSignalHandlers.mu.Lock()
-	for _, it := range t.tg.timers {
-		its = append(its, it)
-	}
-	clear(t.tg.timers)
-	oldSignalHandlers.mu.Unlock()
+	// "POSIX timers are not preserved (timer_create(2))." - execve(2).
+	// ThreadGroup.timerMu precedes the TaskSet mutex in the lock order.
 	t.tg.pidns.owner.mu.Unlock()
-	for _, it := range its {
-		it.DestroyTimer()
-	}
+	t.tg.destroyIntervalTimers()
 	t.tg.pidns.owner.mu.Lock()
 	// "During an execve(2), the dispositions of handled signals are reset to
 	// the default; the dispositions of ignored signals are left unchanged. ...
@@ -323,6 +311,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	//	- "Disposition" only means sigaction::sa_handler/sa_sigaction; flags,
 	//		restorer (if present), and mask are always reset. (See Linux's
 	//		fs/exec.c:setup_new_exec => kernel/signal.c:flush_signal_handlers.)
+	oldSignalHandlers := t.tg.signalHandlers
 	oldSignalHandlers.mu.Lock() // to ensure ThreadGroup.signalLock()'s correctness
 	t.tg.setSignalHandlersLocked(oldSignalHandlers.copyForExecLocked())
 	t.endStopCond.L = &t.tg.signalHandlers.mu
@@ -346,9 +335,7 @@ func (r *runExecveAfterSiblingExitStop) execute(t *Task) taskRunState {
 	t.tg.oldRSeqCritical.Store(&OldRSeqCriticalRegion{})
 	t.tg.pidns.owner.mu.Unlock()
 
-	oldFDTable := t.fdTable
-	t.fdTable = t.fdTable.Fork(t, int32(t.fdTable.CurrentMaxFDs()))
-	oldFDTable.DecRef(t)
+	t.UnshareFdTable(int32(t.fdTable.CurrentMaxFDs()))
 
 	// Remove FDs with the CloseOnExec flag set.
 	t.fdTable.RemoveIf(t, func(_ *vfs.FileDescription, flags FDFlags) bool {
@@ -574,30 +561,30 @@ func execveSeccheckInfo(t *Task, argv, env []string, executable *vfs.FileDescrip
 						break
 					}
 
-					fdt := child.FDTable()
-					if fdt == nil {
-						continue
-					}
-
-					// Check if the sibling writes to t's stdin pipe via stdout (fd 1).
-					if pipeIn != nil && info.PipeInputProc == nil {
-						if childOut, _ := fdt.Get(1); childOut != nil {
-							pfd, ok := childOut.Impl().(*pipe.VFSPipeFD)
-							if ok && pfd.Pipe() == pipeIn {
-								info.PipeInputProc = pipeProcInfo(child, fields.Context)
+					var childIn, childOut *vfs.FileDescription
+					child.WithMuLocked(func(child *Task) {
+						if fdt := child.FDTable(); fdt != nil {
+							if pipeIn != nil && info.PipeInputProc == nil {
+								childOut, _ = fdt.Get(1)
 							}
-							childOut.DecRef(t)
+							if pipeOut != nil && info.PipeOutputProc == nil {
+								childIn, _ = fdt.Get(0)
+							}
 						}
+					})
+					// Check if the sibling writes to t's stdin pipe via stdout (fd 1).
+					if childOut != nil {
+						if pfd, ok := childOut.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeIn {
+							info.PipeInputProc = pipeProcInfo(child, fields.Context)
+						}
+						childOut.DecRef(t)
 					}
 					// Check if the sibling reads from t's stdout pipe via stdin (fd 0).
-					if pipeOut != nil && info.PipeOutputProc == nil {
-						if childIn, _ := fdt.Get(0); childIn != nil {
-							pfd, ok := childIn.Impl().(*pipe.VFSPipeFD)
-							if ok && pfd.Pipe() == pipeOut {
-								info.PipeOutputProc = pipeProcInfo(child, fields.Context)
-							}
-							childIn.DecRef(t)
+					if childIn != nil {
+						if pfd, ok := childIn.Impl().(*pipe.VFSPipeFD); ok && pfd.Pipe() == pipeOut {
+							info.PipeOutputProc = pipeProcInfo(child, fields.Context)
 						}
+						childIn.DecRef(t)
 					}
 				}
 			}

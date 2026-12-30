@@ -98,7 +98,7 @@ func (s *GvisorTaskServiceEndpoint) RegisterService(srvc GvisorTaskServiceExt) {
 // Register registers the gVisor task service with the given ttrpc server.
 func Register(server *ttrpc.Server, srvc GvisorTaskServiceExt) {
 	// Register the custom gVisor TaskService methods
-	server.RegisterService("gvisor.task.TaskService", &ttrpc.ServiceDesc{
+	server.RegisterService("gvisor.task.TTRPCTaskService", &ttrpc.ServiceDesc{
 		Methods: map[string]ttrpc.Method{
 			"Checkpoint": func(ctx context.Context, unmarshal func(any) error) (any, error) {
 				req := &pb.CheckpointRequest{}

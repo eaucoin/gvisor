@@ -16,7 +16,6 @@
 package tundev
 
 import (
-	"io"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -106,7 +105,13 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 				ctx.Warningf("Unsupported tun flags: %x", linuxFlags)
 			}
 		}
-		return 0, fd.device.SetIff(ctx, stack.Stack, req.Name(), flags)
+		req.IFName[len(req.IFName)-1] = 0
+		if err := fd.device.SetIff(ctx, stack.Stack, req.Name(), flags); err != nil {
+			return 0, err
+		}
+		req.SetName(fd.device.Name())
+		_, err = req.CopyOut(t, data)
+		return 0, err
 
 	case linux.TUNSETPERSIST:
 		v := args[2].Uint()
@@ -114,7 +119,7 @@ func (fd *tunFD) Ioctl(ctx context.Context, uio usermem.IO, sysno uintptr, args 
 
 	case linux.TUNGETIFF:
 		var req linux.IFReq
-		copy(req.IFName[:], fd.device.Name())
+		req.SetName(fd.device.Name())
 		hostarch.ByteOrder.PutUint16(req.Data[:], netstack.TUNFlagsToLinux(fd.device.Flags()))
 		_, err := req.CopyOut(t, data)
 		return 0, err
@@ -136,19 +141,7 @@ func (fd *tunFD) PRead(ctx context.Context, dst usermem.IOSequence, offset int64
 
 // Read implements vfs.FileDescriptionImpl.Read.
 func (fd *tunFD) Read(ctx context.Context, dst usermem.IOSequence, opts vfs.ReadOptions) (int64, error) {
-	data, err := fd.device.Read()
-	if err != nil {
-		return 0, err
-	}
-	defer data.Release()
-
-	size := data.Size()
-	n, err := io.CopyN(dst.Writer(ctx), data, dst.NumBytes())
-	if n > 0 && n < int64(size) {
-		// Not an error for partial copying. Packet truncated.
-		err = nil
-	}
-	return int64(n), err
+	return fd.device.Read(dst.Writer(ctx), dst.NumBytes())
 }
 
 // PWrite implements vfs.FileDescriptionImpl.PWrite.
@@ -161,16 +154,16 @@ func (fd *tunFD) Write(ctx context.Context, src usermem.IOSequence, opts vfs.Wri
 	if src.NumBytes() == 0 {
 		return 0, unix.EINVAL
 	}
-	mtu, err := fd.device.MTU()
+	maxSize, err := fd.device.MaxWriteSize()
 	if err != nil {
 		return 0, err
 	}
-	if int64(mtu) < src.NumBytes() {
+	if maxSize < src.NumBytes() {
 		return 0, unix.EMSGSIZE
 	}
-	data := buffer.NewView(int(src.NumBytes()))
-	defer data.Release()
-	if _, err := io.CopyN(data, src.Reader(ctx), src.NumBytes()); err != nil {
+	var data buffer.Buffer
+	if _, err := data.WriteFromReader(src.Reader(ctx), src.NumBytes()); err != nil {
+		data.Release()
 		return 0, err
 	}
 	return fd.device.Write(data)

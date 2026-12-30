@@ -28,6 +28,7 @@ go_library(
 go_test(
     name = "tests_test",
     size = "small",
+    timeout = "moderate",
     srcs = [
         "array_test.go",
         "bench_test.go",
@@ -39,6 +40,7 @@ go_test(
         "isomorphism_test.go",
         "load_test.go",
         "map_test.go",
+        "netip_test.go",
         "register_test.go",
         "string_test.go",
         "struct_test.go",

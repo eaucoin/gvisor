@@ -15,14 +15,18 @@
 #include <signal.h>
 #include <stddef.h>
 #include <sys/syscall.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstdint>
 #include <cstring>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "test/util/cleanup.h"
 #include "test/util/logging.h"
+#include "test/util/posix_error.h"
 #include "test/util/signal_util.h"
 #include "test/util/test_util.h"
 
@@ -35,8 +39,11 @@ namespace {
 static constexpr int kTestSignal1 = SIGUSR1;
 static constexpr int kTestSignal2 = SIGUSR2;
 
+// The size of the kernel sigset_t.
+static constexpr size_t kSigsetSize = _NSIG / 8;
+
 static int raw_sigprocmask(int how, const sigset_t* set, sigset_t* oldset) {
-  return syscall(SYS_rt_sigprocmask, how, set, oldset, _NSIG / 8);
+  return syscall(SYS_rt_sigprocmask, how, set, oldset, kSigsetSize);
 }
 
 // count of the number of signals received
@@ -266,6 +273,91 @@ TEST_F(SigProcMaskTest, AliasedSets) {
   // The current mask should block only kTestSignal2.
   ASSERT_THAT(raw_sigprocmask(0, nullptr, &mask), SyscallSucceeds());
   EXPECT_THAT(mask, EqualsSigset(mask2));
+}
+
+// rt_sigpending fails if sigsetsize is larger than the kernel sigset_t. It
+// checks the size before it uses the buffer.
+TEST(RtSigpendingTest, SizeTooLarge) {
+  uint64_t buf[2] = {};
+  EXPECT_THAT(syscall(SYS_rt_sigpending, buf, kSigsetSize + 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_rt_sigpending, nullptr, kSigsetSize + 1),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_rt_sigpending, buf, SIZE_MAX),
+              SyscallFailsWithErrno(EINVAL));
+  // sigsetsize is 64 bits wide. These sizes are too large, although their low
+  // 32 bits are 0 and kSigsetSize.
+  EXPECT_THAT(syscall(SYS_rt_sigpending, buf, size_t{1} << 32),
+              SyscallFailsWithErrno(EINVAL));
+  EXPECT_THAT(syscall(SYS_rt_sigpending, buf, (size_t{1} << 32) | kSigsetSize),
+              SyscallFailsWithErrno(EINVAL));
+}
+
+// rt_sigpending fails with EFAULT for a bad buffer, unless sigsetsize is 0.
+TEST(RtSigpendingTest, BadAddress) {
+  void* const bad = reinterpret_cast<void*>(-1);
+  EXPECT_THAT(syscall(SYS_rt_sigpending, bad, kSigsetSize),
+              SyscallFailsWithErrno(EFAULT));
+  EXPECT_THAT(syscall(SYS_rt_sigpending, bad, 0), SyscallSucceeds());
+  EXPECT_THAT(syscall(SYS_rt_sigpending, nullptr, 0), SyscallSucceeds());
+}
+
+// rt_sigpending writes only the first sigsetsize bytes of the pending set.
+TEST(RtSigpendingTest, SizeSmall) {
+  // kRtSignal is in the second-to-last byte of the pending set, which is the
+  // last byte that a sigsetsize of kSigsetSize - 1 gets.
+  constexpr int kRtSignal = 49;
+  ASSERT_GE(kRtSignal, SIGRTMIN);
+  ASSERT_LE(kRtSignal, SIGRTMAX);
+
+  // The drain below empties both signals before the old mask comes back, so
+  // these handlers matter only if the drain fails.
+  struct sigaction sa = {};
+  sa.sa_sigaction = SigHandler;
+  sigfillset(&sa.sa_mask);
+  sa.sa_flags = SA_SIGINFO;
+  const auto cleanup_sa1 =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kTestSignal1, sa));
+  const auto cleanup_sa2 =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSigaction(kRtSignal, sa));
+
+  // Block exactly kTestSignal1 and kRtSignal, whatever the inherited mask is.
+  sigset_t mask;
+  sigemptyset(&mask);
+  sigaddset(&mask, kTestSignal1);
+  sigaddset(&mask, kRtSignal);
+  const auto cleanup_mask =
+      ASSERT_NO_ERRNO_AND_VALUE(ScopedSignalMask(SIG_SETMASK, mask));
+  // This runs before the cleanups above. It takes both signals off the
+  // pending set, so that neither is still pending when the old mask and
+  // actions come back.
+  const Cleanup cleanup_pending([&mask] {
+    const struct timespec zero = {};
+    while (RetryEINTR(sigtimedwait)(&mask, nullptr, &zero) > 0) {
+    }
+  });
+
+  // Make kTestSignal1 and kRtSignal pending.
+  ASSERT_THAT(raise(kTestSignal1), SyscallSucceeds());
+  ASSERT_THAT(raise(kRtSignal), SyscallSucceeds());
+
+  sigset_t pending;
+  sigemptyset(&pending);
+  ASSERT_THAT(syscall(SYS_rt_sigpending, &pending, kSigsetSize),
+              SyscallSucceeds());
+  ASSERT_EQ(sigismember(&pending, kTestSignal1), 1);
+  ASSERT_EQ(sigismember(&pending, kRtSignal), 1);
+
+  for (size_t size :
+       {size_t{0}, size_t{1}, kSigsetSize / 2, kSigsetSize - 1, kSigsetSize}) {
+    unsigned char buf[kSigsetSize];
+    memset(buf, 0xff, sizeof(buf));
+    EXPECT_THAT(syscall(SYS_rt_sigpending, buf, size), SyscallSucceeds());
+    EXPECT_EQ(memcmp(buf, &pending, size), 0) << "size " << size;
+    for (size_t i = size; i < kSigsetSize; i++) {
+      EXPECT_EQ(buf[i], 0xff) << "size " << size << ", byte " << i;
+    }
+  }
 }
 
 }  // namespace

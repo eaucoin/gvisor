@@ -26,7 +26,6 @@ import (
 
 	"golang.org/x/sys/unix"
 	"gvisor.dev/gvisor/pkg/context"
-	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/memutil"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/contexttest"
@@ -131,7 +130,7 @@ func saveImageOpts(t *testing.T, ctx context.Context, k *Kernel, opts testSaveOp
 		if err != nil {
 			t.Fatalf("creating the pages file: %v", err)
 		}
-		pages = stateio.NewIOWriter(&fullDiskWriter{f: pagesFile, limit: opts.limit}, hostarch.PageSize, 1 /* maxRanges */, 1 /* maxParallel */)
+		pages = stateio.NewIOWriter(&fullDiskWriter{f: pagesFile, limit: opts.limit}, checkpointimage.PageSize, 1 /* maxRanges */, 1 /* maxParallel */)
 	}
 	if opts.writeRate != 0 {
 		pages = stateio.NewRateLimitedWriter(pages, opts.writeRate)
@@ -224,7 +223,7 @@ func pageImages(t *testing.T, img *checkpointimage.Image, fr memmap.FileRange) [
 	m := img.MemoryFileImage(0)
 	layers := img.Layers()
 	var ds []checkpointimage.Digest
-	for off := fr.Start; off < fr.End; off += hostarch.PageSize {
+	for off := fr.Start; off < fr.End; off += checkpointimage.PageSize {
 		e, ok := m.ExtentAt(off)
 		switch {
 		case !ok:
@@ -241,9 +240,9 @@ func pageImages(t *testing.T, img *checkpointimage.Image, fr memmap.FileRange) [
 // write writes b to page i of fr, and has src report it.
 func (s *testDirtySource) write(t *testing.T, fr memmap.FileRange, i uint64, b byte) {
 	t.Helper()
-	off := fr.Start + i*hostarch.PageSize
+	off := fr.Start + i*checkpointimage.PageSize
 	pwrite(t, s.mf, off, b)
-	s.writes = append(s.writes, memmap.FileRange{off, off + hostarch.PageSize})
+	s.writes = append(s.writes, memmap.FileRange{off, off + checkpointimage.PageSize})
 }
 
 // TestIncrementalSaveSummary checks the summary of where an incremental save
@@ -272,10 +271,10 @@ func TestIncrementalSaveSummary(t *testing.T) {
 		t.Fatalf("incremental save: %v", err)
 	}
 	want := summary.Pages{
-		WrittenBytes:         hostarch.PageSize,
-		BaseBytes:            fullPages - 3*hostarch.PageSize,
-		UnchangedByHashBytes: hostarch.PageSize,
-		ZeroBytes:            hostarch.PageSize,
+		WrittenBytes:         checkpointimage.PageSize,
+		BaseBytes:            fullPages - 3*checkpointimage.PageSize,
+		UnchangedByHashBytes: checkpointimage.PageSize,
+		ZeroBytes:            checkpointimage.PageSize,
 		Extents:              len(delta.MemoryFiles[0].GetExtents()),
 	}
 	if sum.Pages == nil || *sum.Pages != want || sum.Precopy != nil {
@@ -302,7 +301,7 @@ func TestIncrementalSave(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental save: %v", err)
 	}
-	if got, want := delta.Layers()[0].PagesSize, uint64(2*hostarch.PageSize); got != want {
+	if got, want := delta.Layers()[0].PagesSize, uint64(2*checkpointimage.PageSize); got != want {
 		t.Errorf("delta's pages: got %d bytes, want %d", got, want)
 	}
 	want := slices.Repeat([]checkpointimage.Digest{full.Digest}, 16)
@@ -432,7 +431,7 @@ func TestIncrementalSaveENOSPC(t *testing.T) {
 		write(i, 0xa0+byte(i))
 	}
 	// The disk is full after 3 of the 8 pages.
-	if _, _, err := saveImage(t, ctx, k, &full.Digest, 3*hostarch.PageSize); !errors.Is(err, unix.ENOSPC) {
+	if _, _, err := saveImage(t, ctx, k, &full.Digest, 3*checkpointimage.PageSize); !errors.Is(err, unix.ENOSPC) {
 		t.Fatalf("incremental save on a disk that fills: got %v, want ENOSPC", err)
 	}
 
@@ -442,12 +441,12 @@ func TestIncrementalSaveENOSPC(t *testing.T) {
 	if err != nil {
 		t.Fatalf("incremental save after the failed one: %v", err)
 	}
-	if got, want := delta.Layers()[0].PagesSize, uint64(9*hostarch.PageSize); got != want {
+	if got, want := delta.Layers()[0].PagesSize, uint64(9*checkpointimage.PageSize); got != want {
 		t.Errorf("delta's pages: got %d bytes, want %d (pages 0 to 7 and 12)", got, want)
 	}
 	mf := loadImage(t, ctx, delta, deltaDir, []string{fullDir})
 	for i, w := range want {
-		if got := pread(t, mf, fr.Start+uint64(i)*hostarch.PageSize); got != w {
+		if got := pread(t, mf, fr.Start+uint64(i)*checkpointimage.PageSize); got != w {
 			t.Errorf("restored page %d: got %#x, want %#x", i, got, w)
 		}
 	}

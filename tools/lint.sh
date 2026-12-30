@@ -22,6 +22,8 @@
 #   tools/lint.sh                        # run every check
 #   tools/lint.sh goimports clang-format  # run only the named checks
 #   tools/lint.sh --fix                  # rewrite files in place where a check can
+#   tools/lint.sh --bazel="bazel --foo" --bazel-options="--config=bar"
+#                                        # run Bazel as `bazel --foo <command> --config=bar`
 #
 # Environment:
 #   LINT_CACHE_DIR   where to cache downloaded linters
@@ -50,34 +52,20 @@ declare -ra OPTIONAL_CHECKS=(actions clang-tidy)
 declare -ra KNOWN_CHECKS=("${ALL_CHECKS[@]}" "${OPTIONAL_CHECKS[@]}")
 
 declare -r CODESPELL_VERSION="2.3.0"
-declare -r CPPLINT_VERSION="1.4.0"
 declare -r CLANG_FORMAT_VERSION="23.1.1"
-declare -r CLANG_TIDY_VERSION="22.1.8"
-# Keep in sync with images/default/Dockerfile.
-declare -r BUILDIFIER_VERSION="8.5.1"
 
-# The codespell and cpplint wheels are architecture-independent.
+# The codespell wheel is architecture-independent.
 declare -r CODESPELL_URL="https://files.pythonhosted.org/packages/0e/20/b6019add11e84f821184234cea0ad91442373489ef7ccfa3d73a71b908fa/codespell-${CODESPELL_VERSION}-py3-none-any.whl"
 declare -r CODESPELL_SHA256="a9c7cef2501c9cfede2110fd6d4e5e62296920efe9abfb84648df866e47f58d1"
-declare -r CPPLINT_URL="https://files.pythonhosted.org/packages/6a/52/4ec97b6e4f55549973ce668285228ff0bb1913f058265ff7549c65b3a97d/cpplint-${CPPLINT_VERSION}-py3-none-any.whl"
-declare -r CPPLINT_SHA256="5031cb9671cd5bb3dbb4d3243eebd0d42cdf76388ab49c0d276f8a2d116e9928"
 
 case "$(uname -m)" in
   x86_64|amd64)
-    declare -r BUILDIFIER_ARCH="amd64"
-    declare -r BUILDIFIER_SHA256="887377fc64d23a850f4d18a077b5db05b19913f4b99b270d193f3c7334b5a9a7"
     declare -r CLANG_FORMAT_URL="https://files.pythonhosted.org/packages/42/ef/3f8e215916e79ecd435b5bc20810443f80fce3fb8bbfe6d2783ceb775c1b/clang_format-${CLANG_FORMAT_VERSION}-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
     declare -r CLANG_FORMAT_SHA256="64900462c1203cee2fec364536c2dda708baf0619e15b52ceda926648cc82f56"
-    declare -r CLANG_TIDY_URL="https://files.pythonhosted.org/packages/82/19/0f2668f8f5e2452b096a2b898f2b6bcecbceb6dd0c7f75d1755ce1f18d8b/clang_tidy-${CLANG_TIDY_VERSION}-py2.py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl"
-    declare -r CLANG_TIDY_SHA256="1a3de07ba82d4403d8b692ae63a5520d4db5c606014c92c24bbcef9259057bf1"
     ;;
   aarch64|arm64)
-    declare -r BUILDIFIER_ARCH="arm64"
-    declare -r BUILDIFIER_SHA256="947bf6700d708026b2057b09bea09abbc3cafc15d9ecea35bb3885c4b09ccd04"
     declare -r CLANG_FORMAT_URL="https://files.pythonhosted.org/packages/0e/b6/1a162e427d912b88653a66e99a22414d798eb885b761ffddb74dbc13963f/clang_format-${CLANG_FORMAT_VERSION}-py2.py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
     declare -r CLANG_FORMAT_SHA256="09af54d2ef51680b34e36ed71b9f510bd399fb7b10b29a2a40843cd0e0344228"
-    declare -r CLANG_TIDY_URL="https://files.pythonhosted.org/packages/ac/b7/61ed8c319f2d9ddb9762a550a6fee434bdef7bdc46d5a4b50929f1c90ec0/clang_tidy-${CLANG_TIDY_VERSION}-py2.py3-none-manylinux_2_26_aarch64.manylinux_2_28_aarch64.whl"
-    declare -r CLANG_TIDY_SHA256="1eaddaa7415e8c5e39aeefbfd15174f1ab2a671c86f7ebb200eb523cf9465559"
     ;;
   *)
     echo "lint: unsupported architecture $(uname -m)" >&2
@@ -87,6 +75,29 @@ esac
 
 # FIX is set by --fix; checks that can rewrite files consult it.
 declare FIX=0
+
+# BAZEL is set by --bazel and BAZEL_OPTIONS by --bazel-options.
+declare -a BAZEL=(bazel)
+declare -a BAZEL_OPTIONS=()
+
+# run_bazel <command> [args...] runs a Bazel command with BAZEL_OPTIONS.
+run_bazel() {
+  "${BAZEL[@]}" "$1" "${BAZEL_OPTIONS[@]+"${BAZEL_OPTIONS[@]}"}" "${@:2}"
+}
+
+# bazel_binary <target> builds an executable target and prints its path.
+bazel_binary() {
+  local -r target="$1"
+  shift
+  # Like the Makefile's build_paths, so the binary is materialized locally.
+  run_bazel build --remote_download_outputs=toplevel "$@" "${target}" >&2
+  local execroot path
+  execroot="$(run_bazel info "$@" execution_root)"
+  # show_paths.bzl prints "<path relative to the execroot> <basename>".
+  path="$(run_bazel cquery "$@" --output=starlark \
+    --starlark:file=tools/show_paths.bzl "${target}")"
+  echo "${execroot}/${path%% *}"
+}
 
 # fetch <url> <sha256> <output> downloads a file and verifies its checksum,
 # leaving <output> in place only if the checksum matches.
@@ -112,35 +123,11 @@ fetch() {
   mv "${tmp}" "${out}"
 }
 
-install_buildifier() {
-  local -r bin="${CACHE_DIR}/buildifier-${BUILDIFIER_VERSION}"
-  if [[ ! -x "${bin}" ]]; then
-    fetch "https://github.com/bazelbuild/buildtools/releases/download/v${BUILDIFIER_VERSION}/buildifier-linux-${BUILDIFIER_ARCH}" \
-      "${BUILDIFIER_SHA256}" "${bin}"
-    chmod +x "${bin}"
-  fi
-  echo "${bin}"
-}
-
 install_codespell() {
   local -r dir="${CACHE_DIR}/codespell-${CODESPELL_VERSION}"
   if [[ ! -d "${dir}" ]]; then
     local -r wheel="${CACHE_DIR}/codespell.whl"
     fetch "${CODESPELL_URL}" "${CODESPELL_SHA256}" "${wheel}"
-    rm -rf "${dir}.tmp"
-    mkdir -p "${dir}.tmp"
-    unzip -q "${wheel}" -d "${dir}.tmp"
-    mv "${dir}.tmp" "${dir}"
-    rm -f "${wheel}"
-  fi
-  echo "${dir}"
-}
-
-install_cpplint() {
-  local -r dir="${CACHE_DIR}/cpplint-${CPPLINT_VERSION}"
-  if [[ ! -d "${dir}" ]]; then
-    local -r wheel="${CACHE_DIR}/cpplint.whl"
-    fetch "${CPPLINT_URL}" "${CPPLINT_SHA256}" "${wheel}"
     rm -rf "${dir}.tmp"
     mkdir -p "${dir}.tmp"
     unzip -q "${wheel}" -d "${dir}.tmp"
@@ -162,23 +149,6 @@ install_clang_format() {
     mv "${dir}/clang_format/data/bin/clang-format" "${bin}"
     chmod +x "${bin}"
     rm -rf "${dir}" "${wheel}"
-  fi
-  echo "${bin}"
-}
-
-install_clang_tidy() {
-  local -r dir="${CACHE_DIR}/clang-tidy-${CLANG_TIDY_VERSION}"
-  local -r bin="${dir}/clang_tidy/data/bin/clang-tidy"
-  if [[ ! -x "${bin}" ]]; then
-    local -r wheel="${CACHE_DIR}/clang-tidy.whl"
-    fetch "${CLANG_TIDY_URL}" "${CLANG_TIDY_SHA256}" "${wheel}"
-    rm -rf "${dir}.tmp"
-    mkdir -p "${dir}.tmp"
-    unzip -q "${wheel}" -d "${dir}.tmp"
-    chmod +x "${dir}.tmp/clang_tidy/data/bin/clang-tidy"
-    rm -rf "${dir}"
-    mv "${dir}.tmp" "${dir}"
-    rm -f "${wheel}"
   fi
   echo "${bin}"
 }
@@ -206,9 +176,9 @@ report() {
 # Formatting-only mode does not add or remove imports: generated packages may
 # not exist until Bazel builds them.
 check_goimports() {
-  local -ra goimports=(
-    bazel run --run_in_cwd @org_golang_x_tools//cmd/goimports -- -format-only
-  )
+  local binary
+  binary="$(bazel_binary @org_golang_x_tools//cmd/goimports)"
+  local -ra goimports=("${binary}" -format-only)
   # This golden output tests comment positions across merged import declarations.
   # goimports would merge the declarations and move their comments.
   local -r golden_outputs=':(exclude)tools/go_generics/tests/simple/output.go'
@@ -262,34 +232,41 @@ check_clang_format() {
   fi
 }
 
-check_clang_tidy() {
+check_clang_tidy() (
   if [[ ! -f "${REPO_DIR}/.clang-tidy" ]]; then
     echo "lint: .clang-tidy is missing from the repository root" >&2
     return 1
   fi
-  local -r database="${REPO_DIR}/compile_commands.json"
-  if [[ ! -f "${database}" ]]; then
-    if ! command -v bazel > /dev/null 2>&1; then
-      echo "lint: ${database} is missing and bazel is not on PATH" >&2
-      echo "lint: run tools/gen_compile_commands.py to create it" >&2
-      return 1
-    fi
-    python3 "${REPO_DIR}/tools/gen_compile_commands.py" >&2
+  if ! command -v "${BAZEL[0]}" > /dev/null 2>&1; then
+    echo "lint: ${BAZEL[0]} is not on PATH" >&2
+    return 1
   fi
-  local clang_tidy
-  clang_tidy="$(install_clang_tidy)"
+  local clang_tidy database_dir
+  # Resolve the host tool before Bazel materializes the target headers.
+  clang_tidy="$(bazel_binary @llvm//tools:clang-tidy --platforms=@platforms//host:host)"
+  # Editor databases may describe a different compiler or target.
+  database_dir="$(mktemp -d)" || return
+  local -r database="${database_dir}/compile_commands.json"
+  trap 'rm -f "$database"; rmdir "$database_dir"' EXIT
+  local -a database_options=(
+    "${BAZEL_OPTIONS[@]+"${BAZEL_OPTIONS[@]}"}"
+    --extra_toolchains=@llvm//toolchain:all
+  )
+  python3 "${REPO_DIR}/tools/gen_compile_commands.py" --bazel="${BAZEL[*]}" \
+    --bazel-options="${database_options[*]}" --output="${database}" >&2 || return
   python3 "${REPO_DIR}/tools/clang_tidy/clang_tidy.py" \
     --clang-tidy="${clang_tidy}" \
     --config-file="${REPO_DIR}/.clang-tidy" \
     --database="${database}" \
+    --workspace="${REPO_DIR}" \
     --jobs="$(nproc 2> /dev/null || echo 1)"
-}
+)
 
 # Native rule loads (native-sh-test, native-sh-binary, native-proto) are
 # excluded because rules_shell / proto_library.bzl loads are not used here.
 check_buildifier() {
   local buildifier
-  buildifier="$(install_buildifier)"
+  buildifier="$(bazel_binary @buildifier_prebuilt//:buildifier)"
   local -r warnings="-duplicated-name,-list-append,-native-py,-native-sh-binary,-native-sh-library,-native-sh-test,-native-proto"
   if [[ "${FIX}" -eq 1 ]]; then
     bazel_files | xargs -0 "${buildifier}" --mode=fix --lint=fix --warnings="${warnings}"
@@ -325,11 +302,11 @@ check_buildifier() {
 }
 
 check_actions() {
-  if ! command -v bazel > /dev/null 2>&1; then
-    echo "lint: bazel is not on PATH; the actions check runs //:github_actions_test" >&2
+  if ! command -v "${BAZEL[0]}" > /dev/null 2>&1; then
+    echo "lint: ${BAZEL[0]} is not on PATH; the actions check runs //:github_actions_test" >&2
     return 1
   fi
-  bazel test --enable_runfiles --test_output=errors //:github_actions_test
+  run_bazel test --enable_runfiles --test_output=errors //:github_actions_test
 }
 
 check_spelling() {
@@ -343,11 +320,11 @@ check_spelling() {
 }
 
 check_cpplint() {
-  local cpplint_dir
-  cpplint_dir="$(install_cpplint)"
+  local cpplint
+  cpplint="$(bazel_binary @cpplint//:cpplint)"
   local -r jobs="$(nproc 2>/dev/null || echo 1)"
   cc_files |
-    PYTHONPATH="${cpplint_dir}" xargs -0 -P "${jobs}" -n 32 python3 -W ignore::DeprecationWarning -m cpplint \
+    xargs -0 -P "${jobs}" -n 32 "${cpplint}" \
       --quiet --filter=-,+build/include_order,+build/c++11
 }
 
@@ -387,12 +364,20 @@ main() {
 
   local -a args=()
   local arg
-  for arg in "$@"; do
+  while [[ "$#" -gt 0 ]]; do
+    arg="$1"
+    shift
     case "${arg}" in
-      --fix) FIX=1 ;;
-      *)     args+=("${arg}") ;;
+      --fix)             FIX=1 ;;
+      --bazel=*)         read -r -a BAZEL <<< "${arg#--bazel=}" ;;
+      --bazel-options=*) read -r -a BAZEL_OPTIONS <<< "${arg#--bazel-options=}" ;;
+      *)                 args+=("${arg}") ;;
     esac
   done
+  if [[ "${#BAZEL[@]}" -eq 0 ]]; then
+    echo "lint: --bazel must not be empty" >&2
+    exit 1
+  fi
 
   local -a checks=("${args[@]+"${args[@]}"}")
   if [[ "${#checks[@]}" -eq 0 ]]; then

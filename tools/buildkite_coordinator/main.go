@@ -33,15 +33,18 @@ import (
 	"time"
 
 	compute "google.golang.org/api/compute/v1"
+	monitoring "google.golang.org/api/monitoring/v3"
 	yaml "gopkg.in/yaml.v3"
 	"gvisor.dev/gvisor/pkg/cleanup"
 )
 
 const (
+	publishMetricsInterval         = 10 * time.Second
 	clearCacheInterval             = 4 * time.Hour
 	buildkiteCleanupJobsInterval   = 3 * time.Second
 	buildkiteReplenishJobsInterval = 10 * time.Second
 	trustedAuthorsRefreshInterval  = 10 * time.Minute
+	deleteUntimedInstancesInterval = time.Minute
 
 	// trustedAuthorsRefreshTimeout bounds refreshing the trusted authors.
 	trustedAuthorsRefreshTimeout = time.Minute
@@ -52,7 +55,7 @@ const (
 
 	// reservedJobsPerBuild is how many reserved jobs, with job acquisition
 	// tokens, the pool keeps ready for each build on each queue.
-	reservedJobsPerBuild = 10
+	reservedJobsPerBuild = 32
 
 	// httpShutdownTimeout and stackShutdownTimeout bound draining requests and
 	// deregistering the stack at shutdown.
@@ -81,8 +84,9 @@ type server struct {
 	pool *JobPool
 
 	// The following fields are immutable.
-	cfg        config
-	computeSvc *compute.Service
+	cfg           config
+	computeSvc    *compute.Service
+	monitoringSvc *monitoring.Service
 }
 
 func newServer(ctx context.Context) *server {
@@ -110,6 +114,12 @@ func newServer(ctx context.Context) *server {
 	computeSvc, err := compute.NewService(ctx)
 	if err != nil {
 		log.Fatalf("Failed to create compute client: %v", err)
+	}
+
+	// Cloud Monitoring client
+	monitoringSvc, err := monitoring.NewService(ctx)
+	if err != nil {
+		log.Fatalf("Failed to create monitoring client: %v", err)
 	}
 
 	// GitHub client
@@ -157,6 +167,7 @@ func newServer(ctx context.Context) *server {
 	return &server{
 		cfg:                     cfg,
 		computeSvc:              computeSvc,
+		monitoringSvc:           monitoringSvc,
 		stack:                   stack,
 		tc:                      tc,
 		rc:                      rc,
@@ -198,7 +209,15 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 	// Try to pick a job for the agent
 	jobAssignment, pinAgent := s.pool.assignJob(s.computeSvc, agent)
 	if jobAssignment == nil {
-		// No job currently available for this agent
+		// No job currently available for this agent.
+
+		// Set an idle timeout so it doesn't sit there doing nothing when the build finishes.
+		if _, err := s.tc.RegisterTimeout(r.Context(), id, idleTimeout, ShortenTimeout, nil); err != nil {
+			log.Printf("Failed to register idle timeout for %v: %v", id, err)
+			http.Error(w, "Internal Server Error", http.StatusInternalServerError)
+			return
+		}
+
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -240,6 +259,7 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 	timeout = min(timeout, jobTimeout)
 
 	var unaccountCleanup *cleanup.Cleanup
+	var onEnd func(context.Context)
 	if !s.pool.trusted(jobAssignment.metadata) {
 		// Account for the job for this author.
 		author := jobAssignment.metadata.author
@@ -277,6 +297,14 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		})
 		defer c.Clean()
 		unaccountCleanup = &c
+		onEnd = func(ctx context.Context) {
+			unused := toMinutes(timeout) - toMinutes(time.Since(now))
+			if unused > 0 {
+				if err := s.rc.UnaccountForTime(ctx, author, now, time.Duration(unused)*time.Minute); err != nil {
+					log.Printf("Warning: failed to refund %d unused compute-minutes for author %v: %v", unused, author, err)
+				}
+			}
+		}
 	}
 
 	// Get a token for the agent to upload artifacts with.
@@ -298,22 +326,17 @@ func (s *server) handleAgentRequestJob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Before assigning the job: register a job timeout to kill the agent if it's
-	// not done.
-	err = s.tc.RegisterTimeout(r.Context(), id, timeout)
-	if err != nil {
+	// Register the timeout before handing out the job.
+	if _, err := s.tc.RegisterTimeout(r.Context(), id, timeout, ReplaceTimeout, onEnd); err != nil {
+		// Recording the expiry may have succeeded despite the error.
+		if _, ok := errors.AsType[*timeoutUpdateError](err); ok && unaccountCleanup != nil {
+			unaccountCleanup.Release()
+		}
 		log.Printf("Failed to register timeout for %v: %v", id, err)
 		http.Error(w, "Internal Server Error", http.StatusInternalServerError)
 		return
 	}
-
-	// Ideally, if any of the below steps fail, we would undo the per-author job
-	// accounting we did since the job didn't run successfully.
-	//
-	// Unfortunately, we can't because once the timeout is reset, the author gets
-	// access to another timeout worth of compute time regardless of the failure.
-	//
-	// So we account for a job even when the below steps fail. Oh well.
+	// The instance can now run for the accounted time even if the response fails.
 	if unaccountCleanup != nil {
 		unaccountCleanup.Release()
 	}
@@ -342,6 +365,21 @@ func (s *server) runClearCacheTicker() {
 		s.stack.ClearCache()
 	}
 }
+
+func (s *server) runPublishMetricsTicker(ctx context.Context) {
+	ticker := time.Tick(publishMetricsInterval)
+	for {
+		<-ticker
+		counts := s.pool.count()
+		ctx, cancel := context.WithTimeout(ctx, publishMetricsInterval)
+		err := publishReservedJobs(ctx, s.monitoringSvc, s.cfg.project, counts)
+		cancel()
+		if err != nil {
+			log.Printf("Failed to publish metrics: %v", err)
+		}
+	}
+}
+
 func (s *server) runBuildkiteCleanupJobsTicker(ctx context.Context) {
 	ticker := time.Tick(buildkiteCleanupJobsInterval)
 	for {
@@ -379,6 +417,19 @@ func (s *server) runTrustedAuthorsTicker(ctx context.Context) {
 		maps.Copy(trustedAuthors, s.cfg.trustedAuthors)
 		s.pool.setTrustedAuthors(trustedAuthors)
 		log.Printf("New trusted authors set: %v", slices.Collect(maps.Keys(trustedAuthors)))
+	}
+}
+
+func (s *server) runDeleteUntimedInstancesTicker(ctx context.Context) {
+	ticker := time.Tick(deleteUntimedInstancesInterval)
+	for {
+		<-ticker
+		ctx, cancel := context.WithTimeout(ctx, deleteUntimedInstancesInterval)
+		err := s.tc.DeleteUntimedInstances(ctx, s.cfg.project, s.cfg.agentServiceAccount)
+		cancel()
+		if err != nil {
+			log.Printf("Failed to delete instances without timeouts: %v", err)
+		}
 	}
 }
 
@@ -428,10 +479,12 @@ func main() {
 		ReadTimeout:       30 * time.Second,
 	}
 
+	go s.runPublishMetricsTicker(ctx)
 	go s.runClearCacheTicker()
 	go s.runBuildkiteCleanupJobsTicker(ctx)
 	go s.runBuildkiteReplenishJobsTicker(ctx)
 	go s.runTrustedAuthorsTicker(ctx)
+	go s.runDeleteUntimedInstancesTicker(ctx)
 
 	// When the coordinator VM shuts down, SIGTERM is sent
 	notifyContext, stop := signal.NotifyContext(ctx, syscall.SIGTERM, os.Interrupt)

@@ -60,25 +60,25 @@ func mknodat(t *kernel.Task, dirfd int32, addr hostarch.Addr, mode linux.FileMod
 	}
 	defer tpop.Release(t)
 
-	switch ft := mode.FileType(); ft {
-	case 0:
+	if mode.FileType() == 0 {
 		// "Zero file type is equivalent to type S_IFREG." - mknod(2)
 		mode |= linux.ModeRegular
-	case linux.ModeCharacterDevice, linux.ModeBlockDevice:
-		// Linux requires CAP_MKNOD in the init user namespace to create
-		// block or character device nodes, except for whiteouts (S_IFCHR
-		// with device number WHITEOUT_DEV). See fs/namei.c:vfs_mknod().
-		isWhiteout := ft == linux.ModeCharacterDevice && dev == linux.WHITEOUT_DEV
-		if !isWhiteout && !t.HasRootCapability(linux.CAP_MKNOD) {
-			return linuxerr.EPERM
-		}
 	}
 	major, minor := linux.DecodeDeviceID(dev)
-	return t.Kernel().VFS().MknodAt(t, t.Credentials(), &tpop.pop, &vfs.MknodOptions{
+	opts := vfs.MknodOptions{
 		Mode:     mode &^ linux.FileMode(t.FSContext().Umask()),
 		DevMajor: uint32(major),
 		DevMinor: minor,
-	})
+	}
+	// A task with a Landlock domain gets the capability check from the
+	// filesystem, after the Landlock check (see
+	// vfs.ResolvingPath.CheckLandlockMknod).
+	if t.LandlockDomain() == nil {
+		if err := vfs.CheckMknodCapability(t.Credentials(), &opts); err != nil {
+			return err
+		}
+	}
+	return t.Kernel().VFS().MknodAt(t, t.Credentials(), &tpop.pop, &opts)
 }
 
 // Open implements Linux syscall open(2).
@@ -120,8 +120,7 @@ func Openat2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 	//
 	// In gVisor, RESOLVE_CACHED is accepted but ignored.
 
-	// openat2(2), unlike openat(2), performs the following validation of the
-	// flags and mode:
+	// openat2(2) validates flags and mode more strictly than openat(2).
 	if resolveFlags&^(linux.RESOLVE_BENEATH|linux.RESOLVE_IN_ROOT|linux.RESOLVE_CACHED|linux.RESOLVE_NO_MAGICLINKS|linux.RESOLVE_NO_SYMLINKS|linux.RESOLVE_NO_XDEV) != 0 {
 		// reject unsupported resolution flags.
 		return 0, nil, linuxerr.EINVAL
@@ -136,7 +135,7 @@ func Openat2(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr
 		return 0, nil, linuxerr.EINVAL
 	}
 	if flags&(linux.O_DIRECTORY|linux.O_CREAT) == (linux.O_DIRECTORY | linux.O_CREAT) {
-		// reject O_DIRECTORY | O_CREAT.
+		// Reject this combination before RESOLVE_CACHED can return EAGAIN.
 		return 0, nil, linuxerr.EINVAL
 	}
 	if (flags&linux.O_PATH == linux.O_PATH) && (flags&^linux.ValidOPathFlags != 0) {
@@ -200,6 +199,10 @@ func Creat(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintptr, 
 }
 
 func openat(t *kernel.Task, dirfd int32, pathAddr hostarch.Addr, flags uint32, mode uint, resolveFlags uint64) (uintptr, *kernel.SyscallControl, error) {
+	// open(2) and openat(2) ignore O_CREAT when O_PATH is set.
+	if flags&(linux.O_DIRECTORY|linux.O_CREAT|linux.O_PATH) == linux.O_DIRECTORY|linux.O_CREAT {
+		return 0, nil, linuxerr.EINVAL
+	}
 	path, err := copyInPath(t, pathAddr)
 	if err != nil {
 		return 0, nil, err
@@ -922,6 +925,9 @@ func posixTestLock(t *kernel.Task, args arch.SyscallArguments, file *vfs.FileDes
 	}
 	uid := lock.UniqueID(t.FDTable())
 	if ofd {
+		if flock.PID != 0 {
+			return linuxerr.EINVAL
+		}
 		uid = lock.UniqueID(file)
 	}
 
@@ -929,7 +935,7 @@ func posixTestLock(t *kernel.Task, args arch.SyscallArguments, file *vfs.FileDes
 	if err != nil {
 		return err
 	}
-	if !ofd {
+	if newFlock.PID > 0 {
 		newFlock.PID = translatePID(t.PIDNamespace().Root(), t.PIDNamespace(), newFlock.PID)
 	}
 	if _, err = newFlock.CopyOut(t, flockAddr); err != nil {
@@ -1341,10 +1347,15 @@ func Ftruncate(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintp
 	}
 	defer file.DecRef(t)
 
+	if file.StatusFlags()&linux.O_PATH != 0 {
+		return 0, nil, linuxerr.EBADF
+	}
 	if !file.IsWritable() {
 		return 0, nil, linuxerr.EINVAL
 	}
 
+	// file.SetStat enforces the open-time Landlock truncate right after the
+	// EINVAL checks above and before RLIMIT_FSIZE (EFBIG).
 	err := file.SetStat(t, vfs.SetStatOptions{
 		Stat: linux.Statx{
 			Mask: linux.STATX_SIZE,

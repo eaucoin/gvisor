@@ -183,7 +183,7 @@ const capSysPtrace = "CAP_SYS_PTRACE"
 // config.
 var baseFDClasses = []string{
 	FDNullDev,
-	FDRegular, // debug and log files donated by the parent
+	FDRegular, // log files donated by the parent other than `FDErrorLog`
 	FDPipe,
 	FDSocket,
 	FDAnonPrefix + "eventfd",
@@ -200,7 +200,15 @@ type ExpectedOpts struct {
 
 	// Sandbox config options follow.
 
-	DirectFS             bool
+	DirectFS bool
+
+	// NoDirectFSMounts is true when DirectFS is enabled at the sandbox level
+	// but no mount uses directfs (for example, directfs is suppressed via
+	// annotations on every mount, or all mounts are EROFS). The sandbox still
+	// starts with directfs credentials, capabilities, and umask, but closes
+	// /proc/self/fd and holds no host directory FDs.
+	NoDirectFSMounts bool
+
 	NetworkMode          string
 	EnableRaw            bool
 	RequiresCapSysPtrace bool
@@ -252,7 +260,20 @@ func Expected(opts ExpectedOpts) *Posture {
 		Attrs:      expectedAttrs(opts, applyCaps, newUserNS),
 		Threads:    Threads{Uniform: true},
 		CoreTag:    expectedCoreTag(opts),
+
+		SealedBinary: expectedSealedBinary(),
 	}
+}
+
+func expectedSealedBinary() string {
+	observable, err := sealsObservable()
+	if err != nil {
+		panic(fmt.Sprintf("cannot tell if seals are observable: %v", err))
+	}
+	if observable {
+		return SealedBinaryReadOnly
+	}
+	return SealedBinaryNone
 }
 
 func expectedCoreTag(opts ExpectedOpts) string {
@@ -312,7 +333,7 @@ func expectedNamespaces(opts ExpectedOpts, newUserNS bool) Namespaces {
 		PID:    NSNew,
 		IPC:    NSNew,
 		UTS:    NSNew,
-		Cgroup: NSInherited, // We set IgnoreCgroups, so this doesn't change.
+		Cgroup: NSNew,
 		Time:   NSInherited,
 		User:   NSInherited,
 	}
@@ -334,7 +355,7 @@ func expectedFilesystem(opts ExpectedOpts) Filesystem {
 	entries := []string{"etc/", "etc/localtime", "proc/"}
 	entries = append(entries, opts.ExtraRootEntries...)
 
-	mounts := []string{"/ tmpfs ro"}
+	mounts := []string{"/ tmpfs ro,nosuid,nodev,noexec"}
 	mounts = append(mounts, opts.ExtraMounts...)
 
 	sort.Strings(entries)
@@ -358,7 +379,7 @@ func expectedFDs(opts ExpectedOpts) FDTable {
 		)
 	}
 	hasDirs := false
-	if opts.DirectFS {
+	if opts.DirectFS && !opts.NoDirectFSMounts {
 		// A directfs sandbox holds directory descriptors to open files
 		// without gofer roundtrip.
 		classes = append(classes, FDDirectory, FDSymlink)
@@ -393,9 +414,7 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 	if opts.GoDebug != "" {
 		env = append(env, "GODEBUG="+opts.GoDebug)
 	}
-	if opts.Cgroup {
-		env = append(env, EnvGOMAXPROCSFromCPUNum)
-	}
+	env = append(env, EnvGOMAXPROCSFromCPUNum)
 	if opts.Ref.TMPDIR != "" {
 		env = append(env, "TMPDIR="+opts.Ref.TMPDIR)
 	}
@@ -408,6 +427,13 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 	memlock := opts.MEMLOCK
 	if memlock == "" {
 		memlock = LimitUnlimited
+	}
+
+	// runsc confines the cgroup it creates; a sandbox it leaves in the
+	// reference process's cgroup inherits its device access.
+	deviceCgroup := DeviceCgroupSameAsRef
+	if opts.Cgroup {
+		deviceCgroup = DeviceCgroupConfined
 	}
 
 	uidMap, gidMap := MapSameAsRef, MapSameAsRef
@@ -430,6 +456,7 @@ func expectedAttrs(opts ExpectedOpts, applyCaps, newUserNS bool) Attrs {
 		UIDMap:             uidMap,
 		GIDMap:             gidMap,
 		ProcFileOwner:      OwnerSameAsProcess,
+		DeviceCgroup:       deviceCgroup,
 	}
 }
 

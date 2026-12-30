@@ -759,21 +759,27 @@ func RecvMMsg(t *kernel.Task, sysno uintptr, args arch.SyscallArguments) (uintpt
 	return uintptr(count), nil, nil
 }
 
-func getSCMRights(t *kernel.Task, rights transport.RightsControlMessage) control.SCMRights {
+// getSCMRights converts rights to control.SCMRights. The bool result is true if
+// some of the rights were lost in the conversion.
+func getSCMRights(t *kernel.Task, rights transport.RightsControlMessage) (control.SCMRights, bool) {
 	switch v := rights.(type) {
 	case control.SCMRights:
-		return v
+		return v, false
 	case *transport.SCMRights:
-		rf := control.RightsFiles(fdsToHostFiles(t, v.FDs))
-		return &rf
+		files, trunc := fdsToHostFiles(t, v.FDs)
+		rf := control.RightsFiles(files)
+		return &rf, trunc
 	default:
 		panic(fmt.Sprintf("rights of type %T must be *transport.SCMRights or implement SCMRights", rights))
 	}
 }
 
+// fdsToHostFiles takes ownership of fds and imports them as host files.
+//
 // If an error is encountered, only files created before the error will be
-// returned. This is what Linux does.
-func fdsToHostFiles(ctx context.Context, fds []int) []*vfs.FileDescription {
+// returned. This is what Linux does. The FDs after the one that failed are
+// closed, and the bool result is true.
+func fdsToHostFiles(ctx context.Context, fds []int) ([]*vfs.FileDescription, bool) {
 	files := make([]*vfs.FileDescription, 0, len(fds))
 	for _, fd := range fds {
 		// Get flags. We do it here because they may be modified
@@ -793,12 +799,21 @@ func fdsToHostFiles(ctx context.Context, fds []int) []*vfs.FileDescription {
 
 		if err := file.SetStatusFlags(ctx, auth.CredentialsFromContext(ctx), uint32(fileFlags&linux.O_NONBLOCK)); err != nil {
 			ctx.Warningf("Error setting flags on host FD file: %v", err)
+			file.DecRef(ctx)
 			break
 		}
 
 		files = append(files, file)
 	}
-	return files
+	if len(files) == len(fds) {
+		return files, false
+	}
+	// fds[len(files)] is the FD that failed. Depending on where host.NewFD
+	// failed, it may already be closed, so it isn't closed here.
+	for _, fd := range fds[len(files)+1:] {
+		unix.Close(fd)
+	}
+	return files, true
 }
 
 func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags int32, haveDeadline bool, deadline ktime.Time) (uintptr, error) {
@@ -806,6 +821,13 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	var msg MessageHeader64
 	if _, err := msg.CopyIn(t, msgPtr); err != nil {
 		return 0, err
+	}
+
+	// Linux ignores msg_controllen if msg_control is NULL (and reports
+	// msg_controllen as 0 on return).
+	origControlLen := msg.ControlLen
+	if msg.Control == 0 {
+		msg.ControlLen = 0
 	}
 
 	if msg.IovLen > linux.UIO_MAXIOV {
@@ -825,6 +847,13 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 		}
 		if err != nil {
 			return 0, linuxerr.ConvertIntr(err.ToError(), linuxerr.ERESTARTSYS)
+		}
+
+		if origControlLen != 0 && msg.ControlLen == 0 {
+			// Report msg_controllen = 0 to the caller.
+			if _, err := primitive.CopyUint64Out(t, msgPtr+controlLenOffset, 0); err != nil {
+				return 0, err
+			}
 		}
 
 		if int(msg.Flags) != mflags {
@@ -855,7 +884,11 @@ func recvSingleMsg(t *kernel.Task, s socket.Socket, msgPtr hostarch.Addr, flags 
 	}
 
 	if cms.Unix.Rights != nil {
-		cms.Unix.Rights = getSCMRights(t, cms.Unix.Rights)
+		var trunc bool
+		cms.Unix.Rights, trunc = getSCMRights(t, cms.Unix.Rights)
+		if trunc {
+			mflags |= linux.MSG_CTRUNC
+		}
 		controlData, mflags = control.PackRights(t, cms.Unix.Rights.(control.SCMRights), flags&linux.MSG_CMSG_CLOEXEC != 0, controlData, mflags)
 	}
 
@@ -1115,8 +1148,8 @@ func sendSingleMsg(t *kernel.Task, s socket.Socket, file *vfs.FileDescription, m
 	// Call the syscall implementation.
 	n, e := s.SendMsg(t, src, to, int(flags), haveDeadline, deadline, controlMessages)
 	err = HandleIOError(t, n != 0, e.ToError(), linuxerr.ERESTARTSYS, "sendmsg", file)
-	// Control messages should be released on error as well as for zero-length
-	// messages, which are discarded by the receiver.
+	// Release the rights that the socket did not take. A socket that takes
+	// the rights clears them in controlMessages.
 	if n == 0 || err != nil {
 		controlMessages.Release(t)
 	}

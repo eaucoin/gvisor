@@ -25,9 +25,11 @@ package iouringfs
 import (
 	"fmt"
 	"io"
+	"math"
 
 	"gvisor.dev/gvisor/pkg/abi/linux"
 	"gvisor.dev/gvisor/pkg/atomicbitops"
+	"gvisor.dev/gvisor/pkg/cleanup"
 	"gvisor.dev/gvisor/pkg/context"
 	"gvisor.dev/gvisor/pkg/errors/linuxerr"
 	"gvisor.dev/gvisor/pkg/hostarch"
@@ -135,6 +137,11 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 		return nil, linuxerr.ENOMEM
 	}
 
+	// On any error below, release the MemoryFile allocations; the success
+	// path transfers ownership to FileDescription.Release.
+	cu := cleanup.Make(func() { mf.DecRef(rbfr) })
+	defer cu.Clean()
+
 	// Allocate enough space to store the given number of submission queue entries.
 	sqEntriesSize := uint64(numSqEntries * uint32((*linux.IOUringSqe)(nil).SizeBytes()))
 	sqEntriesSize = uint64(hostarch.Addr(sqEntriesSize).MustRoundUp())
@@ -142,6 +149,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	if err != nil {
 		return nil, linuxerr.ENOMEM
 	}
+	cu.Add(func() { mf.DecRef(sqefr) })
 
 	iouringfd := &FileDescription{
 		mf: mf,
@@ -165,6 +173,12 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 	}); err != nil {
 		return nil, err
 	}
+
+	// Transfer cleanup ownership to the FileDescription: vfsfd.DecRef ->
+	// Release will DecRef both MemoryFile allocations and also release the
+	// mount/dentry refs and writer counter that Init took (O_RDWR mode).
+	cu.Release()
+	cu = cleanup.Make(func() { iouringfd.vfsfd.DecRef(ctx) })
 
 	params.SqEntries = numSqEntries
 	params.CqEntries = numCqEntries
@@ -215,6 +229,7 @@ func New(ctx context.Context, vfsObj *vfs.VirtualFilesystem, entries uint32, par
 		return nil, err
 	}
 
+	cu.Release()
 	return &iouringfd.vfsfd, nil
 }
 
@@ -475,24 +490,36 @@ func (fd *FileDescription) ProcessSubmission(t *kernel.Task, sqe *linux.IOUringS
 		// For the NOP operation, we don't do anything special.
 	case linux.IORING_OP_READV:
 		retValue, cqeErr = fd.handleReadv(t, sqe, flags)
-		if cqeErr == io.EOF {
-			// Don't raise EOF as errno, error translation will fail. Short
-			// reads aren't failures.
-			cqeErr = nil
-		}
 	default: // Unsupported operation
 		retValue = -int32(linuxerr.EINVAL.Errno())
 	}
 
-	if cqeErr != nil {
-		retValue = -int32(kernel.ExtractErrno(cqeErr, -1))
-	}
-
 	return &linux.IOUringCqe{
 		UserData: sqe.UserData,
-		Res:      retValue,
+		Res:      completionResult(retValue, cqeErr),
 		Flags:    cqeFlags,
 	}
+}
+
+// completionResult returns the CQE result for an operation that transferred n
+// bytes and returned err.
+func completionResult(n int32, err error) int32 {
+	if n > 0 || err == nil || err == io.EOF {
+		// Linux reports bytes already transferred rather than the error
+		// that ended the transfer (->read_iter(), io_fixup_rw_res()). EOF
+		// indicates a short read, not an errno.
+		return n
+	}
+	errno := kernel.ExtractErrno(err, -1)
+	switch errno {
+	case int(linuxerr.ERESTARTSYS.Errno()), int(linuxerr.ERESTARTNOINTR.Errno()),
+		int(linuxerr.ERESTARTNOHAND.Errno()), int(linuxerr.ERESTART_RESTARTBLOCK.Errno()):
+		// A request can't be restarted like a syscall, since requests
+		// submitted earlier may already be in progress. As in Linux's
+		// io_fixup_restart_res(), complete it with EINTR instead.
+		errno = int(linuxerr.EINTR.Errno())
+	}
+	return -int32(errno)
 }
 
 // handleReadv handles IORING_OP_READV.
@@ -503,10 +530,6 @@ func (fd *FileDescription) handleReadv(t *kernel.Task, sqe *linux.IOUringSqe, fl
 	}
 	// Currently we don't support any flags for the SQEs.
 	if sqe.Flags != 0 {
-		return 0, linuxerr.EINVAL
-	}
-	// If the file is not seekable then offset must be zero. And currently, we don't support them.
-	if sqe.OffOrAddrOrCmdOp != 0 {
 		return 0, linuxerr.EINVAL
 	}
 	// ioprio should not be set for the READV operation.
@@ -523,12 +546,17 @@ func (fd *FileDescription) handleReadv(t *kernel.Task, sqe *linux.IOUringSqe, fl
 		return 0, linuxerr.EBADF
 	}
 	defer file.DecRef(t)
-	n, err := file.PRead(t, dst, 0, vfs.ReadOptions{})
-	if err != nil {
-		return 0, err
+	offset := int64(sqe.OffOrAddrOrCmdOp)
+	if offset < -1 || offset > math.MaxInt64-dst.NumBytes() {
+		return 0, linuxerr.EINVAL
 	}
-
-	return int32(n), nil
+	var n int64
+	if offset == -1 {
+		n, err = file.Read(t, dst, vfs.ReadOptions{})
+	} else {
+		n, err = file.PRead(t, dst, offset, vfs.ReadOptions{})
+	}
+	return int32(n), err
 }
 
 // updateCq updates a completion queue by adding a given completion queue entry.

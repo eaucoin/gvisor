@@ -140,7 +140,7 @@ func (k *Kernel) memoryManagersPaused() []*mm.MemoryManager {
 	for t := range k.tasks.Root.tids {
 		// We can skip locking Task.mu here since the kernel is paused.
 		add(t.image.MemoryManager)
-		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok {
+		if r, ok := t.runState.(*runExecveAfterSiblingExitStop); ok && r.image != nil {
 			add(r.image.MemoryManager)
 		}
 	}

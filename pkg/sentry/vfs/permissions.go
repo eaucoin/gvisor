@@ -119,6 +119,21 @@ func CheckMountAccess(rp *ResolvingPath, ats AccessTypes, mode linux.FileMode) e
 	return nil
 }
 
+// CheckMountCapability returns EPERM if creds or the caller's credentials in
+// ctx lack CAP_SYS_ADMIN in owner. Both credential sets are checked because
+// fsconfig(FSCONFIG_CMD_CREATE) passes credentials captured at fsopen(2) as
+// creds, while Linux also checks the caller at CREATE time
+// (fs/fsopen.c:vfs_cmd_create()).
+func CheckMountCapability(ctx context.Context, creds *auth.Credentials, owner *auth.UserNamespace) error {
+	if !creds.HasCapabilityIn(linux.CAP_SYS_ADMIN, owner) {
+		return linuxerr.EPERM
+	}
+	if callerCreds := auth.CredentialsOrNilFromContext(ctx); callerCreds != nil && callerCreds != creds && !callerCreds.HasCapabilityIn(linux.CAP_SYS_ADMIN, owner) {
+		return linuxerr.EPERM
+	}
+	return nil
+}
+
 // MayLink determines whether creating a hard link to a file with the given
 // mode, kuid, and kgid is permitted.
 //
@@ -189,6 +204,59 @@ func AccessTypesForOpenFlags(opts *OpenOptions) AccessTypes {
 	}
 }
 
+// CheckOpenFileType returns the error that opening a file of type ftype with
+// opts reports because of the file's type, or nil if its type allows the open:
+//
+//   - ELOOP for a symlink, which is opened rather than followed only with
+//     O_NOFOLLOW. (O_PATH opens do not reach FilesystemImpls.)
+//
+//   - EISDIR for a directory opened with O_CREAT, or with an access mode or
+//     O_TRUNC that needs write access.
+func CheckOpenFileType(ftype linux.FileMode, opts *OpenOptions) error {
+	switch ftype.FileType() {
+	case linux.ModeSymlink:
+		return linuxerr.ELOOP
+	case linux.ModeDirectory:
+		if opts.Flags&linux.O_CREAT != 0 || AccessTypesForOpenFlags(opts).MayWrite() {
+			return linuxerr.EISDIR
+		}
+	}
+	return nil
+}
+
+// CheckMknodCapability returns EPERM if creds may not create a file with opts
+// for lack of capabilities, and nil otherwise. Creating a character or block
+// device needs CAP_MKNOD in the root user namespace, except for a character
+// device with device number 0:0, an overlay whiteout. This matches Linux's
+// fs/namei.c:vfs_mknod().
+func CheckMknodCapability(creds *auth.Credentials, opts *MknodOptions) error {
+	switch ft := opts.Mode.FileType(); ft {
+	case linux.ModeCharacterDevice, linux.ModeBlockDevice:
+		isWhiteout := ft == linux.ModeCharacterDevice && opts.DevMajor == 0 && opts.DevMinor == 0
+		if !isWhiteout && !creds.HasRootCapability(linux.CAP_MKNOD) {
+			return linuxerr.EPERM
+		}
+	}
+	return nil
+}
+
+// CheckRenameFlags returns EINVAL if flags is not a valid combination of
+// renameat2(2) flags, and nil otherwise. flags is invalid if it contains a
+// bit other than RENAME_NOREPLACE, RENAME_EXCHANGE and RENAME_WHITEOUT, or if
+// it contains RENAME_EXCHANGE together with RENAME_NOREPLACE or
+// RENAME_WHITEOUT. For example, RENAME_EXCHANGE|RENAME_WHITEOUT is invalid,
+// but RENAME_WHITEOUT alone is valid, even on a filesystem that does not
+// support it. This matches Linux's fs/namei.c:do_renameat2().
+func CheckRenameFlags(flags uint32) error {
+	if flags&^(linux.RENAME_NOREPLACE|linux.RENAME_EXCHANGE|linux.RENAME_WHITEOUT) != 0 {
+		return linuxerr.EINVAL
+	}
+	if flags&linux.RENAME_EXCHANGE != 0 && flags&(linux.RENAME_NOREPLACE|linux.RENAME_WHITEOUT) != 0 {
+		return linuxerr.EINVAL
+	}
+	return nil
+}
+
 // MayReadFileWithOpenFlags returns true if a file with the given open flags
 // should be readable.
 func MayReadFileWithOpenFlags(flags uint32) bool {
@@ -222,19 +290,20 @@ func ShouldClearSGID(creds *auth.Credentials, mode linux.FileMode, kuid auth.KUI
 }
 
 // CheckSetStat checks that creds has permission to change the metadata of a
-// file with the given permissions, UID, and GID as specified by stat, subject
-// to the rules of Linux's fs/attr.c:setattr_prepare(). Might mutate `opts`.
+// file with the given permissions, UID, and GID as specified by opts, and
+// enforces RLIMIT_FSIZE if STATX_SIZE is set. Might mutate `opts`.
 func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
-	stat := &opts.Stat
-	if stat.Mask&linux.STATX_SIZE != 0 {
-		limit, err := CheckLimit(ctx, 0, int64(stat.Size))
-		if err != nil {
-			return err
-		}
-		if limit < int64(stat.Size) {
-			return linuxerr.ErrExceedsFileSizeLimit
-		}
+	if err := CheckSetStatPermissions(creds, opts, mode, acl, kuid, kgid); err != nil {
+		return err
 	}
+	return CheckSetStatSizeLimit(ctx, opts)
+}
+
+// CheckSetStatPermissions checks that creds has permission to change the
+// metadata of a file with the given permissions, UID, and GID as specified by
+// opts, without checking RLIMIT_FSIZE. Might mutate `opts`.
+func CheckSetStatPermissions(creds *auth.Credentials, opts *SetStatOptions, mode linux.FileMode, acl *PosixACL, kuid auth.KUID, kgid auth.KGID) error {
+	stat := &opts.Stat
 	if stat.Mask&linux.STATX_MODE != 0 {
 		if !CanActAsOwner(creds, kuid) {
 			return linuxerr.EPERM
@@ -271,6 +340,23 @@ func CheckSetStat(ctx context.Context, creds *auth.Credentials, opts *SetStatOpt
 				return err
 			}
 		}
+	}
+	return nil
+}
+
+// CheckSetStatSizeLimit enforces RLIMIT_FSIZE if opts.Stat.Mask contains
+// STATX_SIZE.
+func CheckSetStatSizeLimit(ctx context.Context, opts *SetStatOptions) error {
+	stat := &opts.Stat
+	if stat.Mask&linux.STATX_SIZE == 0 {
+		return nil
+	}
+	limit, err := CheckLimit(ctx, 0, int64(stat.Size))
+	if err != nil {
+		return err
+	}
+	if limit < int64(stat.Size) {
+		return linuxerr.ErrExceedsFileSizeLimit
 	}
 	return nil
 }

@@ -55,7 +55,7 @@ go_test(
         "summary_test.go",
     ],
     data = glob(["testdata/**"]),
-    library = ":image",
+    embed = [":image"],
     deps = [
         "//pkg/sentry/pgalloc:pgalloc_metadata_go_proto",
         "//pkg/sentry/state/checkpointfiles",

@@ -21,7 +21,9 @@ import (
 	"io"
 	"math"
 	"math/rand"
+	"net/netip"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 
@@ -37,7 +39,6 @@ import (
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv4"
 	"gvisor.dev/gvisor/pkg/tcpip/network/ipv6"
 	"gvisor.dev/gvisor/pkg/tcpip/stack"
-	"gvisor.dev/gvisor/pkg/tcpip/testutil"
 	"gvisor.dev/gvisor/pkg/tcpip/transport"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/icmp"
 	"gvisor.dev/gvisor/pkg/tcpip/transport/testing/context"
@@ -342,6 +343,63 @@ func TestV4ReadOnV4(t *testing.T) {
 	close(start)
 	wg.Wait()
 	c.ReadFromEndpointExpectSuccess(payload, context.UnicastV4)
+}
+
+type peekWriter func([]byte) (int, error)
+
+func (w peekWriter) Write(p []byte) (int, error) {
+	return w(p)
+}
+
+func TestPeekAcrossDequeue(t *testing.T) {
+	c := context.New(t, []stack.TransportProtocolFactory{udp.NewProtocol})
+	defer c.Cleanup()
+	c.CreateEndpointForFlow(context.UnicastV4, udp.ProtocolNumber)
+	if err := c.EP.Bind(tcpip.FullAddress{Port: context.StackPort}); err != nil {
+		t.Fatalf("Bind: %s", err)
+	}
+
+	payload := []byte("abcdef")
+	packet := context.BuildUDPPacket(payload, context.UnicastV4, context.Incoming, testTOS, testTTL, false)
+	const tag = 0x1234
+	options := header.IPv4OptionsSerializer{&header.IPv4SerializableExperimentOption{Tag: tag}}
+	packet = slices.Insert(packet, header.IPv4MinimumSize, make([]byte, options.Length())...)
+	ip := header.IPv4(packet)
+	ip.SetHeaderLength(header.IPv4MinimumSize + options.Serialize(packet[header.IPv4MinimumSize:]))
+	ip.SetTotalLength(uint16(len(packet)))
+	ip.SetChecksum(0)
+	ip.SetChecksum(^ip.CalculateChecksum())
+
+	split := len(packet) - 3
+	buf := buffer.MakeWithData(packet[:split])
+	tail := buffer.MakeWithData(packet[split:])
+	buf.Merge(&tail)
+	pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buf})
+	defer pkt.DecRef()
+	c.LinkEP.InjectInbound(ipv4.ProtocolNumber, pkt)
+
+	// Dequeue while the first reader is still copying the first fragment.
+	var peeked, consumed bytes.Buffer
+	w := peekWriter(func(p []byte) (int, error) {
+		if peeked.Len() == 0 {
+			if len(p) >= len(payload) {
+				t.Fatal("expected a fragmented payload")
+			}
+			res, err := c.EP.Read(&consumed, tcpip.ReadOptions{NeedReceivedExperimentOption: true})
+			if err != nil || res.ReceivedExperimentOption != tag {
+				t.Fatalf("Read: got (%#x, %v), want (%#x, nil)", res.ReceivedExperimentOption, err, tag)
+			}
+		}
+		return peeked.Write(p)
+	})
+	res, err := c.EP.Read(w, tcpip.ReadOptions{Peek: true, NeedReceivedExperimentOption: true})
+	if err != nil || res.ReceivedExperimentOption != tag {
+		t.Fatalf("Peek: got (%#x, %v), want (%#x, nil)", res.ReceivedExperimentOption, err, tag)
+	}
+	if !bytes.Equal(peeked.Bytes(), payload) || !bytes.Equal(consumed.Bytes(), payload) {
+		t.Errorf("peeked %q, consumed %q, want both %q", peeked.Bytes(), consumed.Bytes(), payload)
+	}
+	c.ReadFromEndpointExpectNoPacket()
 }
 
 // TestV4ReadOnV4WithTrailingPadding tests that IP payload padding is trimmed
@@ -2024,43 +2082,33 @@ func TestShutdownWrite(t *testing.T) {
 func TestOutgoingSubnetBroadcast(t *testing.T) {
 	const nicID1 = 1
 
-	ipv4Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 24,
-	}
-	ipv4Subnet := ipv4Addr.Subnet()
-	ipv4SubnetBcast := ipv4Subnet.Broadcast()
-	ipv4Gateway := testutil.MustParse4("192.168.1.1")
-	ipv4AddrPrefix31 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 31,
-	}
-	ipv4Subnet31 := ipv4AddrPrefix31.Subnet()
-	ipv4Subnet31Bcast := ipv4Subnet31.Broadcast()
-	ipv4AddrPrefix32 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 32,
-	}
-	ipv4Subnet32 := ipv4AddrPrefix32.Subnet()
-	ipv4Subnet32Bcast := ipv4Subnet32.Broadcast()
-	ipv6Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x20\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")),
-		PrefixLen: 64,
-	}
-	ipv6Subnet := ipv6Addr.Subnet()
-	ipv6SubnetBcast := ipv6Subnet.Broadcast()
-	remNetAddr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x64\x0a\x7b\x18")),
-		PrefixLen: 24,
-	}
-	remNetSubnet := remNetAddr.Subnet()
-	remNetSubnetBcast := remNetSubnet.Broadcast()
+	ipv4Addr := netip.MustParsePrefix("192.168.1.58/24")
+
+	ipv4Subnet := ipv4Addr.Masked()
+	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
+	ipv4Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
+	ipv4AddrPrefix31 := netip.MustParsePrefix("192.168.1.58/31")
+
+	ipv4Subnet31 := ipv4AddrPrefix31.Masked()
+	ipv4Subnet31Bcast := header.IPv4SubnetBroadcast(ipv4Subnet31)
+	ipv4AddrPrefix32 := netip.MustParsePrefix("192.168.1.58/32")
+
+	ipv4Subnet32 := ipv4AddrPrefix32.Masked()
+	ipv4Subnet32Bcast := header.IPv4SubnetBroadcast(ipv4Subnet32)
+	ipv6Addr := netip.MustParsePrefix("200a::1/64")
+
+	ipv6Subnet := ipv6Addr.Masked()
+	ipv6SubnetBcast := netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
+	remNetAddr := netip.MustParsePrefix("100.10.123.24/24")
+
+	remNetSubnet := remNetAddr.Masked()
+	remNetSubnetBcast := header.IPv4SubnetBroadcast(remNetSubnet)
 
 	tests := []struct {
 		name                 string
 		nicAddr              tcpip.ProtocolAddress
 		routes               []tcpip.Route
-		remoteAddr           tcpip.Address
+		remoteAddr           netip.Addr
 		requiresBroadcastOpt bool
 	}{
 		{
@@ -2164,7 +2212,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 			s.SetRouteTable(test.routes)
 
 			var netProto tcpip.NetworkProtocolNumber
-			switch l := test.remoteAddr.Len(); l {
+			switch l := test.remoteAddr.BitLen() / 8; l {
 			case header.IPv4AddressSize:
 				netProto = header.IPv4ProtocolNumber
 			case header.IPv6AddressSize:

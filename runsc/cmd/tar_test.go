@@ -15,11 +15,13 @@
 package cmd
 
 import (
+	"archive/tar"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/google/subcommands"
@@ -181,5 +183,13 @@ func TestRootfsUpperExecute(t *testing.T) {
 	}
 	if info.Size() == 0 {
 		t.Errorf("upper tar file %q is empty, want non-empty tar stream", outPath)
+	}
+
+	stdout, stderr, err := runRunscSplit(append(conf.ToFlags(), "tar", "rootfs-upper", id)...)
+	if err != nil {
+		t.Fatalf("runsc tar rootfs-upper failed: %v\n%s", err, stderr)
+	}
+	if _, err := tar.NewReader(strings.NewReader(stdout)).Next(); err != nil {
+		t.Errorf("reading first tar header from stdout: %v", err)
 	}
 }

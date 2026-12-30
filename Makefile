@@ -25,7 +25,6 @@ EMPTY :=
 SPACE := $(EMPTY) $(EMPTY)
 SHELL = /bin/bash
 REPO_DIR := $(shell dirname $(realpath $(firstword $(MAKEFILE_LIST))))
-COMMA := ,
 
 ## usage: make <target>
 ##         or
@@ -77,10 +76,6 @@ query: ## Runs a bazel query. E.g. make query TARGETS=//test/...
 	@$(call query,$(OPTIONS) $(TARGETS))
 .PHONY: query
 
-mod: ## Runs a bazel mod command. E.g. make mod TARGETS="deps --output json"
-	@$(call mod,$(OPTIONS) $(TARGETS))
-.PHONY: mod
-
 sudo: ## Runs the given $(TARGETS) as per run, but using "sudo -E". E.g. make sudo TARGETS=test/root:root_test ARGS=-test.v
 	@$(call sudo,$(TARGETS),$(ARGS))
 .PHONY: sudo
@@ -94,7 +89,7 @@ include tools/images.mk
 # addition to the $(BRANCH_NAME) and $(BUILD_ROOTS) variables.
 ifneq (,$(wildcard tools/google.mk))
 include tools/google.mk
-else
+else ifneq (,$(bazel_wrapper_goals))
 include tools/bazel.mk
 endif
 
@@ -217,8 +212,11 @@ gazelle-fix: ## Rewrites the BUILD files of the packages in tools/gazelle.bzl to
 	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //:gazelle_fix)
 .PHONY: gazelle-fix
 
-license-check: ## Checks that tools/licensecheck/dependencies.yaml has an entry for every dependency.
-	@$(call run,//tools/licensecheck/main:licensecheck,--mode=verify)
+license-check: ARGS = --mode=verify
+license-check: ## Checks the license catalog; use ARGS=--mode=fetch to update it.
+	@$(call wrapper,$(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //tools/licensecheck/main:licensecheck \
+	  -- $(ARGS) \
+	  -- $(BAZEL) mod $(BASE_OPTIONS) $(BAZEL_OPTIONS))
 .PHONY: license-check
 
 ##
@@ -241,7 +239,7 @@ runsc: ## Builds the runsc binary.
 .PHONY: runsc
 
 runsc-plugin-stack:
-	@$(call build,-c opt $(PLUGIN_STACK_FLAGS) //runsc:runsc-plugin-stack)
+	@$(call build,//runsc:runsc-plugin-stack-build)
 .PHONY: runsc-plugin-stack
 
 debian: ## Builds the debian packages.
@@ -261,15 +259,11 @@ nogo-tests:
 	@$(call test,--test_tag_filters=nogo --build_tests_only //...)
 .PHONY: nogo-tests
 
-# For unit tests, we take everything in the root, pkg/... and tools/..., and
-# pull in all directories in runsc except runsc/container.
-#
-# FIXME(gvisor.dev/issue/10045): Need to fix broken tests.
-unit-tests: ## Local package unit tests in pkg/..., tools/.., etc.
-	@$(call test,--test_tag_filters=-nogo$(COMMA)-requires-kvm --build_tag_filters=-network_plugins --test_env=CGROUPV2=$(CGROUPV2) -- //:all pkg/... tools/... runsc/... vdso/... sandboxexec/... examples/... test/trace/...)
+unit-tests: ## Run the package unit tests.
+	@$(call test,--config=unit-tests --test_env=CGROUPV2=$(CGROUPV2))
 .PHONY: unit-tests
 
-# See unit-tests: this includes runsc/container.
+# Include the runsc/container tests that require KVM.
 container-tests: ## Run all tests in runsc/container/...
 	@$(call test,--test_tag_filters=-nogo --test_env=CGROUPV2=$(CGROUPV2) runsc/container/...)
 .PHONY: container-tests
@@ -301,8 +295,7 @@ HOST_KERNEL ?= $(shell uname -r)
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared OPTIONS=--nocache_test_results
 # To run multiple specific syscall tests:
 #   make syscall-tests TARGETS="//test/syscalls:signalfd_test_runsc_systrap_shared //test/syscalls:link_test_runsc_systrap_shared"
-# To run a single syscall test with the lockdep lock-order checker (use
-# BAZEL_OPTIONS, not OPTIONS, so the runtime under test is rebuilt):
+# To run a single syscall test with the lockdep lock-order checker:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=lockdep OPTIONS=--nocache_test_results
 # To run a single syscall test with the Go race detector in runsc and the Sentry:
 #   make syscall-tests TARGETS=//test/syscalls:signalfd_test_runsc_systrap_shared BAZEL_OPTIONS=--config=race OPTIONS=--nocache_test_results
@@ -316,8 +309,17 @@ HOST_KERNEL ?= $(shell uname -r)
 # (sudo make syscall-tests strips privileges, so use the sudo rule; ARGS are
 # gtest flags):
 #   make sudo TARGETS=//test/syscalls/linux:chown_test ARGS='--gtest_filter=*Root*'
+# The runner finds the matching runsc and Sentry in its Bazel runfiles.
+# Stage a runtime when the caller selects other binaries or an install path.
+ifneq (,$(strip $(STAGED_BINARIES) $(EXTRA_SIDECAR_TARGETS) $(filter-out //runsc,$(RUNSC_TARGET)) \
+                $(filter-out file,$(origin RUNTIME_BIN) $(origin RUNTIME_DIR))))
 syscall-tests: $(RUNTIME_BIN)
-	@$(call test,$(OPTIONS) --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
+syscall-tests: syscall_runtime_flags = --test_env=RUNTIME=$(RUNTIME_BIN) --test_env=GVISOR_SIDECAR_BINARIES_DIR=$(RUNTIME_DIR)/gvisor-bin
+endif
+# Syscall tests run test binaries built with KCFI. Build only the test targets,
+# so that Bazel does not also build each test binary without KCFI.
+syscall-tests:
+	@$(call test,$(OPTIONS) $(syscall_runtime_flags) --test_env=HOST_KERNEL=$(HOST_KERNEL) --cxxopt=-Werror --build_tests_only $(PARTITIONS) $(if $(TARGETS),-- $(TARGETS),test/syscalls/... test/rtnetlink/...))
 .PHONY: syscall-tests
 
 # `make syscall-test-boot-log` prints the newest runsc boot log written by a
@@ -355,8 +357,8 @@ endif
 .PHONY: moby-tests
 
 do-tests: $(RUNTIME_BIN)
-	@$(RUNTIME_BIN) --rootless do true
-	@$(RUNTIME_BIN) --rootless -network=none do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups do true
+	@$(RUNTIME_BIN) --rootless --ignore-cgroups -network=none do true
 	@sudo $(RUNTIME_BIN) do true
 .PHONY: do-tests
 
@@ -445,7 +447,7 @@ cuda-tests: load-basic_alpine load-gpu_cuda-tests $(RUNTIME_BIN)
 	@$(call sudo,test/gpu:cuda_test,--runtime=$(RUNTIME) -test.v $(ARGS))
 .PHONY: cuda-tests
 
-cuda-12-8-tests: load-basic_alpine load-gpu_cuda-tests-12-8 $(RUNTIME_BIN)
+cuda-12-8-tests: load-basic_alpine load-gpu_cuda-tests load-gpu_cuda-tests-12-8 $(RUNTIME_BIN)
 	@$(call install_runtime,$(RUNTIME),--nvproxy=true --nvproxy-allowed-driver-capabilities=all)
 	@$(call sudo,test/gpu:cuda_12_8_test,--runtime=$(RUNTIME) -test.v $(ARGS))
 .PHONY: cuda-tests
@@ -495,6 +497,8 @@ docker-tests: integration-test-images $(RUNTIME_BIN)
 	@$(call install_runtime_noreload,$(RUNTIME)-host-uds,--host-uds=all) # Used by TestHostSocketConnect.
 	@$(call install_runtime_noreload,$(RUNTIME)-overlay,--overlay2=all:self) # Used by TestOverlay*.
 	@$(call install_runtime_noreload,$(RUNTIME)-net-uds,--network-proxy-path=$(NET_PROXY_SOCKET)) # Used by TestExternalUDSProxy*.
+	@$(call install_runtime_noreload,$(RUNTIME)-netgofer-proxy,--netgofer=proxy) # Used by TestNetgoferProxy*.
+	@$(call install_runtime_noreload,$(RUNTIME)-netgofer-proxy-loopback,--netgofer=proxy-loopback) # Used by TestNetgoferProxy*.
 	@$(call install_runtime,$(RUNTIME)-cgroupv2,--in-sandbox-cgroup=v2) # Used by TestSystemd* and TestPIDFDSelftests.
 	@$(call test_runtime_cached,$(RUNTIME),-- $(INTEGRATION_TARGETS) //test/e2e:integration_runtime_test //test/e2e:runtime_in_docker_test //test/e2e:uds_proxy_test)
 .PHONY: docker-tests
@@ -602,8 +606,8 @@ install_containerd = \
 
 containerd-test-%: load-containerd_harness load-basic_alpine load-basic_python load-basic_busybox load-basic_symlink-resolv load-basic_httpd load-basic_ubuntu
 	@$(call test_runtime,$(RUNTIME),--test_output=streamed --test_arg=-test.v --test_arg=--containerd_version=$* $(ARGS) -- //test/root:crictl_test)
-containerd-tests-min: containerd-test-1.7.31
-containerd-tests: containerd-test-1.7.31 containerd-test-2.0.8 containerd-test-2.1.7 containerd-test-2.2.3
+containerd-tests-min: containerd-test-2.0.14
+containerd-tests: containerd-test-2.0.14 containerd-test-2.3.7 containerd-test-2.4.2
 .PHONY: containerd-test-% containerd-tests-min containerd-tests
 
 containerd-performance-test-%:
@@ -751,6 +755,15 @@ run-benchmark: load-benchmarks ## Runs single benchmark and optionally sends dat
 	@$(call run_benchmark,$(RUNTIME))
 .PHONY: run-benchmark
 
+moby-benchmarks: BENCHMARKS_SUITE = ding
+moby-benchmarks: BENCHMARKS_TARGETS = //test/benchmarks/ding:moby_test
+moby-benchmarks: load-moby load-basic_alpine $(if $(filter-out runc,$(RUNTIME)),$(RUNTIME_BIN)) ## Runs Docker-in-gVisor (DING) benchmarks.
+ifneq ($(RUNTIME),runc)
+	@$(call install_runtime,$(RUNTIME),--net-raw --allow-packet-socket-write --TESTONLY-nftables --profile)
+endif
+	@$(call run_benchmark,$(RUNTIME))
+.PHONY: moby-benchmarks
+
 # For benchmarking seccheck, use setup-seccheck and run-benchmark-seccheck.
 # Default seccheck benchmark config.
 SECCHECK_BENCH_CONFIG ?= $(CURDIR)/test/benchmarks/seccheck/null_bench_config.json
@@ -784,7 +797,8 @@ benchmark-refresh-pgo: load-benchmarks $(RUNTIME_BIN) ## Refresh profiles of all
 		echo 'Must specify BENCHMARKS_PLATFORMS.' >&2; \
 		exit 1; \
 	else \
-		PGO_RUNTIME_KEY="$$( $(call run,tools/profiletool,runtime-info) )"; \
+		PGO_PROFILETOOL="$$( $(call build,tools/profiletool) )"; \
+		PGO_RUNTIME_KEY="$$( "$${PGO_PROFILETOOL}" runtime-info )"; \
 		export PGO_RUNTIME_KEY; \
 		PGO_LAST_PKG_COMMIT_HASH="$$(git log --max-count=1 --format='%H' -- pkg)"; \
 		export PGO_LAST_PKG_COMMIT_HASH; \
@@ -805,25 +819,28 @@ benchmark-refresh-pgo: load-benchmarks $(RUNTIME_BIN) ## Refresh profiles of all
 				export PGO_PROFILE_OLD; \
 				PGO_PROFILE_NEW="$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}.pgo.pprof.pb.gz"; \
 				export PGO_PROFILE_NEW; \
-				if [[ -f "$${PGO_PROFILE_OLD_COMMIT_HASH}" ]] && [[ "$$(cat "$${PGO_PROFILE_OLD_COMMIT_HASH}")" == "$${PGO_LAST_PKG_COMMIT_HASH}" ]]; then \
-					echo "Skipping refresh for $${PGO_PROFILE_OLD}: profile is already up-to-date." >&2; \
-					continue; \
-				fi; \
-				if [[ -f "$${PGO_PROFILE_OLD}" ]] && [[ "$$(stat -c %Y $${PGO_PROFILE_OLD})" -gt "$$(date +%s -d '$(BENCHMARKS_PGO_REFRESH_MIN_DAYS_SINCE_LAST_UPDATE) days ago')" ]]; then \
-					echo "Skipping refresh for $${PGO_PROFILE_OLD}: profile is less than $(BENCHMARKS_PGO_REFRESH_MIN_DAYS_SINCE_LAST_UPDATE) days old." >&2; \
-					continue; \
+				if [[ -f "$${PGO_PROFILE_OLD}" ]]; then \
+					if [[ -f "$${PGO_PROFILE_OLD_COMMIT_HASH}" ]] && [[ "$$(cat "$${PGO_PROFILE_OLD_COMMIT_HASH}")" == "$${PGO_LAST_PKG_COMMIT_HASH}" ]]; then \
+						echo "Skipping refresh for $${PGO_PROFILE_OLD}: profile is already up-to-date." >&2; \
+						continue; \
+					fi; \
+					PGO_PROFILE_TIME="$$( "$${PGO_PROFILETOOL}" timestamp "$${PGO_PROFILE_OLD}" )"; \
+					if [[ "$${PGO_PROFILE_TIME}" -gt "$$(date +%s -d '$(BENCHMARKS_PGO_REFRESH_MIN_DAYS_SINCE_LAST_UPDATE) days ago')" ]]; then \
+						echo "Skipping refresh for $${PGO_PROFILE_OLD}: profile is less than $(BENCHMARKS_PGO_REFRESH_MIN_DAYS_SINCE_LAST_UPDATE) days old." >&2; \
+						continue; \
+					fi; \
 				fi; \
 				mkdir -p "$$(dirname "$${PGO_PROFILE_OLD}")"; \
 				mkdir -p "$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}"; \
 				$(call install_runtime,$${PLATFORM}_$${PGO_RUNTIME_KEY}_pgo_$${PGO_BENCHMARK_BASENAME},--platform $${PLATFORM} --profile --profile-gc-interval=3s --profile-cpu="$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}/$${PGO_BENCHMARK_BASENAME}.%YYYY%-%MM%-%DD%_%HH%-%II%-%SS%-%NN%.pgo.pprof.pb.gz"); \
 				$(call sudo,$${PGO_BENCHMARK_TARGET},-runtime=$${PLATFORM}_$${PGO_RUNTIME_KEY}_pgo_$${PGO_BENCHMARK_BASENAME} -pgo-benchmarks=true $(BENCHMARKS_ARGS_PGO)); \
-				$(call run,tools/profiletool,merge --out="$${PGO_PROFILE_NEW}" "$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}"); \
+				"$${PGO_PROFILETOOL}" merge --out="$${PGO_PROFILE_NEW}" "$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}"; \
 				rm -rf --one-file-system "$${PLATFORM_TMPDIR}/$${PGO_BENCHMARK_BASENAME}"; \
 				if [[ ! -f "$${PGO_PROFILE_OLD}" ]]; then \
 					cp "$${PGO_PROFILE_NEW}" "$${PGO_PROFILE_OLD}"; \
 					echo "$${PGO_LAST_PKG_COMMIT_HASH}" > "$${PGO_PROFILE_OLD_COMMIT_HASH}"; \
 					echo "--- PGO: Added new profile for $${PGO_BENCHMARK_BASENAME} on $${PGO_RUNTIME_KEY} $${PLATFORM}" >&2; \
-				elif $(call run,tools/profiletool,check-similar --threshold=$(BENCHMARKS_PGO_REFRESH_THRESHOLD) "$${PGO_PROFILE_OLD}" "$${PGO_PROFILE_NEW}"); then \
+				elif "$${PGO_PROFILETOOL}" check-similar --threshold=$(BENCHMARKS_PGO_REFRESH_THRESHOLD) "$${PGO_PROFILE_OLD}" "$${PGO_PROFILE_NEW}"; then \
 					echo "--- PGO: Profile for $${PGO_BENCHMARK_BASENAME} on $${PGO_RUNTIME_KEY} $${PLATFORM} is already up-to-date." >&2; \
 				else \
 					cp "$${PGO_PROFILE_NEW}" "$${PGO_PROFILE_OLD}"; \
@@ -839,6 +856,26 @@ benchmark-refresh-pgo: load-benchmarks $(RUNTIME_BIN) ## Refresh profiles of all
 seccomp-sentry-filters:  # Dumps seccomp-bpf program for the Sentry binary.
 	@$(call run,//runsc/boot/filter/dumpfilter,$(ARGS))
 .PHONY: seccomp-sentry-filters
+
+##
+## Compatibility testing.
+##
+FSCHECKPOINT_CORPUS_DIR ?= $(CURDIR)/.fscheckpoint_corpus/compatibility_testing
+
+fscheckpoint-corpus-generate: $(RUNTIME_BIN) ## Generate a fscheckpoint compatibility corpus snapshot.
+	@set -e; \
+	CORPUS_OUT="$${FSCHECKPOINT_GENERATE_CORPUS_DIR:-$(CURDIR)/compatibility_testing}"; \
+	HEAD_HASH="$$(git rev-parse --short=8 HEAD 2>/dev/null || echo unknown)"; \
+	TIMESTAMP="$$(date +%Y%m%d-%H%M%S)"; \
+	OUT_DIR="$${CORPUS_OUT}/$${TIMESTAMP}_$${HEAD_HASH}"; \
+	mkdir -p "$${OUT_DIR}"; \
+	$(call sudo,//runsc/container:fscheckpoint_compat_test,-test.v -test.run=TestFSCheckpointCorpusGenerate -fscheckpoint-generate-dir="$${OUT_DIR}" $(if $(FSCHECKPOINT_RUNSC_BIN),-fscheckpoint-runsc-bin="$(FSCHECKPOINT_RUNSC_BIN)")); \
+	echo "Generated fscheckpoint corpus snapshot at $${OUT_DIR}"
+.PHONY: fscheckpoint-corpus-generate
+
+fscheckpoint-compat-tests: ## Run fscheckpoint backward compatibility tests against corpus.
+	@$(call test,--sandbox_add_mount_pair=$(FSCHECKPOINT_CORPUS_DIR) --test_env=FSCHECKPOINT_CORPUS_DIR=$(FSCHECKPOINT_CORPUS_DIR) //runsc/container:fscheckpoint_compat_test -- -test.v -test.run=TestFSCheckpointCompatibility)
+.PHONY: fscheckpoint-compat-tests
 
 ##
 ## Website & documentation helpers.
@@ -876,23 +913,38 @@ website-deploy: website-push ## Deploy a new version of the website.
 ##
 ## Webhook helpers.
 ##
-##   The webhook is built locally.
-##     WEBHOOK_IMAGE - The name of the container image.
+##   WEBHOOK_IMAGE - Docker image reference, with an optional registry and tag.
 ##
 WEBHOOK_IMAGE := gcr.io/gvisor-presubmit/webhook
 
-webhook-build: ## Build the webhookimage locally.
-	@$(call run,//webhook:image,$(WEBHOOK_IMAGE))
+ifeq ($(DOCKER_BUILD),true)
+webhook_docker_env = env DOCKER_HOST="unix://$(DOCKER_SOCKET)"
+endif
+
+webhook-build: ## Build and load the webhook image into the local Docker daemon.
+	@$(call wrapper,$(webhook_docker_env) $(BAZEL) run $(BASE_OPTIONS) $(BAZEL_OPTIONS) //webhook:load -- --tag "$(WEBHOOK_IMAGE)")
 .PHONY: webhook-build
 
-webhook-push: webhook-build ## Push a new image.
-	@docker push $(WEBHOOK_IMAGE)
-.PHONY: website-push
+webhook-push: webhook-build ## Push the local image with the host Docker client.
+	@docker push "$(WEBHOOK_IMAGE)"
+.PHONY: webhook-push
 
-webhook-update: test/kubernetes/gvisor-injection-admission-webhook.yaml.in
-	@WEBHOOK=$(WEBHOOK_IMAGE):$$($(call run,//webhook:image,$(WEBHOOK_IMAGE)) | cut -d':' -f2) && \
-	INIT=$(call remote_image,certs):$(call tag,certs) && \
-	cat $< | sed -e "s|%WEBHOOK%|$${WEBHOOK}|g" | sed -e "s|%INIT%|$${INIT}|g" > test/kubernetes/gvisor-injection-admission-webhook.yaml
+# Docker may change the manifest format on push while preserving the config.
+webhook_manifest_digest = \
+  if type == "array" then error("webhook-update requires a single-platform image, got a manifest list") \
+  elif (.OCIManifest // .SchemaV2Manifest).config.digest != $$config then \
+    error("published image differs from this build. Run make webhook-push") \
+  else .Descriptor.digest | select(length > 0) end
+
+webhook-update: test/kubernetes/gvisor-injection-admission-webhook.yaml.in ## Pin the published image matching this build.
+	@$(call wrapper,$(BAZEL) build $(BASE_OPTIONS) $(BAZEL_OPTIONS) --remote_download_outputs=toplevel //webhook:manifest)
+	@set -euo pipefail; \
+	manifest=$$( $(call wrapper,$(BAZEL) cquery $(BASE_OPTIONS) $(BAZEL_OPTIONS) --output=files //webhook:manifest) ); \
+	config=$$( $(call wrapper,cat -- "$$manifest") | jq -er '.config.digest | strings | select(length > 0)' ); \
+	digest=$$(docker manifest inspect --verbose "$(WEBHOOK_IMAGE)" | \
+	    jq -er --arg config "$$config" '$(webhook_manifest_digest)'); \
+	sed -e "s|%WEBHOOK%|$(WEBHOOK_IMAGE)@$$digest|g" \
+	    -e "s|%INIT%|$(call remote_image,certs):$(call tag,certs)|g" "$<" > "$(patsubst %.in,%,$<)"
 .PHONY: webhook-update
 
 ## Syzkaller smoke test.
@@ -985,9 +1037,12 @@ $(RELEASE_KEY):
 
 $(RELEASE_ARTIFACTS)/%:
 	@mkdir -p $@
-	@$(call copy,//debian:debian,$@)
-	@$(call copy,//debian:gvisor-release-tar-bz2,$@)
-	@$(call copy,//debian:gvisor-release-tar-zstd,$@)
+	@$(call copy,//debian:release-packages,$@)
+
+artifacts-all: ## Builds release packages for x86_64 and aarch64.
+	@mkdir -p $(RELEASE_ARTIFACTS)
+	@$(call copy,//debian:release-archives,$(RELEASE_ARTIFACTS))
+.PHONY: artifacts-all
 
 artifacts-python: ensure-bazel-server ## Builds Python SandboxExec wheels into $(RELEASE_ARTIFACTS)/python.
 	@mkdir -p $(RELEASE_ARTIFACTS)/python
@@ -1006,20 +1061,24 @@ release-tarball: ## Builds optimized release tarballs (gvisor.tar.bz2, gvisor.ta
 	@$(call copy,-c opt //debian:gvisor-release-tar-zstd,$(DESTINATION))
 .PHONY: release-tarball
 
-staged-binaries-check: ## Verifies STAGED_BINARIES contains all files from the //debian:gvisor-release-tar-bz2 fileset.
+staged-binaries-check: ## Checks STAGED_BINARIES against the declared release layout.
 ifeq (,$(STAGED_BINARIES))
 	@echo "STAGED_BINARIES not set; nothing to check."
 else
 	@# T is exported so the nested `cp` inside the copy macro (a child process)
 	@# sees it; the rest of the recipe runs in this shell directly.
-	@export T=$$(mktemp -d --tmpdir staged-check.XXXXXX); \
-	$(call copy,//debian:gvisor-release-tar-bz2,$$T) && \
-	tar -tjf "$$T/gvisor.tar.bz2" | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/release.txt" && \
-	gcloud storage cat "$(STAGED_BINARIES)" | tar -tzf - | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/staged.txt" && \
-	comm -23 "$$T/release.txt" "$$T/staged.txt" >"$$T/missing.txt" && \
-	test ! -s "$$T/missing.txt" \
-	  || { echo "ERROR: STAGED_BINARIES missing members from //debian:gvisor-release-tar-bz2:" >&2; cat "$$T/missing.txt" >&2; rm -rf "$$T"; exit 1; }; \
-	rm -rf "$$T"
+	@set -euo pipefail; \
+	export LC_ALL=C; \
+	T=$$(mktemp -d --tmpdir staged-check.XXXXXX); \
+	export T; \
+	trap 'rm -rf "$$T"' EXIT; \
+	$(call copy,//debian:release-members,$$T); \
+	gcloud storage cat "$(STAGED_BINARIES)" | tar -tzf - | sed 's#^\./##' | grep -v '/$$' | sort >"$$T/staged.txt"; \
+	comm -23 "$$T/release-members.txt" "$$T/staged.txt" >"$$T/missing.txt"; \
+	if test -s "$$T/missing.txt"; then \
+		echo "ERROR: STAGED_BINARIES missing members from the release layout:" >&2; \
+		cat "$$T/missing.txt" >&2; exit 1; \
+	fi
 endif
 .PHONY: staged-binaries-check
 
@@ -1033,14 +1092,16 @@ tag: ## Stages a release tag; the release pipeline publishes it once the artifac
 ##   These run source-level formatting and lint checks.
 ##   Deep Go analysis is owned by gVisor nogo.
 ##
+
+lint_sh = $(call wrapper,tools/lint.sh --bazel="$(BAZEL)" --bazel-options="$(BASE_OPTIONS) $(BAZEL_OPTIONS)" $(1))
 lint: ensure-bazel-server ## Runs the source linters.
-	@$(call wrapper,tools/lint.sh)
+	@$(call lint_sh)
 .PHONY: lint
 
 lint-fix: ensure-bazel-server ## Reformats sources in place.
-	@$(call wrapper,tools/lint.sh --fix)
+	@$(call lint_sh,--fix)
 .PHONY: lint-fix
 
-lint-cc: ensure-bazel-server ## Runs clang-tidy over the C++ sources; needs bazel for compile_commands.json.
-	@$(call wrapper,tools/lint.sh clang-tidy)
+lint-cc: ensure-bazel-server ## Runs clang-tidy over the C++ sources.
+	@$(call lint_sh,clang-tidy)
 .PHONY: lint-cc

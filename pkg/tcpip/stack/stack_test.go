@@ -19,17 +19,21 @@ package stack_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"math"
-	"net"
+	"net/netip"
+	"slices"
 	"sort"
 	"testing"
 	"time"
 
 	"github.com/google/go-cmp/cmp"
 	"github.com/google/go-cmp/cmp/cmpopts"
+
 	"gvisor.dev/gvisor/pkg/buffer"
 	"gvisor.dev/gvisor/pkg/rand"
+	"gvisor.dev/gvisor/pkg/state"
 	"gvisor.dev/gvisor/pkg/sync"
 	"gvisor.dev/gvisor/pkg/tcpip"
 	"gvisor.dev/gvisor/pkg/tcpip/faketime"
@@ -123,7 +127,7 @@ const (
 	protocolNumberOffset = 8
 )
 
-func checkGetMainNICAddress(s *stack.Stack, nicID tcpip.NICID, proto tcpip.NetworkProtocolNumber, want tcpip.AddressWithPrefix) error {
+func checkGetMainNICAddress(s *stack.Stack, nicID tcpip.NICID, proto tcpip.NetworkProtocolNumber, want netip.Prefix) error {
 	if addr, err := s.GetMainNICAddress(nicID, proto); err != nil {
 		return fmt.Errorf("stack.GetMainNICAddress(%d, %d): %s", nicID, proto, err)
 	} else if addr != want {
@@ -194,7 +198,7 @@ func (f *fakeNetworkEndpoint) HandlePacket(pkt *stack.PacketBuffer) {
 	// Increment the received packet count in the protocol descriptor.
 	netHdr := pkt.NetworkHeader().Slice()
 
-	dst := tcpip.AddrFromSlice(netHdr[dstAddrOffset:][:header.IPv4AddressSize])
+	dst := netip.AddrFrom4([4]byte(netHdr[dstAddrOffset:][:header.IPv4AddressSize]))
 	addressEndpoint := f.AcquireAssignedAddress(dst, f.nic.Promiscuous(), stack.CanBePrimaryEndpoint, true /* readOnly */)
 	if addressEndpoint == nil {
 		return
@@ -209,8 +213,8 @@ func (f *fakeNetworkEndpoint) HandlePacket(pkt *stack.PacketBuffer) {
 			return
 		}
 		f.dispatcher.DeliverTransportError(
-			tcpip.AddrFrom4Slice(hdr[srcAddrOffset:srcAddrOffset+header.IPv4AddressSize]),
-			tcpip.AddrFrom4Slice(hdr[dstAddrOffset:dstAddrOffset+header.IPv4AddressSize]),
+			netip.AddrFrom4([4]byte(hdr[srcAddrOffset:srcAddrOffset+header.IPv4AddressSize])),
+			netip.AddrFrom4([4]byte(hdr[dstAddrOffset:dstAddrOffset+header.IPv4AddressSize])),
 			fakeNetNumber,
 			tcpip.TransportProtocolNumber(hdr[protocolNumberOffset]),
 			// Nothing checks the error.
@@ -327,16 +331,12 @@ func (*fakeNetworkProtocol) Number() tcpip.NetworkProtocolNumber {
 	return fakeNetNumber
 }
 
-func (*fakeNetworkProtocol) MinimumPacketSize() int {
-	return fakeNetHeaderLen
-}
-
 func (f *fakeNetworkProtocol) PacketCount(intfAddr byte) int {
 	return f.packetCount[int(intfAddr)%len(f.packetCount)]
 }
 
-func (*fakeNetworkProtocol) ParseAddresses(v []byte) (src, dst tcpip.Address) {
-	return tcpip.AddrFrom4Slice(v[srcAddrOffset:][:header.IPv4AddressSize]), tcpip.AddrFrom4Slice(v[dstAddrOffset:][:header.IPv4AddressSize])
+func (*fakeNetworkProtocol) ParseAddresses(v []byte) (src, dst netip.Addr) {
+	return netip.AddrFrom4([4]byte(v[srcAddrOffset:][:header.IPv4AddressSize])), netip.AddrFrom4([4]byte(v[dstAddrOffset:][:header.IPv4AddressSize]))
 }
 
 func (f *fakeNetworkProtocol) NewEndpoint(nic stack.NetworkInterface, dispatcher stack.TransportDispatcher) stack.NetworkEndpoint {
@@ -504,7 +504,7 @@ type addressDispatcher struct {
 	changedCh chan addressChangedEvent
 	removedCh chan stack.AddressRemovalReason
 	nicid     tcpip.NICID
-	addr      tcpip.AddressWithPrefix
+	addr      netip.Prefix
 	lifetimes stack.AddressLifetimes
 	state     stack.AddressAssignmentState
 }
@@ -616,22 +616,16 @@ func TestNetworkReceive(t *testing.T) {
 	}
 
 	protocolAddr1 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4Slice([]byte("\x01\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr1, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr1, err)
 	}
 
 	protocolAddr2 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4Slice([]byte("\x02\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{2, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr2, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr2, err)
@@ -701,8 +695,8 @@ func TestNetworkReceive(t *testing.T) {
 	}
 }
 
-func sendTo(s *stack.Stack, addr tcpip.Address, payload []byte) tcpip.Error {
-	r, err := s.FindRoute(0, tcpip.Address{}, addr, fakeNetNumber, false /* multicastLoop */)
+func sendTo(s *stack.Stack, addr netip.Addr, payload []byte) tcpip.Error {
+	r, err := s.FindRoute(0, netip.Addr{}, addr, fakeNetNumber, false /* multicastLoop */)
 	if err != nil {
 		return err
 	}
@@ -720,7 +714,10 @@ func send(r *stack.Route, payload []byte) tcpip.Error {
 func testSendTo(t *testing.T, s *stack.Stack, addrStr string, ep *channel.Endpoint, payload []byte) {
 	t.Helper()
 	ep.Drain()
-	addr := tcpip.AddrFromSlice([]byte(addrStr))
+	addr, ok := netip.AddrFromSlice([]byte(addrStr))
+	if !ok {
+		t.Fatalf("invalid test address length: %d", len(addrStr))
+	}
 	if err := sendTo(s, addr, payload); err != nil {
 		t.Error("sendTo failed:", err)
 	}
@@ -747,7 +744,7 @@ func testFailingSend(t *testing.T, r *stack.Route, payload []byte, wantErr tcpip
 	}
 }
 
-func testFailingSendTo(t *testing.T, s *stack.Stack, addr tcpip.Address, payload []byte, wantErr tcpip.Error) {
+func testFailingSendTo(t *testing.T, s *stack.Stack, addr netip.Addr, payload []byte, wantErr tcpip.Error) {
 	t.Helper()
 	if gotErr := sendTo(s, addr, payload); gotErr != wantErr {
 		t.Errorf("sendto failed: got = %s, want = %s ", gotErr, wantErr)
@@ -791,19 +788,13 @@ func TestNetworkSend(t *testing.T) {
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{1, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
@@ -827,22 +818,16 @@ func TestNetworkSendMultiRoute(t *testing.T) {
 	}
 
 	protocolAddr1 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{129, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr1, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr1, err)
 	}
 
 	protocolAddr3 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{131, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr3, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr3, err)
@@ -854,22 +839,16 @@ func TestNetworkSendMultiRoute(t *testing.T) {
 	}
 
 	protocolAddr2 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{2, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(2, protocolAddr2, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 2, protocolAddr2, err)
 	}
 
 	protocolAddr4 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{4, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(2, protocolAddr4, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 2, protocolAddr4, err)
@@ -877,17 +856,11 @@ func TestNetworkSendMultiRoute(t *testing.T) {
 
 	// Route 128.0.0.0/1 through the first NIC and 0.0.0.0/1 through the second.
 	{
-		subnet0, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		subnet1, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x80\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+		subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 		s.SetRouteTable([]tcpip.Route{
-			{Destination: subnet1, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
-			{Destination: subnet0, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 2},
+			{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1},
+			{Destination: subnet0, Gateway: netip.IPv4Unspecified(), NIC: 2},
 		})
 	}
 
@@ -898,7 +871,7 @@ func TestNetworkSendMultiRoute(t *testing.T) {
 	testSendTo(t, s, "\x06\x00\x00\x00", ep2, nil)
 }
 
-func testRoute(t *testing.T, s *stack.Stack, nic tcpip.NICID, srcAddr, dstAddr, expectedSrcAddr tcpip.Address, expectedRouteMTU int) {
+func testRoute(t *testing.T, s *stack.Stack, nic tcpip.NICID, srcAddr, dstAddr, expectedSrcAddr netip.Addr, expectedRouteMTU int) {
 	t.Helper()
 
 	r, err := s.FindRoute(nic, srcAddr, dstAddr, fakeNetNumber, false /* multicastLoop */)
@@ -921,7 +894,7 @@ func testRoute(t *testing.T, s *stack.Stack, nic tcpip.NICID, srcAddr, dstAddr, 
 	}
 }
 
-func testNoRoute(t *testing.T, s *stack.Stack, nic tcpip.NICID, srcAddr, dstAddr tcpip.Address) {
+func testNoRoute(t *testing.T, s *stack.Stack, nic tcpip.NICID, srcAddr, dstAddr netip.Addr) {
 	t.Helper()
 
 	_, err := s.FindRoute(nic, srcAddr, dstAddr, fakeNetNumber, false /* multicastLoop */)
@@ -1000,8 +973,13 @@ func TestDisabledNICsNICInfoAndCheckNIC(t *testing.T) {
 		nicInfo, ok := allNICInfo[nicID]
 		if !ok {
 			t.Errorf("entry for %d missing from allNICInfo = %+v", nicID, allNICInfo)
-		} else if nicInfo.Flags.Running != enabled {
-			t.Errorf("got nicInfo.Flags.Running = %t, want = %t", nicInfo.Flags.Running, enabled)
+		} else {
+			if nicInfo.Flags.Up != enabled {
+				t.Errorf("got nicInfo.Flags.Up = %t, want = %t", nicInfo.Flags.Up, enabled)
+			}
+			if nicInfo.Flags.Running != enabled {
+				t.Errorf("got nicInfo.Flags.Running = %t, want = %t", nicInfo.Flags.Running, enabled)
+			}
 		}
 
 		if got := s.CheckNIC(nicID); got != enabled {
@@ -1027,6 +1005,83 @@ func TestDisabledNICsNICInfoAndCheckNIC(t *testing.T) {
 		t.Fatalf("s.DisableNIC(%d): %s", nicID, err)
 	}
 	checkNIC(false)
+}
+
+// TestAdminStateWithPausedExternalNetworking tests that pausing external
+// networking and the administrative state of a NIC don't override each other.
+func TestAdminStateWithPausedExternalNetworking(t *testing.T) {
+	const (
+		loopbackNICID = 1
+		externalNICID = 2
+	)
+
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
+	})
+	if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+		t.Fatalf("s.CreateNIC(%d, _): %s", loopbackNICID, err)
+	}
+	if err := s.CreateNIC(externalNICID, channel.New(0, defaultMTU, "")); err != nil {
+		t.Fatalf("s.CreateNIC(%d, _): %s", externalNICID, err)
+	}
+
+	checkNIC := func(nicID tcpip.NICID, wantUp, wantRunning bool) {
+		t.Helper()
+
+		allNICInfo := s.NICInfo()
+		nicInfo, ok := allNICInfo[nicID]
+		if !ok {
+			t.Fatalf("entry for %d missing from allNICInfo = %+v", nicID, allNICInfo)
+		}
+		if nicInfo.Flags.Up != wantUp {
+			t.Errorf("NIC %d: got nicInfo.Flags.Up = %t, want = %t", nicID, nicInfo.Flags.Up, wantUp)
+		}
+		if nicInfo.Flags.Running != wantRunning {
+			t.Errorf("NIC %d: got nicInfo.Flags.Running = %t, want = %t", nicID, nicInfo.Flags.Running, wantRunning)
+		}
+		if got := s.CheckNIC(nicID); got != wantRunning {
+			t.Errorf("got s.CheckNIC(%d) = %t, want = %t", nicID, got, wantRunning)
+		}
+	}
+
+	// Pausing disables the external NIC but leaves it administratively up.
+	s.DisableAllNonLoopbackNICs()
+	checkNIC(loopbackNICID, true, true)
+	checkNIC(externalNICID, true, false)
+
+	// Bringing the external NIC up while paused does not enable it.
+	if err := s.EnableNIC(externalNICID); err != nil {
+		t.Fatalf("s.EnableNIC(%d): %s", externalNICID, err)
+	}
+	checkNIC(externalNICID, true, false)
+
+	// The pause does not apply to loopback.
+	if err := s.DisableNIC(loopbackNICID); err != nil {
+		t.Fatalf("s.DisableNIC(%d): %s", loopbackNICID, err)
+	}
+	checkNIC(loopbackNICID, false, false)
+	if err := s.EnableNIC(loopbackNICID); err != nil {
+		t.Fatalf("s.EnableNIC(%d): %s", loopbackNICID, err)
+	}
+	checkNIC(loopbackNICID, true, true)
+
+	// Resuming enables the external NIC because it is administratively up.
+	s.EnableAllNonLoopbackNICs()
+	checkNIC(externalNICID, true, true)
+
+	// An administratively down NIC stays down across a pause and resume.
+	if err := s.DisableNIC(externalNICID); err != nil {
+		t.Fatalf("s.DisableNIC(%d): %s", externalNICID, err)
+	}
+	s.DisableAllNonLoopbackNICs()
+	s.EnableAllNonLoopbackNICs()
+	checkNIC(externalNICID, false, false)
+
+	// Bringing it up again enables it.
+	if err := s.EnableNIC(externalNICID); err != nil {
+		t.Fatalf("s.EnableNIC(%d): %s", externalNICID, err)
+	}
+	checkNIC(externalNICID, true, true)
 }
 
 func TestRemoveUnknownNIC(t *testing.T) {
@@ -1092,6 +1147,103 @@ func TestRemoveNIC(t *testing.T) {
 	}
 }
 
+// lifecycleEndpoint is a link endpoint that records Attach, Wait and Close
+// calls. Detaching, waiting and closing take the stack lock, like goroutines
+// that deliver packets.
+type lifecycleEndpoint struct {
+	stack.LinkEndpoint
+	s     *stack.Stack
+	calls []string
+}
+
+func (e *lifecycleEndpoint) lockStack() {
+	done := make(chan struct{})
+	go func() {
+		e.s.NICInfo()
+		close(done)
+	}()
+	<-done
+}
+
+// Attach implements stack.LinkEndpoint.Attach.
+func (e *lifecycleEndpoint) Attach(d stack.NetworkDispatcher) {
+	if d == nil {
+		e.calls = append(e.calls, "detach")
+		e.lockStack()
+	} else {
+		e.calls = append(e.calls, "attach")
+	}
+	e.LinkEndpoint.Attach(d)
+}
+
+// Wait implements stack.LinkEndpoint.Wait.
+func (e *lifecycleEndpoint) Wait() {
+	e.calls = append(e.calls, "wait")
+	e.lockStack()
+	e.LinkEndpoint.Wait()
+}
+
+// Close implements stack.LinkEndpoint.Close.
+func (e *lifecycleEndpoint) Close() {
+	e.calls = append(e.calls, "close")
+	e.lockStack()
+	e.LinkEndpoint.Close()
+}
+
+// TestDetachWithoutStackLock checks that link endpoints are detached, waited
+// on and closed without the stack lock held.
+func TestDetachWithoutStackLock(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		remove func(s *stack.Stack, id tcpip.NICID) tcpip.Error
+		want   []string
+	}{
+		{
+			name:   "RemoveNIC",
+			remove: (*stack.Stack).RemoveNIC,
+			want:   []string{"attach", "detach", "close"},
+		},
+		{
+			name: "SetNICStack",
+			remove: func(s *stack.Stack, id tcpip.NICID) tcpip.Error {
+				_, err := s.SetNICStack(id, stack.New(stack.Options{}))
+				return err
+			},
+			want: []string{"attach", "detach", "attach"},
+		},
+		{
+			name: "Destroy",
+			remove: func(s *stack.Stack, _ tcpip.NICID) tcpip.Error {
+				s.Destroy()
+				return nil
+			},
+			want: []string{"attach", "detach", "close", "wait"},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			const nicID = 1
+			s := stack.New(stack.Options{})
+			ep := &lifecycleEndpoint{LinkEndpoint: channel.New(0, defaultMTU, ""), s: s}
+			if err := s.CreateNIC(nicID, ep); err != nil {
+				t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
+			}
+			done := make(chan tcpip.Error, 1)
+			go func() { done <- test.remove(s, nicID) }()
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("%s = %s", test.name, err)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatalf("%s did not return", test.name)
+			}
+			if diff := cmp.Diff(test.want, ep.calls); diff != "" {
+				t.Errorf("link endpoint calls mismatch (-want +got):\n%s", diff)
+			}
+		})
+	}
+}
+
 func TestRouteWithDownNIC(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1114,10 +1266,10 @@ func TestRouteWithDownNIC(t *testing.T) {
 	const unspecifiedNIC = 0
 	const nicID1 = 1
 	const nicID2 = 2
-	addr1 := tcpip.AddrFrom4Slice([]byte("\x81\x00\x00\x00"))
-	addr2 := tcpip.AddrFrom4Slice([]byte("\x02\x00\x00\x00"))
-	nic1Dst := tcpip.AddrFrom4Slice([]byte("\x85\x00\x00\x00"))
-	nic2Dst := tcpip.AddrFrom4Slice([]byte("\x06\x00\x00\x00"))
+	addr1 := netip.AddrFrom4([4]byte{129, 0, 0, 0})
+	addr2 := netip.AddrFrom4([4]byte{2, 0, 0, 0})
+	nic1Dst := netip.AddrFrom4([4]byte{133, 0, 0, 0})
+	nic2Dst := netip.AddrFrom4([4]byte{6, 0, 0, 0})
 	nic1RouteMTU := 1500
 	nic2RouteMTU := 1460
 	// These are set in setup function, because they depend on protocol being used.
@@ -1137,11 +1289,8 @@ func TestRouteWithDownNIC(t *testing.T) {
 		}
 
 		protocolAddr1 := tcpip.ProtocolAddress{
-			Protocol: fakeNetNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   addr1,
-				PrefixLen: fakeDefaultPrefixLen,
-			},
+			Protocol:          fakeNetNumber,
+			AddressWithPrefix: netip.PrefixFrom(addr1, fakeDefaultPrefixLen),
 		}
 		if err := s.AddProtocolAddress(nicID1, protocolAddr1, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID1, protocolAddr1, err)
@@ -1153,11 +1302,8 @@ func TestRouteWithDownNIC(t *testing.T) {
 		}
 
 		protocolAddr2 := tcpip.ProtocolAddress{
-			Protocol: fakeNetNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   addr2,
-				PrefixLen: fakeDefaultPrefixLen,
-			},
+			Protocol:          fakeNetNumber,
+			AddressWithPrefix: netip.PrefixFrom(addr2, fakeDefaultPrefixLen),
 		}
 		if err := s.AddProtocolAddress(nicID2, protocolAddr2, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID2, protocolAddr2, err)
@@ -1165,17 +1311,11 @@ func TestRouteWithDownNIC(t *testing.T) {
 
 		// Route 128.0.0.0/1 through the first NIC and 0.0.0.0/1 through the second.
 		{
-			subnet0, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			subnet1, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x80\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-			if err != nil {
-				t.Fatal(err)
-			}
+			subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+			subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 			s.SetRouteTable([]tcpip.Route{
-				{Destination: subnet1, Gateway: tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), NIC: nicID1, MTU: uint32(nic1RouteMTU)},
-				{Destination: subnet0, Gateway: tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), NIC: nicID2, MTU: uint32(nic2RouteMTU)},
+				{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: nicID1, MTU: uint32(nic1RouteMTU)},
+				{Destination: subnet0, Gateway: netip.IPv4Unspecified(), NIC: nicID2, MTU: uint32(nic2RouteMTU)},
 			})
 		}
 
@@ -1190,23 +1330,23 @@ func TestRouteWithDownNIC(t *testing.T) {
 				s, _, _ := setup(t)
 
 				// Test routes to the upper half of the address space.
-				testRoute(t, s, unspecifiedNIC, tcpip.Address{}, tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), addr1, nic1RouteMTUAtNetworkLayer)
-				testRoute(t, s, unspecifiedNIC, addr1, tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), addr1, nic1RouteMTUAtNetworkLayer)
-				testRoute(t, s, nicID1, addr1, tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), addr1, nic1RouteMTUAtNetworkLayer)
+				testRoute(t, s, unspecifiedNIC, netip.Addr{}, netip.AddrFrom4([4]byte{133, 0, 0, 0}), addr1, nic1RouteMTUAtNetworkLayer)
+				testRoute(t, s, unspecifiedNIC, addr1, netip.AddrFrom4([4]byte{133, 0, 0, 0}), addr1, nic1RouteMTUAtNetworkLayer)
+				testRoute(t, s, nicID1, addr1, netip.AddrFrom4([4]byte{133, 0, 0, 0}), addr1, nic1RouteMTUAtNetworkLayer)
 
 				// Test routes to the lower half of the address space.
-				testRoute(t, s, unspecifiedNIC, tcpip.Address{}, tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), addr2, nic2RouteMTUAtNetworkLayer)
-				testRoute(t, s, unspecifiedNIC, addr2, tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), addr2, nic2RouteMTUAtNetworkLayer)
-				testRoute(t, s, nicID2, addr2, tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), addr2, nic2RouteMTUAtNetworkLayer)
+				testRoute(t, s, unspecifiedNIC, netip.Addr{}, netip.AddrFrom4([4]byte{6, 0, 0, 0}), addr2, nic2RouteMTUAtNetworkLayer)
+				testRoute(t, s, unspecifiedNIC, addr2, netip.AddrFrom4([4]byte{6, 0, 0, 0}), addr2, nic2RouteMTUAtNetworkLayer)
+				testRoute(t, s, nicID2, addr2, netip.AddrFrom4([4]byte{6, 0, 0, 0}), addr2, nic2RouteMTUAtNetworkLayer)
 
 				// Bringing NIC1 down should leave only routes through NIC2.
 				if err := test.downFn(s, nicID1); err != nil {
 					t.Fatalf("test.downFn(_, %d): %s", nicID1, err)
 				}
-				testNoRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic1Dst)
+				testNoRoute(t, s, unspecifiedNIC, netip.Addr{}, nic1Dst)
 				testNoRoute(t, s, unspecifiedNIC, addr1, nic1Dst)
 				testNoRoute(t, s, nicID1, addr1, nic1Dst)
-				testRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic2Dst, addr2, nic2RouteMTUAtNetworkLayer)
+				testRoute(t, s, unspecifiedNIC, netip.Addr{}, nic2Dst, addr2, nic2RouteMTUAtNetworkLayer)
 				testRoute(t, s, unspecifiedNIC, addr2, nic2Dst, addr2, nic2RouteMTUAtNetworkLayer)
 				testRoute(t, s, nicID2, addr2, nic2Dst, addr2, nic2RouteMTUAtNetworkLayer)
 
@@ -1214,10 +1354,10 @@ func TestRouteWithDownNIC(t *testing.T) {
 				if err := test.downFn(s, nicID2); err != nil {
 					t.Fatalf("test.downFn(_, %d): %s", nicID2, err)
 				}
-				testNoRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic1Dst)
+				testNoRoute(t, s, unspecifiedNIC, netip.Addr{}, nic1Dst)
 				testNoRoute(t, s, unspecifiedNIC, addr1, nic1Dst)
 				testNoRoute(t, s, nicID1, addr1, nic1Dst)
-				testNoRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic2Dst)
+				testNoRoute(t, s, unspecifiedNIC, netip.Addr{}, nic2Dst)
 				testNoRoute(t, s, unspecifiedNIC, addr2, nic2Dst)
 				testNoRoute(t, s, nicID2, addr2, nic2Dst)
 
@@ -1226,10 +1366,10 @@ func TestRouteWithDownNIC(t *testing.T) {
 					if err := upFn(s, nicID1); err != nil {
 						t.Fatalf("test.upFn(_, %d): %s", nicID1, err)
 					}
-					testRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic1Dst, addr1, nic1RouteMTUAtNetworkLayer)
+					testRoute(t, s, unspecifiedNIC, netip.Addr{}, nic1Dst, addr1, nic1RouteMTUAtNetworkLayer)
 					testRoute(t, s, unspecifiedNIC, addr1, nic1Dst, addr1, nic1RouteMTUAtNetworkLayer)
 					testRoute(t, s, nicID1, addr1, nic1Dst, addr1, nic1RouteMTUAtNetworkLayer)
-					testNoRoute(t, s, unspecifiedNIC, tcpip.Address{}, nic2Dst)
+					testNoRoute(t, s, unspecifiedNIC, netip.Addr{}, nic2Dst)
 					testNoRoute(t, s, unspecifiedNIC, addr2, nic2Dst)
 					testNoRoute(t, s, nicID2, addr2, nic2Dst)
 				}
@@ -1310,22 +1450,16 @@ func TestRoutes(t *testing.T) {
 	}
 
 	protocolAddr1 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{129, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr1, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr1, err)
 	}
 
 	protocolAddr3 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{131, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr3, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr3, err)
@@ -1337,22 +1471,16 @@ func TestRoutes(t *testing.T) {
 	}
 
 	protocolAddr2 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{2, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(2, protocolAddr2, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 2, protocolAddr2, err)
 	}
 
 	protocolAddr4 := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")),
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(netip.AddrFrom4([4]byte{4, 0, 0, 0}), fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(2, protocolAddr4, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 2, protocolAddr4, err)
@@ -1364,52 +1492,46 @@ func TestRoutes(t *testing.T) {
 	nic2RouteMTU := 1460
 	nic2RouteMTUAtNetworkLayer := nic2RouteMTU - fakeNetHeaderLen
 	{
-		subnet0, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		subnet1, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x80\x00\x00\x00")), tcpip.MaskFrom("\x80\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
+		subnet0 := netip.MustParsePrefix("0.0.0.0/1")
+		subnet1 := netip.MustParsePrefix("128.0.0.0/1")
 
 		s.SetRouteTable([]tcpip.Route{
-			{Destination: subnet1, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1, MTU: uint32(nic1RouteMTU)},
-			{Destination: subnet0, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 2, MTU: uint32(nic2RouteMTU)},
+			{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1, MTU: uint32(nic1RouteMTU)},
+			{Destination: subnet0, Gateway: netip.IPv4Unspecified(), NIC: 2, MTU: uint32(nic2RouteMTU)},
 		})
 	}
 
 	// Test routes to the upper half of the address space.
-	testRoute(t, s, 0, tcpip.Address{}, tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), nic1RouteMTUAtNetworkLayer)
-	testRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), nic1RouteMTUAtNetworkLayer)
-	testRoute(t, s, 1, tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), nic1RouteMTUAtNetworkLayer)
-	testRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), nic1RouteMTUAtNetworkLayer)
-	testRoute(t, s, 1, tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), nic1RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.Addr{}, netip.AddrFrom4([4]byte{133, 0, 0, 0}), netip.AddrFrom4([4]byte{129, 0, 0, 0}), nic1RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.AddrFrom4([4]byte{129, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}), netip.AddrFrom4([4]byte{129, 0, 0, 0}), nic1RouteMTUAtNetworkLayer)
+	testRoute(t, s, 1, netip.AddrFrom4([4]byte{129, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}), netip.AddrFrom4([4]byte{129, 0, 0, 0}), nic1RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.AddrFrom4([4]byte{131, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}), netip.AddrFrom4([4]byte{131, 0, 0, 0}), nic1RouteMTUAtNetworkLayer)
+	testRoute(t, s, 1, netip.AddrFrom4([4]byte{131, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}), netip.AddrFrom4([4]byte{131, 0, 0, 0}), nic1RouteMTUAtNetworkLayer)
 
 	// Test routes to the lower half of the address space.
-	testRoute(t, s, 0, tcpip.Address{}, tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), nic2RouteMTUAtNetworkLayer)
-	testRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), nic2RouteMTUAtNetworkLayer)
-	testRoute(t, s, 2, tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), nic2RouteMTUAtNetworkLayer)
-	testRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), nic2RouteMTUAtNetworkLayer)
-	testRoute(t, s, 2, tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), nic2RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.Addr{}, netip.AddrFrom4([4]byte{6, 0, 0, 0}), netip.AddrFrom4([4]byte{4, 0, 0, 0}), nic2RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.AddrFrom4([4]byte{2, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}), netip.AddrFrom4([4]byte{2, 0, 0, 0}), nic2RouteMTUAtNetworkLayer)
+	testRoute(t, s, 2, netip.AddrFrom4([4]byte{2, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}), netip.AddrFrom4([4]byte{2, 0, 0, 0}), nic2RouteMTUAtNetworkLayer)
+	testRoute(t, s, 0, netip.AddrFrom4([4]byte{4, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}), netip.AddrFrom4([4]byte{4, 0, 0, 0}), nic2RouteMTUAtNetworkLayer)
+	testRoute(t, s, 2, netip.AddrFrom4([4]byte{4, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}), netip.AddrFrom4([4]byte{4, 0, 0, 0}), nic2RouteMTUAtNetworkLayer)
 
 	// Try to send to the upper half from addresses in the lower half, then
 	// vice-versa.
-	testNoRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")))
-	testNoRoute(t, s, 2, tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")))
-	testNoRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")))
-	testNoRoute(t, s, 2, tcpip.AddrFromSlice([]byte("\x04\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x85\x00\x00\x00")))
+	testNoRoute(t, s, 0, netip.AddrFrom4([4]byte{2, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}))
+	testNoRoute(t, s, 2, netip.AddrFrom4([4]byte{2, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}))
+	testNoRoute(t, s, 0, netip.AddrFrom4([4]byte{4, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}))
+	testNoRoute(t, s, 2, netip.AddrFrom4([4]byte{4, 0, 0, 0}), netip.AddrFrom4([4]byte{133, 0, 0, 0}))
 
-	testNoRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")))
-	testNoRoute(t, s, 1, tcpip.AddrFromSlice([]byte("\x81\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")))
-	testNoRoute(t, s, 0, tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")))
-	testNoRoute(t, s, 1, tcpip.AddrFromSlice([]byte("\x83\x00\x00\x00")), tcpip.AddrFromSlice([]byte("\x06\x00\x00\x00")))
+	testNoRoute(t, s, 0, netip.AddrFrom4([4]byte{129, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}))
+	testNoRoute(t, s, 1, netip.AddrFrom4([4]byte{129, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}))
+	testNoRoute(t, s, 0, netip.AddrFrom4([4]byte{131, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}))
+	testNoRoute(t, s, 1, netip.AddrFrom4([4]byte{131, 0, 0, 0}), netip.AddrFrom4([4]byte{6, 0, 0, 0}))
 }
 
 func TestAddressRemoval(t *testing.T) {
 	const localAddrByte byte = 0x01
-	localAddr := tcpip.AddrFromSlice([]byte{localAddrByte, 0, 0, 0})
-	remoteAddr := tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
+	localAddr := netip.AddrFrom4([4]byte{localAddrByte, 0, 0, 0})
+	remoteAddr := netip.AddrFrom4([4]byte{2, 0, 0, 0})
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
@@ -1421,21 +1543,15 @@ func TestAddressRemoval(t *testing.T) {
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   localAddr,
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
 	}
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
@@ -1463,8 +1579,8 @@ func TestAddressRemoval(t *testing.T) {
 
 func TestAddressRemovalWithRouteHeld(t *testing.T) {
 	const localAddrByte byte = 0x01
-	localAddr := tcpip.AddrFromSlice([]byte{localAddrByte, 0, 0, 0})
-	remoteAddr := tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
+	localAddr := netip.AddrFrom4([4]byte{localAddrByte, 0, 0, 0})
+	remoteAddr := netip.AddrFrom4([4]byte{2, 0, 0, 0})
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
@@ -1478,24 +1594,18 @@ func TestAddressRemovalWithRouteHeld(t *testing.T) {
 	buf := make([]byte, 30)
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   localAddr,
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
 	}
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
-	r, err := s.FindRoute(0, tcpip.Address{}, remoteAddr, fakeNetNumber, false /* multicastLoop */)
+	r, err := s.FindRoute(0, netip.Addr{}, remoteAddr, fakeNetNumber, false /* multicastLoop */)
 	if err != nil {
 		t.Fatal("FindRoute failed:", err)
 	}
@@ -1523,17 +1633,17 @@ func TestAddressRemovalWithRouteHeld(t *testing.T) {
 	}
 }
 
-func verifyAddress(t *testing.T, s *stack.Stack, nicID tcpip.NICID, addr tcpip.Address) {
+func verifyAddress(t *testing.T, s *stack.Stack, nicID tcpip.NICID, addr netip.Addr) {
 	t.Helper()
 	info, ok := s.NICInfo()[nicID]
 	if !ok {
 		t.Fatalf("NICInfo() failed to find nicID=%d", nicID)
 	}
-	if addr.Len() == 0 {
+	if !addr.IsValid() {
 		// No address given, verify that there is no address assigned to the NIC.
 		for _, a := range info.ProtocolAddresses {
-			if a.Protocol == fakeNetNumber && a.AddressWithPrefix != (tcpip.AddressWithPrefix{}) {
-				t.Errorf("verify no-address: got = %s, want = %s", a.AddressWithPrefix, tcpip.AddressWithPrefix{})
+			if a.Protocol == fakeNetNumber && a.AddressWithPrefix != (netip.Prefix{}) {
+				t.Errorf("verify no-address: got = %s, want = %s", a.AddressWithPrefix, netip.Prefix{})
 			}
 		}
 		return
@@ -1543,10 +1653,10 @@ func verifyAddress(t *testing.T, s *stack.Stack, nicID tcpip.NICID, addr tcpip.A
 	found := false
 	for _, a := range info.ProtocolAddresses {
 		if a.Protocol == fakeNetNumber {
-			if a.AddressWithPrefix.Address == addr {
+			if a.AddressWithPrefix.Addr() == addr {
 				found = true
 			} else {
-				t.Errorf("verify address: got = %s, want = %s", a.AddressWithPrefix.Address, addr)
+				t.Errorf("verify address: got = %s, want = %s", a.AddressWithPrefix.Addr(), addr)
 			}
 		}
 	}
@@ -1561,10 +1671,10 @@ func TestEndpointExpiration(t *testing.T) {
 		nicID         tcpip.NICID = 1
 	)
 	var (
-		noAddr     = tcpip.Address{}
-		remoteAddr = tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+		noAddr     = netip.Addr{}
+		remoteAddr = netip.AddrFrom4([4]byte{3, 0, 0, 0})
 	)
-	localAddr := tcpip.AddrFromSlice([]byte{localAddrByte, 0, 0, 0})
+	localAddr := netip.AddrFrom4([4]byte{localAddrByte, 0, 0, 0})
 
 	for _, promiscuous := range []bool{true, false} {
 		for _, spoofing := range []bool{true, false} {
@@ -1579,11 +1689,8 @@ func TestEndpointExpiration(t *testing.T) {
 				}
 
 				{
-					subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-					if err != nil {
-						t.Fatal(err)
-					}
-					s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+					subnet := header.IPv4EmptySubnet
+					s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 				}
 
 				fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
@@ -1621,11 +1728,8 @@ func TestEndpointExpiration(t *testing.T) {
 				// 2. Add Address, everything should work.
 				//-----------------------
 				protocolAddr := tcpip.ProtocolAddress{
-					Protocol: fakeNetNumber,
-					AddressWithPrefix: tcpip.AddressWithPrefix{
-						Address:   localAddr,
-						PrefixLen: fakeDefaultPrefixLen,
-					},
+					Protocol:          fakeNetNumber,
+					AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 				}
 				if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 					t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -1665,7 +1769,7 @@ func TestEndpointExpiration(t *testing.T) {
 				// 5. Take a reference to the endpoint by getting a route. Verify that
 				// we can still send/receive, including sending using the route.
 				//-----------------------
-				r, err := s.FindRoute(0, tcpip.Address{}, remoteAddr, fakeNetNumber, false /* multicastLoop */)
+				r, err := s.FindRoute(0, netip.Addr{}, remoteAddr, fakeNetNumber, false /* multicastLoop */)
 				if err != nil {
 					t.Fatal("FindRoute failed:", err)
 				}
@@ -1744,11 +1848,8 @@ func TestPromiscuousMode(t *testing.T) {
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
@@ -1768,7 +1869,7 @@ func TestPromiscuousMode(t *testing.T) {
 	testRecv(t, fakeNet, localAddrByte, ep, buf)
 
 	// Check that we can't get a route as there is no local address.
-	_, err := s.FindRoute(0, tcpip.Address{}, tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), fakeNetNumber, false /* multicastLoop */)
+	_, err := s.FindRoute(0, netip.Addr{}, netip.AddrFrom4([4]byte{2, 0, 0, 0}), fakeNetNumber, false /* multicastLoop */)
 	if _, ok := err.(*tcpip.ErrNetworkUnreachable); !ok {
 		t.Fatalf("FindRoute returned unexpected error: got = %v, want = %s", err, &tcpip.ErrNetworkUnreachable{})
 	}
@@ -1791,14 +1892,11 @@ func TestExternalSendWithHandleLocal(t *testing.T) {
 		nicID            = 1
 	)
 	var (
-		localAddr = tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-		dstAddr   = tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+		localAddr = netip.AddrFrom4([4]byte{1, 0, 0, 0})
+		dstAddr   = netip.AddrFrom4([4]byte{3, 0, 0, 0})
 	)
 
-	subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	subnet := header.IPv4EmptySubnet
 
 	tests := []struct {
 		name           string
@@ -1840,11 +1938,8 @@ func TestExternalSendWithHandleLocal(t *testing.T) {
 						t.Fatalf("s.CreateNIC(%d, _): %s", nicID, err)
 					}
 					protocolAddr := tcpip.ProtocolAddress{
-						Protocol: fakeNetNumber,
-						AddressWithPrefix: tcpip.AddressWithPrefix{
-							Address:   localAddr,
-							PrefixLen: fakeDefaultPrefixLen,
-						},
+						Protocol:          fakeNetNumber,
+						AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 					}
 					if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -1890,9 +1985,9 @@ func TestExternalSendWithHandleLocal(t *testing.T) {
 }
 
 func TestSpoofingWithAddress(t *testing.T) {
-	localAddr := tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-	nonExistentLocalAddr := tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
-	dstAddr := tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+	localAddr := netip.AddrFrom4([4]byte{1, 0, 0, 0})
+	nonExistentLocalAddr := netip.AddrFrom4([4]byte{2, 0, 0, 0})
+	dstAddr := netip.AddrFrom4([4]byte{3, 0, 0, 0})
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
@@ -1904,22 +1999,16 @@ func TestSpoofingWithAddress(t *testing.T) {
 	}
 
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   localAddr,
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	// With address spoofing disabled, FindRoute does not permit an address
@@ -1964,8 +2053,8 @@ func TestSpoofingWithAddress(t *testing.T) {
 }
 
 func TestSpoofingNoAddress(t *testing.T) {
-	nonExistentLocalAddr := tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-	dstAddr := tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
+	nonExistentLocalAddr := netip.AddrFrom4([4]byte{1, 0, 0, 0})
+	dstAddr := netip.AddrFrom4([4]byte{2, 0, 0, 0})
 
 	s := stack.New(stack.Options{
 		NetworkProtocols: []stack.NetworkProtocolFactory{fakeNetFactory},
@@ -1977,11 +2066,8 @@ func TestSpoofingNoAddress(t *testing.T) {
 	}
 
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	// With address spoofing disabled, FindRoute does not permit an address
@@ -2032,7 +2118,7 @@ func TestOutgoingBroadcastWithEmptyRouteTable(t *testing.T) {
 		}
 	}
 
-	protoAddr := tcpip.ProtocolAddress{Protocol: fakeNetNumber, AddressWithPrefix: tcpip.AddressWithPrefix{Address: header.IPv4Any}}
+	protoAddr := tcpip.ProtocolAddress{Protocol: fakeNetNumber, AddressWithPrefix: netip.MustParsePrefix("0.0.0.0/0")}
 	if err := s.AddProtocolAddress(1, protoAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(1, %+v, {}) failed: %s", protoAddr, err)
 	}
@@ -2058,13 +2144,13 @@ func TestOutgoingBroadcastWithEmptyRouteTable(t *testing.T) {
 }
 
 func TestOutgoingBroadcastWithRouteTable(t *testing.T) {
-	defaultAddr := tcpip.AddressWithPrefix{Address: header.IPv4Any}
+	defaultAddr := netip.MustParsePrefix("0.0.0.0/0")
 	// Local subnet on NIC1: 192.168.1.58/24, gateway 192.168.1.1.
-	nic1Addr := tcpip.AddressWithPrefix{Address: tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")), PrefixLen: 24}
-	nic1Gateway := testutil.MustParse4("192.168.1.1")
+	nic1Addr := netip.MustParsePrefix("192.168.1.58/24")
+	nic1Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	// Local subnet on NIC2: 10.10.10.5/24, gateway 10.10.10.1.
-	nic2Addr := tcpip.AddressWithPrefix{Address: tcpip.AddrFromSlice([]byte("\x0a\x0a\x0a\x05")), PrefixLen: 24}
-	nic2Gateway := testutil.MustParse4("10.10.10.1")
+	nic2Addr := netip.MustParsePrefix("10.10.10.5/24")
+	nic2Gateway := netip.AddrFrom4([4]byte{10, 10, 10, 1})
 
 	// Create a new stack with two NICs.
 	s := stack.New(stack.Options{
@@ -2089,20 +2175,20 @@ func TestOutgoingBroadcastWithRouteTable(t *testing.T) {
 
 	// Set the initial route table.
 	rt := []tcpip.Route{
-		{Destination: nic1Addr.Subnet(), NIC: 1},
-		{Destination: nic2Addr.Subnet(), NIC: 2},
-		{Destination: defaultAddr.Subnet(), Gateway: nic2Gateway, NIC: 2},
-		{Destination: defaultAddr.Subnet(), Gateway: nic1Gateway, NIC: 1},
+		{Destination: nic1Addr.Masked(), NIC: 1},
+		{Destination: nic2Addr.Masked(), NIC: 2},
+		{Destination: defaultAddr.Masked(), Gateway: nic2Gateway, NIC: 2},
+		{Destination: defaultAddr.Masked(), Gateway: nic1Gateway, NIC: 1},
 	}
 	s.SetRouteTable(rt)
 
 	// When an interface is given, the route for a broadcast goes through it.
-	r, err := s.FindRoute(1, nic1Addr.Address, header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
+	r, err := s.FindRoute(1, nic1Addr.Addr(), header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
 	if err != nil {
-		t.Fatalf("FindRoute(1, %v, %v, %d) failed: %v", nic1Addr.Address, header.IPv4Broadcast, fakeNetNumber, err)
+		t.Fatalf("FindRoute(1, %v, %v, %d) failed: %v", nic1Addr.Addr(), header.IPv4Broadcast, fakeNetNumber, err)
 	}
-	if r.LocalAddress() != nic1Addr.Address {
-		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic1Addr.Address)
+	if r.LocalAddress() != nic1Addr.Addr() {
+		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic1Addr.Addr())
 	}
 
 	if r.RemoteAddress() != header.IPv4Broadcast {
@@ -2111,12 +2197,12 @@ func TestOutgoingBroadcastWithRouteTable(t *testing.T) {
 
 	// When an interface is not given, it consults the route table.
 	// 1. Case: Using the default route.
-	r, err = s.FindRoute(0, tcpip.Address{}, header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
+	r, err = s.FindRoute(0, netip.Addr{}, header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
 	if err != nil {
 		t.Fatalf("FindRoute(0, \"\", %s, %d) failed: %s", header.IPv4Broadcast, fakeNetNumber, err)
 	}
-	if r.LocalAddress() != nic2Addr.Address {
-		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic2Addr.Address)
+	if r.LocalAddress() != nic2Addr.Addr() {
+		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic2Addr.Addr())
 	}
 
 	if r.RemoteAddress() != header.IPv4Broadcast {
@@ -2126,17 +2212,17 @@ func TestOutgoingBroadcastWithRouteTable(t *testing.T) {
 	// 2. Case: Having an explicit route for broadcast will select that one.
 	rt = append(
 		[]tcpip.Route{
-			{Destination: header.IPv4Broadcast.WithPrefix().Subnet(), NIC: 1},
+			{Destination: tcpip.FullPrefix(header.IPv4Broadcast).Masked(), NIC: 1},
 		},
 		rt...,
 	)
 	s.SetRouteTable(rt)
-	r, err = s.FindRoute(0, tcpip.Address{}, header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
+	r, err = s.FindRoute(0, netip.Addr{}, header.IPv4Broadcast, fakeNetNumber, false /* multicastLoop */)
 	if err != nil {
 		t.Fatalf("FindRoute(0, \"\", %s, %d) failed: %s", header.IPv4Broadcast, fakeNetNumber, err)
 	}
-	if r.LocalAddress() != nic1Addr.Address {
-		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic1Addr.Address)
+	if r.LocalAddress() != nic1Addr.Addr() {
+		t.Errorf("got Route.LocalAddress() = %s, want = %s", r.LocalAddress(), nic1Addr.Addr())
 	}
 
 	if r.RemoteAddress() != header.IPv4Broadcast {
@@ -2191,7 +2277,7 @@ func TestMulticastOrIPv6LinkLocalNeedsNoRoute(t *testing.T) {
 
 			s.SetRouteTable([]tcpip.Route{})
 
-			var anyAddr tcpip.Address
+			var anyAddr netip.Addr
 			if len(tc.address) == header.IPv4AddressSize {
 				anyAddr = header.IPv4Any
 			} else {
@@ -2201,17 +2287,17 @@ func TestMulticastOrIPv6LinkLocalNeedsNoRoute(t *testing.T) {
 			var want tcpip.Error = &tcpip.ErrNetworkUnreachable{}
 
 			// If there is no endpoint, it won't work.
-			address := tcpip.AddrFromSlice([]byte(tc.address))
+			address, ok := netip.AddrFromSlice([]byte(tc.address))
+			if !ok {
+				t.Fatalf("invalid test address length: %d", len(tc.address))
+			}
 			if _, err := s.FindRoute(1, anyAddr, address, fakeNetNumber, false /* multicastLoop */); err != want {
 				t.Fatalf("got FindRoute(1, %v, %v, %v) = %v, want = %v", anyAddr, address, fakeNetNumber, err, want)
 			}
 
 			protocolAddr := tcpip.ProtocolAddress{
-				Protocol: fakeNetNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   anyAddr,
-					PrefixLen: fakeDefaultPrefixLen,
-				},
+				Protocol:          fakeNetNumber,
+				AddressWithPrefix: netip.PrefixFrom(anyAddr, fakeDefaultPrefixLen),
 			}
 			if err := s.AddProtocolAddress(1, protocolAddr, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
@@ -2280,7 +2366,7 @@ func TestGetMainNICAddressAddPrimaryNonPrimary(t *testing.T) {
 							}
 							// Insert <canBe> primary and <never> never-primary addresses.
 							// Each one will add a network endpoint to the NIC.
-							primaryAddrAdded := make(map[tcpip.AddressWithPrefix]struct{})
+							primaryAddrAdded := make(map[netip.Prefix]struct{})
 							for i := 0; i < canBe+never; i++ {
 								var behavior stack.PrimaryEndpointBehavior
 								if i < canBe {
@@ -2290,12 +2376,15 @@ func TestGetMainNICAddressAddPrimaryNonPrimary(t *testing.T) {
 								}
 								// Add an address and in case of a primary one include a
 								// prefixLen.
-								address := tcpip.AddrFromSlice(bytes.Repeat([]byte{byte(i)}, addrLen))
+								address, ok := netip.AddrFromSlice(bytes.Repeat([]byte{byte(i)}, addrLen))
+								if !ok {
+									t.Fatalf("invalid test address length: %d", addrLen)
+								}
 								properties := stack.AddressProperties{PEB: behavior}
 								if behavior == stack.CanBePrimaryEndpoint {
 									protocolAddress := tcpip.ProtocolAddress{
 										Protocol:          fakeNetNumber,
-										AddressWithPrefix: address.WithPrefix(),
+										AddressWithPrefix: tcpip.FullPrefix(address),
 									}
 									if err := s.AddProtocolAddress(nicID, protocolAddress, properties); err != nil {
 										t.Fatalf("AddProtocolAddress(%d, %+v, %+v): %s", nicID, protocolAddress, properties, err)
@@ -2304,11 +2393,8 @@ func TestGetMainNICAddressAddPrimaryNonPrimary(t *testing.T) {
 									primaryAddrAdded[protocolAddress.AddressWithPrefix] = struct{}{}
 								} else {
 									protocolAddress := tcpip.ProtocolAddress{
-										Protocol: fakeNetNumber,
-										AddressWithPrefix: tcpip.AddressWithPrefix{
-											Address:   address,
-											PrefixLen: fakeDefaultPrefixLen,
-										},
+										Protocol:          fakeNetNumber,
+										AddressWithPrefix: netip.PrefixFrom(address, fakeDefaultPrefixLen),
 									}
 									if err := s.AddProtocolAddress(nicID, protocolAddress, properties); err != nil {
 										t.Fatalf("AddProtocolAddress(%d, %+v, %+v): %s", nicID, protocolAddress, properties, err)
@@ -2324,7 +2410,7 @@ func TestGetMainNICAddressAddPrimaryNonPrimary(t *testing.T) {
 							}
 							if len(primaryAddrAdded) == 0 {
 								// No primary addresses present.
-								if wantAddr := (tcpip.AddressWithPrefix{}); gotAddr != wantAddr {
+								if wantAddr := (netip.Prefix{}); gotAddr != wantAddr {
 									t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, gotAddr, wantAddr)
 								}
 							} else {
@@ -2355,7 +2441,7 @@ func TestGetMainNICAddressErrors(t *testing.T) {
 	// Sanity check with a successful call.
 	if addr, err := s.GetMainNICAddress(nicID, ipv4.ProtocolNumber); err != nil {
 		t.Errorf("s.GetMainNICAddress(%d, %d): %s", nicID, ipv4.ProtocolNumber, err)
-	} else if want := (tcpip.AddressWithPrefix{}); addr != want {
+	} else if want := (netip.Prefix{}); addr != want {
 		t.Errorf("got s.GetMainNICAddress(%d, %d) = %s, want = %s", nicID, ipv4.ProtocolNumber, addr, want)
 	}
 
@@ -2392,19 +2478,16 @@ func TestGetMainNICAddressAddRemove(t *testing.T) {
 
 	for _, tc := range []struct {
 		name      string
-		address   tcpip.Address
+		address   netip.Addr
 		prefixLen int
 	}{
-		{"IPv4", tcpip.AddrFromSlice([]byte("\x01\x01\x01\x01")), 24},
-		{"IPv6", tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")), 116},
+		{"IPv4", netip.AddrFrom4([4]byte{1, 1, 1, 1}), 24},
+		{"IPv6", netip.IPv6Loopback(), 116},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			protocolAddress := tcpip.ProtocolAddress{
-				Protocol: fakeNetNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{
-					Address:   tc.address,
-					PrefixLen: tc.prefixLen,
-				},
+				Protocol:          fakeNetNumber,
+				AddressWithPrefix: netip.PrefixFrom(tc.address, tc.prefixLen),
 			}
 			if err := s.AddProtocolAddress(1, protocolAddress, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(1, %+v, {}): %s", protocolAddress, err)
@@ -2415,12 +2498,12 @@ func TestGetMainNICAddressAddRemove(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			if err := s.RemoveAddress(1, protocolAddress.AddressWithPrefix.Address); err != nil {
+			if err := s.RemoveAddress(1, protocolAddress.AddressWithPrefix.Addr()); err != nil {
 				t.Fatal("RemoveAddress failed:", err)
 			}
 
 			// Check that we get no address after removal.
-			if err := checkGetMainNICAddress(s, 1, fakeNetNumber, tcpip.AddressWithPrefix{}); err != nil {
+			if err := checkGetMainNICAddress(s, 1, fakeNetNumber, netip.Prefix{}); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -2430,9 +2513,13 @@ func TestGetMainNICAddressAddRemove(t *testing.T) {
 // Simple network address generator. Good for 255 addresses.
 type addressGenerator struct{ cnt byte }
 
-func (g *addressGenerator) next(addrLen int) tcpip.Address {
+func (g *addressGenerator) next(addrLen int) netip.Addr {
 	g.cnt++
-	return tcpip.AddrFromSlice(bytes.Repeat([]byte{g.cnt}, addrLen))
+	addr, ok := netip.AddrFromSlice(bytes.Repeat([]byte{g.cnt}, addrLen))
+	if !ok {
+		panic(fmt.Sprintf("invalid address length: %d", addrLen))
+	}
+	return addr
 }
 
 func verifyAddresses(t *testing.T, expectedAddresses, gotAddresses []tcpip.ProtocolAddress) {
@@ -2443,10 +2530,10 @@ func verifyAddresses(t *testing.T, expectedAddresses, gotAddresses []tcpip.Proto
 	}
 
 	sort.Slice(gotAddresses, func(i, j int) bool {
-		return string(gotAddresses[i].AddressWithPrefix.Address.AsSlice()) < string(gotAddresses[j].AddressWithPrefix.Address.AsSlice())
+		return string(gotAddresses[i].AddressWithPrefix.Addr().AsSlice()) < string(gotAddresses[j].AddressWithPrefix.Addr().AsSlice())
 	})
 	sort.Slice(expectedAddresses, func(i, j int) bool {
-		return string(expectedAddresses[i].AddressWithPrefix.Address.AsSlice()) < string(expectedAddresses[j].AddressWithPrefix.Address.AsSlice())
+		return string(expectedAddresses[i].AddressWithPrefix.Addr().AsSlice()) < string(expectedAddresses[j].AddressWithPrefix.Addr().AsSlice())
 	})
 
 	for i, gotAddr := range gotAddresses {
@@ -2487,18 +2574,15 @@ func TestAddProtocolAddress(t *testing.T) {
 							Temporary:  temporary,
 						}
 						protocolAddr := tcpip.ProtocolAddress{
-							Protocol: fakeNetNumber,
-							AddressWithPrefix: tcpip.AddressWithPrefix{
-								Address:   address,
-								PrefixLen: fakeDefaultPrefixLen,
-							},
+							Protocol:          fakeNetNumber,
+							AddressWithPrefix: netip.PrefixFrom(address, fakeDefaultPrefixLen),
 						}
 						if err := s.AddProtocolAddress(nicID, protocolAddr, properties); err != nil {
 							t.Fatalf("AddProtocolAddress(%d, %+v, %+v) failed: %s", nicID, protocolAddr, properties, err)
 						}
 						wantAddresses = append(wantAddresses, tcpip.ProtocolAddress{
 							Protocol:          fakeNetNumber,
-							AddressWithPrefix: tcpip.AddressWithPrefix{Address: address, PrefixLen: fakeDefaultPrefixLen},
+							AddressWithPrefix: netip.PrefixFrom(address, fakeDefaultPrefixLen),
 						})
 					}
 				}
@@ -2611,17 +2695,17 @@ func TestNICStats(t *testing.T) {
 	})
 
 	nics := []struct {
-		addr        tcpip.Address
+		addr        netip.Addr
 		txByteCount int
 		rxByteCount int
 	}{
 		{
-			addr:        tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
+			addr:        netip.AddrFrom4([4]byte{1, 0, 0, 0}),
 			txByteCount: 30,
 			rxByteCount: 10,
 		},
 		{
-			addr:        tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")),
+			addr:        netip.AddrFrom4([4]byte{2, 0, 0, 0}),
 			txByteCount: 50,
 			rxByteCount: 20,
 		},
@@ -2635,22 +2719,16 @@ func TestNICStats(t *testing.T) {
 			t.Fatal("CreateNIC failed: ", err)
 		}
 		protocolAddr := tcpip.ProtocolAddress{
-			Protocol: fakeNetNumber,
-			AddressWithPrefix: tcpip.AddressWithPrefix{
-				Address:   nic.addr,
-				PrefixLen: fakeDefaultPrefixLen,
-			},
+			Protocol:          fakeNetNumber,
+			AddressWithPrefix: netip.PrefixFrom(nic.addr, fakeDefaultPrefixLen),
 		}
 		if err := s.AddProtocolAddress(nicid, protocolAddr, stack.AddressProperties{}); err != nil {
 			t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicid, protocolAddr, err)
 		}
 
 		{
-			subnet, err := tcpip.NewSubnet(nic.addr, tcpip.MaskFrom("\xff\x00\x00\x00"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: nicid}})
+			subnet := netip.PrefixFrom(nic.addr, 8)
+			s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: nicid}})
 		}
 
 		nicStats := s.NICInfo()[nicid].Stats
@@ -2741,6 +2819,42 @@ func TestNICContextPreservation(t *testing.T) {
 	}
 }
 
+func TestNICMulticastPreservation(t *testing.T) {
+	for _, multicast := range []bool{false, true} {
+		t.Run(fmt.Sprintf("multicast=%t", multicast), func(t *testing.T) {
+			s := stack.New(stack.Options{})
+			t.Cleanup(s.Destroy)
+			peer := stack.New(stack.Options{})
+			t.Cleanup(peer.Destroy)
+			const id = tcpip.NICID(1)
+			ep := channel.New(0, 1500, linkAddr1)
+			if err := s.CreateNICWithOptions(id, ep, stack.NICOptions{Multicast: multicast}); err != nil {
+				t.Fatalf("CreateNICWithOptions: %s", err)
+			}
+			if got := s.NICInfo()[id].Flags.Multicast; got != multicast {
+				t.Errorf("NICInfo().Flags.Multicast = %t, want %t", got, multicast)
+			}
+			if err := s.SetNICMulticast(id, !multicast); err != nil {
+				t.Fatalf("SetNICMulticast(%d, %t): %s", id, !multicast, err)
+			}
+			if got := s.NICInfo()[id].Flags.Multicast; got != !multicast {
+				t.Errorf("after SetNICMulticast, NICInfo().Flags.Multicast = %t, want %t", got, !multicast)
+			}
+			newID, err := s.SetNICStack(id, peer)
+			if err != nil {
+				t.Fatalf("SetNICStack: %s", err)
+			}
+			info, ok := peer.SingleNICInfo(newID)
+			if !ok {
+				t.Fatalf("moved NIC %d missing from destination stack", newID)
+			}
+			if got := info.Flags.Multicast; got != !multicast {
+				t.Errorf("moved NIC Flags.Multicast = %t, want %t", got, !multicast)
+			}
+		})
+	}
+}
+
 // TestNICKindPreservation tests the NIC kind is present in NICInfo.
 func TestNICKindPreservation(t *testing.T) {
 	tests := []struct {
@@ -2809,7 +2923,7 @@ func TestNICAutoGenLinkLocalAddr(t *testing.T) {
 		linkAddr     tcpip.LinkAddress
 		iidOpts      ipv6.OpaqueInterfaceIdentifierOptions
 		shouldGen    bool
-		expectedAddr tcpip.Address
+		expectedAddr netip.Addr
 	}{
 		{
 			name:      "Disabled",
@@ -2963,12 +3077,9 @@ func TestNICAutoGenLinkLocalAddr(t *testing.T) {
 				t.Fatalf("s.EnableNIC(%d): %s", nicID, err)
 			}
 
-			var expectedMainAddr tcpip.AddressWithPrefix
+			var expectedMainAddr netip.Prefix
 			if test.shouldGen {
-				expectedMainAddr = tcpip.AddressWithPrefix{
-					Address:   test.expectedAddr,
-					PrefixLen: header.IPv6LinkLocalPrefix.PrefixLen,
-				}
+				expectedMainAddr = netip.PrefixFrom(test.expectedAddr, header.IPv6LinkLocalPrefix.Bits())
 
 				// Should have auto-generated an address and resolved immediately (DAD
 				// is disabled).
@@ -2992,7 +3103,7 @@ func TestNICAutoGenLinkLocalAddr(t *testing.T) {
 			if err := s.DisableNIC(nicID); err != nil {
 				t.Fatalf("s.DisableNIC(%d): %s", nicID, err)
 			}
-			if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{}); err != nil {
+			if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, netip.Prefix{}); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -3039,7 +3150,7 @@ func TestNoLinkLocalAutoGenForLoopbackNIC(t *testing.T) {
 				t.Fatalf("CreateNICWithOptions(%d, _, %+v) = %s", nicID, nicOpts, err)
 			}
 
-			if err := checkGetMainNICAddress(s, 1, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{}); err != nil {
+			if err := checkGetMainNICAddress(s, 1, header.IPv6ProtocolNumber, netip.Prefix{}); err != nil {
 				t.Fatal(err)
 			}
 		})
@@ -3073,7 +3184,7 @@ func TestNICAutoGenAddrDoesDAD(t *testing.T) {
 
 	// Address should not be considered bound to the
 	// NIC yet (DAD ongoing).
-	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{}); err != nil {
+	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, netip.Prefix{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3093,7 +3204,7 @@ func TestNICAutoGenAddrDoesDAD(t *testing.T) {
 		// means something is wrong.
 		t.Fatal("timed out waiting for DAD resolution")
 	}
-	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{Address: linkLocalAddr, PrefixLen: header.IPv6LinkLocalPrefix.PrefixLen}); err != nil {
+	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, netip.PrefixFrom(linkLocalAddr, header.IPv6LinkLocalPrefix.Bits())); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -3125,14 +3236,11 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 				// NeverPrimaryEndpoint, the address should not
 				// be returned by a call to GetMainNICAddress;
 				// else, it should.
-				address1 := tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
+				address1 := netip.AddrFrom4([4]byte{1, 0, 0, 0})
 				properties := stack.AddressProperties{PEB: pi}
 				protocolAddr := tcpip.ProtocolAddress{
-					Protocol: fakeNetNumber,
-					AddressWithPrefix: tcpip.AddressWithPrefix{
-						Address:   address1,
-						PrefixLen: fakeDefaultPrefixLen,
-					},
+					Protocol:          fakeNetNumber,
+					AddressWithPrefix: netip.PrefixFrom(address1, fakeDefaultPrefixLen),
 				}
 				if err := s.AddProtocolAddress(nicID, protocolAddr, properties); err != nil {
 					t.Fatalf("AddProtocolAddress(%d, %+v, %+v): %s", nicID, protocolAddr, properties, err)
@@ -3142,20 +3250,17 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 					t.Fatalf("GetMainNICAddress(%d, %d): %s", nicID, fakeNetNumber, err)
 				}
 				if pi == stack.NeverPrimaryEndpoint {
-					if want := (tcpip.AddressWithPrefix{}); addr != want {
+					if want := (netip.Prefix{}); addr != want {
 						t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr, want)
 
 					}
-				} else if addr.Address != address1 {
-					t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr.Address, address1)
+				} else if addr.Addr() != address1 {
+					t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr.Addr(), address1)
 				}
 
 				{
-					subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-					if err != nil {
-						t.Fatalf("NewSubnet failed: %v", err)
-					}
-					s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+					subnet := header.IPv4EmptySubnet
+					s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 				}
 
 				// Take a route through the address so its ref
@@ -3165,7 +3270,7 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 				// new peb is respected when an address gets
 				// "promoted" to permanent from a
 				// permanentExpired kind.
-				address2 := tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
+				address2 := netip.AddrFrom4([4]byte{2, 0, 0, 0})
 				r, err := s.FindRoute(nicID, address1, address2, fakeNetNumber, false)
 				if err != nil {
 					t.Fatalf("FindRoute(%d, %s, %s, %d, false): %s", nicID, address1, address2, fakeNetNumber, err)
@@ -3183,13 +3288,10 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 
 				// Add some other address with peb set to
 				// FirstPrimaryEndpoint.
-				address3 := tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+				address3 := netip.AddrFrom4([4]byte{3, 0, 0, 0})
 				protocolAddr3 := tcpip.ProtocolAddress{
-					Protocol: fakeNetNumber,
-					AddressWithPrefix: tcpip.AddressWithPrefix{
-						Address:   address3,
-						PrefixLen: fakeDefaultPrefixLen,
-					},
+					Protocol:          fakeNetNumber,
+					AddressWithPrefix: netip.PrefixFrom(address3, fakeDefaultPrefixLen),
 				}
 				properties = stack.AddressProperties{PEB: stack.FirstPrimaryEndpoint}
 				if err := s.AddProtocolAddress(nicID, protocolAddr3, properties); err != nil {
@@ -3200,38 +3302,35 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 				// make sure the new peb was respected.
 				// (The address should just be promoted now).
 				protocolAddr1 := tcpip.ProtocolAddress{
-					Protocol: fakeNetNumber,
-					AddressWithPrefix: tcpip.AddressWithPrefix{
-						Address:   address1,
-						PrefixLen: fakeDefaultPrefixLen,
-					},
+					Protocol:          fakeNetNumber,
+					AddressWithPrefix: netip.PrefixFrom(address1, fakeDefaultPrefixLen),
 				}
 				properties = stack.AddressProperties{PEB: ps}
 				if err := s.AddProtocolAddress(nicID, protocolAddr1, properties); err != nil {
 					t.Fatalf("AddProtocolAddress(%d, %+v, %+v): %s", nicID, protocolAddr1, properties, err)
 				}
-				var primaryAddrs []tcpip.Address
+				var primaryAddrs []netip.Addr
 				for _, pa := range s.NICInfo()[nicID].ProtocolAddresses {
-					primaryAddrs = append(primaryAddrs, pa.AddressWithPrefix.Address)
+					primaryAddrs = append(primaryAddrs, pa.AddressWithPrefix.Addr())
 				}
-				var expectedList []tcpip.Address
+				var expectedList []netip.Addr
 				switch ps {
 				case stack.FirstPrimaryEndpoint:
-					expectedList = []tcpip.Address{
-						tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
-						tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00")),
+					expectedList = []netip.Addr{
+						netip.AddrFrom4([4]byte{1, 0, 0, 0}),
+						netip.AddrFrom4([4]byte{3, 0, 0, 0}),
 					}
 				case stack.CanBePrimaryEndpoint:
-					expectedList = []tcpip.Address{
-						tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00")),
-						tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
+					expectedList = []netip.Addr{
+						netip.AddrFrom4([4]byte{3, 0, 0, 0}),
+						netip.AddrFrom4([4]byte{1, 0, 0, 0}),
 					}
 				case stack.NeverPrimaryEndpoint:
-					expectedList = []tcpip.Address{
-						tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00")),
+					expectedList = []netip.Addr{
+						netip.AddrFrom4([4]byte{3, 0, 0, 0}),
 					}
 				}
-				if !cmp.Equal(primaryAddrs, expectedList) {
+				if !slices.Equal(primaryAddrs, expectedList) {
 					t.Fatalf("got NIC's primary addresses = %v, want = %v", primaryAddrs, expectedList)
 				}
 
@@ -3248,12 +3347,12 @@ func TestNewPEBOnPromotionToPermanent(t *testing.T) {
 					t.Fatalf("GetMainNICAddress(%d, %d): %s", nicID, fakeNetNumber, err)
 				}
 				if ps == stack.NeverPrimaryEndpoint {
-					if want := (tcpip.AddressWithPrefix{}); addr != want {
+					if want := (netip.Prefix{}); addr != want {
 						t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr, want)
 					}
 				} else {
-					if addr.Address != address1 {
-						t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr.Address, address1)
+					if addr.Addr() != address1 {
+						t.Fatalf("got GetMainNICAddress(%d, %d) = %s, want = %s", nicID, fakeNetNumber, addr.Addr(), address1)
 					}
 				}
 			})
@@ -3268,20 +3367,20 @@ func TestIPv6SourceAddressSelectionScopeAndSameAddress(t *testing.T) {
 	)
 
 	var (
-		linkLocalAddr1         = testutil.MustParse6("fe80::1")
-		linkLocalAddr2         = testutil.MustParse6("fe80::2")
-		linkLocalMulticastAddr = testutil.MustParse6("ff02::1")
-		uniqueLocalAddr1       = testutil.MustParse6("fc00::1")
-		uniqueLocalAddr2       = testutil.MustParse6("fd00::2")
-		globalAddr1            = testutil.MustParse6("a000::1")
-		globalAddr2            = testutil.MustParse6("a000::2")
-		globalAddr3            = testutil.MustParse6("a000::3")
-		ipv4MappedIPv6Addr1    = testutil.MustParse6("::ffff:0.0.0.1")
-		ipv4MappedIPv6Addr2    = testutil.MustParse6("::ffff:0.0.0.2")
-		toredoAddr1            = testutil.MustParse6("2001::1")
-		toredoAddr2            = testutil.MustParse6("2001::2")
-		ipv6ToIPv4Addr1        = testutil.MustParse6("2002::1")
-		ipv6ToIPv4Addr2        = testutil.MustParse6("2002::2")
+		linkLocalAddr1         = netip.MustParseAddr("fe80::1")
+		linkLocalAddr2         = netip.MustParseAddr("fe80::2")
+		linkLocalMulticastAddr = netip.MustParseAddr("ff02::1")
+		uniqueLocalAddr1       = netip.MustParseAddr("fc00::1")
+		uniqueLocalAddr2       = netip.MustParseAddr("fd00::2")
+		globalAddr1            = netip.MustParseAddr("a000::1")
+		globalAddr2            = netip.MustParseAddr("a000::2")
+		globalAddr3            = netip.MustParseAddr("a000::3")
+		ipv4MappedIPv6Addr1    = netip.MustParseAddr("::ffff:0.0.0.1")
+		ipv4MappedIPv6Addr2    = netip.MustParseAddr("::ffff:0.0.0.2")
+		toredoAddr1            = netip.MustParseAddr("2001::1")
+		toredoAddr2            = netip.MustParseAddr("2001::2")
+		ipv6ToIPv4Addr1        = netip.MustParseAddr("2002::1")
+		ipv6ToIPv4Addr2        = netip.MustParseAddr("2002::2")
 	)
 
 	prefix1, _, stableGlobalAddr1 := prefixSubnetAddr(0, linkAddr1)
@@ -3289,22 +3388,22 @@ func TestIPv6SourceAddressSelectionScopeAndSameAddress(t *testing.T) {
 
 	var tempIIDHistory [header.IIDSize]byte
 	header.InitialTempIID(tempIIDHistory[:], nil, nicID)
-	tempGlobalAddr1 := header.GenerateTempIPv6SLAACAddr(tempIIDHistory[:], stableGlobalAddr1.Address).Address
-	tempGlobalAddr2 := header.GenerateTempIPv6SLAACAddr(tempIIDHistory[:], stableGlobalAddr2.Address).Address
+	tempGlobalAddr1 := header.GenerateTempIPv6SLAACAddr(tempIIDHistory[:], stableGlobalAddr1.Addr()).Addr()
+	tempGlobalAddr2 := header.GenerateTempIPv6SLAACAddr(tempIIDHistory[:], stableGlobalAddr2.Addr()).Addr()
 
 	type addressWithProperties struct {
-		addr       tcpip.Address
+		addr       netip.Addr
 		properties stack.AddressProperties
 	}
 
 	// Rule 3 is also tested by NDP's AutoGenAddr test.
 	tests := []struct {
 		name                                   string
-		slaacPrefixForTempAddrBeforeNICAddrAdd tcpip.AddressWithPrefix
+		slaacPrefixForTempAddrBeforeNICAddrAdd netip.Prefix
 		nicAddrs                               []addressWithProperties
-		slaacPrefixForTempAddrAfterNICAddrAdd  tcpip.AddressWithPrefix
-		remoteAddr                             tcpip.Address
-		expectedLocalAddr                      tcpip.Address
+		slaacPrefixForTempAddrAfterNICAddrAdd  netip.Prefix
+		remoteAddr                             netip.Addr
+		expectedLocalAddr                      netip.Addr
 	}{
 		// Test Rule 1 of RFC 6724 section 5 (prefer same address).
 		{
@@ -3677,21 +3776,21 @@ func TestIPv6SourceAddressSelectionScopeAndSameAddress(t *testing.T) {
 				t.Fatalf("CreateNIC(%d, _) = %s", nicID, err)
 			}
 
-			if test.slaacPrefixForTempAddrBeforeNICAddrAdd != (tcpip.AddressWithPrefix{}) {
+			if test.slaacPrefixForTempAddrBeforeNICAddrAdd != (netip.Prefix{}) {
 				e.InjectInbound(header.IPv6ProtocolNumber, raBufWithPI(llAddr3, 0, test.slaacPrefixForTempAddrBeforeNICAddrAdd, true, true, lifetimeSeconds, lifetimeSeconds))
 			}
 
 			for _, a := range test.nicAddrs {
 				protocolAddr := tcpip.ProtocolAddress{
 					Protocol:          ipv6.ProtocolNumber,
-					AddressWithPrefix: a.addr.WithPrefix(),
+					AddressWithPrefix: tcpip.FullPrefix(a.addr),
 				}
 				if err := s.AddProtocolAddress(nicID, protocolAddr, a.properties); err != nil {
 					t.Fatalf("AddProtocolAddress(%d, %+v, %+v): %s", nicID, protocolAddr, a.properties, err)
 				}
 			}
 
-			if test.slaacPrefixForTempAddrAfterNICAddrAdd != (tcpip.AddressWithPrefix{}) {
+			if test.slaacPrefixForTempAddrAfterNICAddrAdd != (netip.Prefix{}) {
 				e.InjectInbound(header.IPv6ProtocolNumber, raBufWithPI(llAddr3, 0, test.slaacPrefixForTempAddrAfterNICAddrAdd, true, true, lifetimeSeconds, lifetimeSeconds))
 			}
 
@@ -3709,13 +3808,13 @@ func TestIPv6SourceAddressSelectionScopeAndSameAddress(t *testing.T) {
 				t.Fatal("network endpoint is not addressable")
 			}
 
-			addressEP := addressableEndpoint.AcquireOutgoingPrimaryAddress(test.remoteAddr, tcpip.Address{} /* srcHint */, false /* allowExpired */)
+			addressEP := addressableEndpoint.AcquireOutgoingPrimaryAddress(test.remoteAddr, netip.Addr{} /* srcHint */, false /* allowExpired */)
 			if addressEP == nil {
 				t.Fatal("expected a non-nil address endpoint")
 			}
 			defer addressEP.DecRef()
 
-			if got := addressEP.AddressWithPrefix().Address; got != test.expectedLocalAddr {
+			if got := addressEP.AddressWithPrefix().Addr(); got != test.expectedLocalAddr {
 				t.Errorf("got local address = %s, want = %s", got, test.expectedLocalAddr)
 			}
 		})
@@ -3725,11 +3824,8 @@ func TestIPv6SourceAddressSelectionScopeAndSameAddress(t *testing.T) {
 func TestAddRemoveIPv4BroadcastAddressOnNICEnableDisable(t *testing.T) {
 	const nicID = 1
 	broadcastAddr := tcpip.ProtocolAddress{
-		Protocol: header.IPv4ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   header.IPv4Broadcast,
-			PrefixLen: 32,
-		},
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("255.255.255.255/32"),
 	}
 
 	e := loopback.New()
@@ -3795,7 +3891,7 @@ func TestLeaveIPv6SolicitedNodeAddrBeforeAddrRemoval(t *testing.T) {
 
 	protocolAddr := tcpip.ProtocolAddress{
 		Protocol:          ipv6.ProtocolNumber,
-		AddressWithPrefix: addr1.WithPrefix(),
+		AddressWithPrefix: tcpip.FullPrefix(addr1),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
@@ -3833,7 +3929,7 @@ func TestJoinLeaveMulticastOnNICEnableDisable(t *testing.T) {
 	tests := []struct {
 		name  string
 		proto tcpip.NetworkProtocolNumber
-		addr  tcpip.Address
+		addr  netip.Addr
 	}{
 		{
 			name:  "IPv6 All-Nodes",
@@ -3947,11 +4043,8 @@ func TestDoDADWhenNICEnabled(t *testing.T) {
 	}
 
 	addr := tcpip.ProtocolAddress{
-		Protocol: header.IPv6ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   llAddr1,
-			PrefixLen: 128,
-		},
+		Protocol:          header.IPv6ProtocolNumber,
+		AddressWithPrefix: netip.PrefixFrom(llAddr1, 128),
 	}
 	if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, addr, err)
@@ -3963,7 +4056,7 @@ func TestDoDADWhenNICEnabled(t *testing.T) {
 	}
 
 	// Address should be tentative so it should not be a main address.
-	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{}); err != nil {
+	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, netip.Prefix{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3976,7 +4069,7 @@ func TestDoDADWhenNICEnabled(t *testing.T) {
 	}
 
 	// Address should not be considered bound to the NIC yet (DAD ongoing).
-	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, tcpip.AddressWithPrefix{}); err != nil {
+	if err := checkGetMainNICAddress(s, nicID, header.IPv6ProtocolNumber, netip.Prefix{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -3984,7 +4077,7 @@ func TestDoDADWhenNICEnabled(t *testing.T) {
 	clock.Advance(dadTransmits * retransmitTimer)
 	select {
 	case e := <-ndpDisp.dadC:
-		if diff := checkDADEvent(e, nicID, addr.AddressWithPrefix.Address, &stack.DADSucceeded{}); diff != "" {
+		if diff := checkDADEvent(e, nicID, addr.AddressWithPrefix.Addr(), &stack.DADSucceeded{}); diff != "" {
 			t.Errorf("dad event mismatch (-want +got):\n%s", diff)
 		}
 	default:
@@ -4096,52 +4189,40 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 		nicID1           = 1
 	)
 
-	defaultAddr := tcpip.AddressWithPrefix{
-		Address:   header.IPv4Any,
-		PrefixLen: 0,
-	}
-	defaultSubnet := defaultAddr.Subnet()
-	ipv4Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 24,
-	}
-	ipv4Subnet := ipv4Addr.Subnet()
-	ipv4SubnetBcast := ipv4Subnet.Broadcast()
-	ipv4Gateway := testutil.MustParse4("192.168.1.1")
-	ipv4AddrPrefix31 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 31,
-	}
-	ipv4Subnet31 := ipv4AddrPrefix31.Subnet()
-	ipv4Subnet31Bcast := ipv4Subnet31.Broadcast()
-	ipv4AddrPrefix32 := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\xc0\xa8\x01\x3a")),
-		PrefixLen: 32,
-	}
-	ipv4Subnet32 := ipv4AddrPrefix32.Subnet()
-	ipv4Subnet32Bcast := ipv4Subnet32.Broadcast()
-	ipv6Addr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x20\x0a\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")),
-		PrefixLen: 64,
-	}
-	ipv6Subnet := ipv6Addr.Subnet()
-	ipv6SubnetBcast := ipv6Subnet.Broadcast()
-	remNetAddr := tcpip.AddressWithPrefix{
-		Address:   tcpip.AddrFromSlice([]byte("\x64\x0a\x7b\x18")),
-		PrefixLen: 24,
-	}
-	remNetSubnet := remNetAddr.Subnet()
-	remNetSubnetBcast := remNetSubnet.Broadcast()
+	defaultAddr := netip.MustParsePrefix("0.0.0.0/0")
+
+	defaultSubnet := defaultAddr.Masked()
+	ipv4Addr := netip.MustParsePrefix("192.168.1.58/24")
+
+	ipv4Subnet := ipv4Addr.Masked()
+	ipv4SubnetBcast := header.IPv4SubnetBroadcast(ipv4Subnet)
+	ipv4Gateway := netip.AddrFrom4([4]byte{192, 168, 1, 1})
+	ipv4AddrPrefix31 := netip.MustParsePrefix("192.168.1.58/31")
+
+	ipv4Subnet31 := ipv4AddrPrefix31.Masked()
+	ipv4Subnet31Bcast := header.IPv4SubnetBroadcast(ipv4Subnet31)
+	ipv4AddrPrefix32 := netip.MustParsePrefix("192.168.1.58/32")
+
+	ipv4Subnet32 := ipv4AddrPrefix32.Masked()
+	ipv4Subnet32Bcast := header.IPv4SubnetBroadcast(ipv4Subnet32)
+	ipv6Addr := netip.MustParsePrefix("200a::1/64")
+
+	ipv6Subnet := ipv6Addr.Masked()
+	ipv6SubnetBcast := netip.MustParseAddr("200a::ffff:ffff:ffff:ffff")
+	remNetAddr := netip.MustParsePrefix("100.10.123.24/24")
+
+	remNetSubnet := remNetAddr.Masked()
+	remNetSubnetBcast := header.IPv4SubnetBroadcast(remNetSubnet)
 
 	tests := []struct {
 		name                      string
 		nicAddr                   tcpip.ProtocolAddress
 		routes                    []tcpip.Route
-		remoteAddr                tcpip.Address
-		expectedLocalAddress      tcpip.Address
-		expectedRemoteAddress     tcpip.Address
+		remoteAddr                netip.Addr
+		expectedLocalAddress      netip.Addr
+		expectedRemoteAddress     netip.Addr
 		expectedRemoteLinkAddress tcpip.LinkAddress
-		expectedNextHop           tcpip.Address
+		expectedNextHop           netip.Addr
 		expectedNetProto          tcpip.NetworkProtocolNumber
 		expectedLoop              stack.PacketLooping
 	}{
@@ -4159,7 +4240,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:                ipv4SubnetBcast,
-			expectedLocalAddress:      ipv4Addr.Address,
+			expectedLocalAddress:      ipv4Addr.Addr(),
 			expectedRemoteAddress:     ipv4SubnetBcast,
 			expectedRemoteLinkAddress: header.EthernetBroadcastAddress,
 			expectedNetProto:          header.IPv4ProtocolNumber,
@@ -4180,7 +4261,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:            ipv4Subnet31Bcast,
-			expectedLocalAddress:  ipv4AddrPrefix31.Address,
+			expectedLocalAddress:  ipv4AddrPrefix31.Addr(),
 			expectedRemoteAddress: ipv4Subnet31Bcast,
 			expectedNetProto:      header.IPv4ProtocolNumber,
 			expectedLoop:          stack.PacketOut,
@@ -4200,7 +4281,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:            ipv4Subnet32Bcast,
-			expectedLocalAddress:  ipv4AddrPrefix32.Address,
+			expectedLocalAddress:  ipv4AddrPrefix32.Addr(),
 			expectedRemoteAddress: ipv4Subnet32Bcast,
 			expectedNetProto:      header.IPv4ProtocolNumber,
 			expectedLoop:          stack.PacketOut,
@@ -4219,7 +4300,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:            ipv6SubnetBcast,
-			expectedLocalAddress:  ipv6Addr.Address,
+			expectedLocalAddress:  ipv6Addr.Addr(),
 			expectedRemoteAddress: ipv6SubnetBcast,
 			expectedNetProto:      header.IPv6ProtocolNumber,
 			expectedLoop:          stack.PacketOut,
@@ -4240,7 +4321,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:            remNetSubnetBcast,
-			expectedLocalAddress:  ipv4Addr.Address,
+			expectedLocalAddress:  ipv4Addr.Addr(),
 			expectedRemoteAddress: remNetSubnetBcast,
 			expectedNextHop:       ipv4Gateway,
 			expectedNetProto:      header.IPv4ProtocolNumber,
@@ -4263,7 +4344,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				},
 			},
 			remoteAddr:            remNetSubnetBcast,
-			expectedLocalAddress:  ipv4Addr.Address,
+			expectedLocalAddress:  ipv4Addr.Addr(),
 			expectedRemoteAddress: remNetSubnetBcast,
 			expectedNextHop:       ipv4Gateway,
 			expectedNetProto:      header.IPv4ProtocolNumber,
@@ -4288,7 +4369,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 			s.SetRouteTable(test.routes)
 
 			var netProto tcpip.NetworkProtocolNumber
-			switch l := test.remoteAddr.Len(); l {
+			switch l := test.remoteAddr.BitLen() / 8; l {
 			case header.IPv4AddressSize:
 				netProto = header.IPv4ProtocolNumber
 			case header.IPv6AddressSize:
@@ -4297,7 +4378,7 @@ func TestOutgoingSubnetBroadcast(t *testing.T) {
 				t.Fatalf("got unexpected address length = %d bytes", l)
 			}
 
-			r, err := s.FindRoute(unspecifiedNICID, tcpip.Address{} /* localAddr */, test.remoteAddr, netProto, false /* multicastLoop */)
+			r, err := s.FindRoute(unspecifiedNICID, netip.Addr{} /* localAddr */, test.remoteAddr, netProto, false /* multicastLoop */)
 			if err != nil {
 				t.Fatalf("FindRoute(%d, '', %s, %d): %s", unspecifiedNICID, test.remoteAddr, netProto, err)
 			}
@@ -4338,11 +4419,8 @@ func TestResolveWith(t *testing.T) {
 		t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
 	}
 	addr := tcpip.ProtocolAddress{
-		Protocol: header.IPv4ProtocolNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFrom4Slice([]byte{192, 168, 1, 58}),
-			PrefixLen: 24,
-		},
+		Protocol:          header.IPv4ProtocolNumber,
+		AddressWithPrefix: netip.MustParsePrefix("192.168.1.58/24"),
 	}
 	if err := s.AddProtocolAddress(nicID, addr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, addr, err)
@@ -4350,8 +4428,8 @@ func TestResolveWith(t *testing.T) {
 
 	s.SetRouteTable([]tcpip.Route{{Destination: header.IPv4EmptySubnet, NIC: nicID}})
 
-	remoteAddr := tcpip.AddrFrom4Slice([]byte{192, 168, 1, 59})
-	r, err := s.FindRoute(unspecifiedNICID, tcpip.Address{} /* localAddr */, remoteAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
+	remoteAddr := netip.AddrFrom4([4]byte{192, 168, 1, 59})
+	r, err := s.FindRoute(unspecifiedNICID, netip.Addr{} /* localAddr */, remoteAddr, header.IPv4ProtocolNumber, false /* multicastLoop */)
 	if err != nil {
 		t.Fatalf("FindRoute(%d, '', %s, %d): %s", unspecifiedNICID, remoteAddr, header.IPv4ProtocolNumber, err)
 	}
@@ -4376,8 +4454,8 @@ func TestRouteReleaseAfterAddrRemoval(t *testing.T) {
 		nicID = 1
 	)
 	var (
-		localAddr  = tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-		remoteAddr = tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
+		localAddr  = netip.AddrFrom4([4]byte{1, 0, 0, 0})
+		remoteAddr = netip.AddrFrom4([4]byte{2, 0, 0, 0})
 	)
 
 	s := stack.New(stack.Options{
@@ -4389,21 +4467,15 @@ func TestRouteReleaseAfterAddrRemoval(t *testing.T) {
 		t.Fatalf("CreateNIC(%d, _): %s", nicID, err)
 	}
 	protocolAddr := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   localAddr,
-			PrefixLen: fakeDefaultPrefixLen,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.PrefixFrom(localAddr, fakeDefaultPrefixLen),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddr, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddr, err)
 	}
 	{
-		subnet, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}})
+		subnet := header.IPv4EmptySubnet
+		s.SetRouteTable([]tcpip.Route{{Destination: subnet, Gateway: netip.IPv4Unspecified(), NIC: 1}})
 	}
 
 	r, err := s.FindRoute(nicID, localAddr, remoteAddr, fakeNetNumber, false /* multicastLoop */)
@@ -4478,11 +4550,8 @@ func TestGetMainNICAddressWhenNICDisabled(t *testing.T) {
 	}
 
 	protocolAddress := tcpip.ProtocolAddress{
-		Protocol: fakeNetNumber,
-		AddressWithPrefix: tcpip.AddressWithPrefix{
-			Address:   tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")),
-			PrefixLen: 32,
-		},
+		Protocol:          fakeNetNumber,
+		AddressWithPrefix: netip.MustParsePrefix("1.0.0.0/32"),
 	}
 	if err := s.AddProtocolAddress(nicID, protocolAddress, stack.AddressProperties{}); err != nil {
 		t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID, protocolAddress, err)
@@ -4505,73 +4574,70 @@ func TestGetMainNICAddressWhenNICDisabled(t *testing.T) {
 // TestAddRoute tests Stack.AddRoute
 func TestAddRoute(t *testing.T) {
 	s := stack.New(stack.Options{})
-
-	subnet1, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	subnet2, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00")), tcpip.MaskFrom("\xff\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
-
 	expected := []tcpip.Route{
-		{Destination: subnet2, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
-		{Destination: subnet1, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
+		{Destination: netip.MustParsePrefix("1.0.0.0/8"), NIC: 1},
+		{Destination: header.IPv4EmptySubnet, NIC: 1},
 	}
-
-	// Initialize the route table with one route.
-	s.SetRouteTable([]tcpip.Route{expected[0]})
-
-	// Add another route.
-	s.AddRoute(expected[1])
-
-	rt := s.GetRouteTable()
-	if got, want := len(rt), len(expected); got != want {
-		t.Fatalf("Unexpected route table length got = %d, want = %d", got, want)
-	}
-	for i, route := range rt {
-		if got, want := route, expected[i]; !got.Equal(want) {
-			t.Fatalf("Unexpected route got = %#v, want = %#v", got, want)
+	checkRoutes := func() {
+		t.Helper()
+		routes := s.GetRouteTable()
+		if len(routes) != len(expected) {
+			t.Fatalf("GetRouteTable() = %+v, want %+v", routes, expected)
+		}
+		for i, got := range routes {
+			want := expected[i]
+			if got.Destination != want.Destination || got.NIC != want.NIC || got.Gateway != want.Gateway {
+				t.Errorf("route %d = %+v, want %+v", i, got, want)
+			}
 		}
 	}
+
+	// Both insertion paths must mask host bits and retain prefix ordering.
+	s.SetRouteTable([]tcpip.Route{{Destination: netip.MustParsePrefix("1.2.3.4/8"), NIC: 1}})
+	s.AddRoute(tcpip.Route{Destination: netip.MustParsePrefix("192.0.2.1/0"), NIC: 1})
+	checkRoutes()
+
+	// Different host bits identify the same route for replacement and removal.
+	replacement := tcpip.Route{
+		Destination: netip.MustParsePrefix("1.9.8.7/8"),
+		Gateway:     netip.AddrFrom4([4]byte{1, 0, 0, 2}),
+		NIC:         1,
+	}
+	s.ReplaceRoute(replacement)
+	expected[0].Gateway = replacement.Gateway
+	checkRoutes()
+	if got := s.RemoveRoutes(func(route tcpip.Route) bool { return route.Equal(replacement) }); got != 1 {
+		t.Fatalf("RemoveRoutes() removed %d routes, want 1", got)
+	}
+	expected = expected[1:]
+	checkRoutes()
 }
 
 // TestRemoveRoutes tests Stack.RemoveRoutes
 func TestRemoveRoutes(t *testing.T) {
 	s := stack.New(stack.Options{})
 
-	addressToRemove := tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-	subnet1, err := tcpip.NewSubnet(addressToRemove, tcpip.MaskFrom("\xff\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	addressToRemove := netip.AddrFrom4([4]byte{1, 0, 0, 0})
+	subnet1 := netip.PrefixFrom(addressToRemove, 8)
 
-	subnet2, err := tcpip.NewSubnet(addressToRemove, tcpip.MaskFrom("\xff\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	subnet2 := netip.PrefixFrom(addressToRemove, 8)
 
-	subnet3, err := tcpip.NewSubnet(tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00")), tcpip.MaskFrom("\xff\x00\x00\x00"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	subnet3 := netip.MustParsePrefix("2.0.0.0/8")
 
 	routeList := []tcpip.Route{
-		{Destination: subnet1, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
-		{Destination: subnet2, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
-		{Destination: subnet3, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1},
+		{Destination: subnet1, Gateway: netip.IPv4Unspecified(), NIC: 1},
+		{Destination: subnet2, Gateway: netip.IPv4Unspecified(), NIC: 1},
+		{Destination: subnet3, Gateway: netip.IPv4Unspecified(), NIC: 1},
 	}
 	// Initialize the route table with three routes.
 	s.SetRouteTable(routeList)
 
 	// Remove routes with the specific address.
 	removed := s.RemoveRoutes(func(r tcpip.Route) bool {
-		return r.Destination.ID() == addressToRemove
+		return r.Destination.Addr() == addressToRemove
 	})
 
-	expected := []tcpip.Route{{Destination: subnet3, Gateway: tcpip.AddrFromSlice([]byte("\x00\x00\x00\x00")), NIC: 1}}
+	expected := []tcpip.Route{{Destination: subnet3, Gateway: netip.IPv4Unspecified(), NIC: 1}}
 	rt := s.GetRouteTable()
 	if got, want := len(rt), len(expected); got != want {
 		t.Fatalf("Unexpected route table length got = %d, want = %d", got, want)
@@ -4593,50 +4659,50 @@ func TestFindRouteWithForwarding(t *testing.T) {
 		nicID2 = 2
 	)
 	var (
-		nic1Addr   = tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-		nic2Addr   = tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
-		remoteAddr = tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+		nic1Addr   = netip.AddrFrom4([4]byte{1, 0, 0, 0})
+		nic2Addr   = netip.AddrFrom4([4]byte{2, 0, 0, 0})
+		remoteAddr = netip.AddrFrom4([4]byte{3, 0, 0, 0})
 	)
 
 	type netCfg struct {
 		proto              tcpip.NetworkProtocolNumber
 		factory            stack.NetworkProtocolFactory
-		nic1AddrWithPrefix tcpip.AddressWithPrefix
-		nic2AddrWithPrefix tcpip.AddressWithPrefix
-		remoteAddr         tcpip.Address
+		nic1AddrWithPrefix netip.Prefix
+		nic2AddrWithPrefix netip.Prefix
+		remoteAddr         netip.Addr
 	}
 
 	fakeNetCfg := netCfg{
 		proto:              fakeNetNumber,
 		factory:            fakeNetFactory,
-		nic1AddrWithPrefix: tcpip.AddressWithPrefix{Address: nic1Addr, PrefixLen: fakeDefaultPrefixLen},
-		nic2AddrWithPrefix: tcpip.AddressWithPrefix{Address: nic2Addr, PrefixLen: fakeDefaultPrefixLen},
+		nic1AddrWithPrefix: netip.PrefixFrom(nic1Addr, fakeDefaultPrefixLen),
+		nic2AddrWithPrefix: netip.PrefixFrom(nic2Addr, fakeDefaultPrefixLen),
 		remoteAddr:         remoteAddr,
 	}
 
-	globalIPv6Addr1 := tcpip.AddrFrom16Slice(net.ParseIP("a::1").To16())
-	globalIPv6Addr2 := tcpip.AddrFrom16Slice(net.ParseIP("a::2").To16())
+	globalIPv6Addr1 := netip.MustParseAddr("a::1")
+	globalIPv6Addr2 := netip.MustParseAddr("a::2")
 
 	ipv6LinkLocalNIC1WithGlobalRemote := netCfg{
 		proto:              ipv6.ProtocolNumber,
 		factory:            ipv6.NewProtocol,
-		nic1AddrWithPrefix: llAddr1.WithPrefix(),
-		nic2AddrWithPrefix: globalIPv6Addr2.WithPrefix(),
+		nic1AddrWithPrefix: tcpip.FullPrefix(llAddr1),
+		nic2AddrWithPrefix: tcpip.FullPrefix(globalIPv6Addr2),
 		remoteAddr:         globalIPv6Addr1,
 	}
 	ipv6GlobalNIC1WithLinkLocalRemote := netCfg{
 		proto:              ipv6.ProtocolNumber,
 		factory:            ipv6.NewProtocol,
-		nic1AddrWithPrefix: globalIPv6Addr1.WithPrefix(),
-		nic2AddrWithPrefix: llAddr1.WithPrefix(),
+		nic1AddrWithPrefix: tcpip.FullPrefix(globalIPv6Addr1),
+		nic2AddrWithPrefix: tcpip.FullPrefix(llAddr1),
 		remoteAddr:         llAddr2,
 	}
 	ipv6GlobalNIC1WithLinkLocalMulticastRemote := netCfg{
 		proto:              ipv6.ProtocolNumber,
 		factory:            ipv6.NewProtocol,
-		nic1AddrWithPrefix: globalIPv6Addr1.WithPrefix(),
-		nic2AddrWithPrefix: globalIPv6Addr2.WithPrefix(),
-		remoteAddr:         tcpip.AddrFromSlice([]byte("\xff\x02\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x01")),
+		nic1AddrWithPrefix: tcpip.FullPrefix(globalIPv6Addr1),
+		nic2AddrWithPrefix: tcpip.FullPrefix(globalIPv6Addr2),
+		remoteAddr:         netip.MustParseAddr("ff02::1"),
 	}
 
 	tests := []struct {
@@ -4646,7 +4712,7 @@ func TestFindRouteWithForwarding(t *testing.T) {
 		forwardingEnabled bool
 
 		addrNIC             tcpip.NICID
-		localAddrWithPrefix tcpip.AddressWithPrefix
+		localAddrWithPrefix netip.Prefix
 
 		findRouteErr          tcpip.Error
 		dependentOnForwarding bool
@@ -4897,22 +4963,22 @@ func TestFindRouteWithForwarding(t *testing.T) {
 				t.Fatalf("SetForwardingDefaultAndAllNICs(%d, %t): %s", test.netCfg.proto, test.forwardingEnabled, err)
 			}
 
-			s.SetRouteTable([]tcpip.Route{{Destination: test.netCfg.remoteAddr.WithPrefix().Subnet(), NIC: nicID2}})
+			s.SetRouteTable([]tcpip.Route{{Destination: tcpip.FullPrefix(test.netCfg.remoteAddr).Masked(), NIC: nicID2}})
 
-			r, err := s.FindRoute(test.addrNIC, test.localAddrWithPrefix.Address, test.netCfg.remoteAddr, test.netCfg.proto, false /* multicastLoop */)
+			r, err := s.FindRoute(test.addrNIC, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, false /* multicastLoop */)
 			if err == nil {
 				defer r.Release()
 			}
 			if diff := cmp.Diff(test.findRouteErr, err); diff != "" {
-				t.Fatalf("unexpected error from FindRoute(%d, %s, %s, %d, false), (-want, +got):\n%s", test.addrNIC, test.localAddrWithPrefix.Address, test.netCfg.remoteAddr, test.netCfg.proto, diff)
+				t.Fatalf("unexpected error from FindRoute(%d, %s, %s, %d, false), (-want, +got):\n%s", test.addrNIC, test.localAddrWithPrefix.Addr(), test.netCfg.remoteAddr, test.netCfg.proto, diff)
 			}
 
 			if test.findRouteErr != nil {
 				return
 			}
 
-			if r.LocalAddress() != test.localAddrWithPrefix.Address {
-				t.Errorf("got r.LocalAddress() = %s, want = %s", r.LocalAddress(), test.localAddrWithPrefix.Address)
+			if r.LocalAddress() != test.localAddrWithPrefix.Addr() {
+				t.Errorf("got r.LocalAddress() = %s, want = %s", r.LocalAddress(), test.localAddrWithPrefix.Addr())
 			}
 			if r.RemoteAddress() != test.netCfg.remoteAddr {
 				t.Errorf("got r.RemoteAddress() = %s, want = %s", r.RemoteAddress(), test.netCfg.remoteAddr)
@@ -4936,8 +5002,8 @@ func TestFindRouteWithForwarding(t *testing.T) {
 				t.Fatal("packet not sent through ep2")
 			}
 			defer pkt.DecRef()
-			if pkt.EgressRoute.LocalAddress != test.localAddrWithPrefix.Address {
-				t.Errorf("got pkt.EgressRoute.LocalAddress = %s, want = %s", pkt.EgressRoute.LocalAddress, test.localAddrWithPrefix.Address)
+			if pkt.EgressRoute.LocalAddress != test.localAddrWithPrefix.Addr() {
+				t.Errorf("got pkt.EgressRoute.LocalAddress = %s, want = %s", pkt.EgressRoute.LocalAddress, test.localAddrWithPrefix.Addr())
 			}
 			if pkt.EgressRoute.RemoteAddress != test.netCfg.remoteAddr {
 				t.Errorf("got pkt.EgressRoute.RemoteAddress = %s, want = %s", pkt.EgressRoute.RemoteAddress, test.netCfg.remoteAddr)
@@ -4974,15 +5040,15 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 		nicID2 = 2
 	)
 	var (
-		nic1Addr    = tcpip.AddrFromSlice([]byte("\x01\x00\x00\x00"))
-		nic2Addr    = tcpip.AddrFromSlice([]byte("\x02\x00\x00\x00"))
-		gatewayAddr = tcpip.AddrFromSlice([]byte("\x03\x00\x00\x00"))
+		nic1Addr    = netip.AddrFrom4([4]byte{1, 0, 0, 0})
+		nic2Addr    = netip.AddrFrom4([4]byte{2, 0, 0, 0})
+		gatewayAddr = netip.AddrFrom4([4]byte{3, 0, 0, 0})
 	)
 
 	tests := []struct {
 		name            string
-		localAddr       tcpip.Address
-		remoteAddr      tcpip.Address
+		localAddr       netip.Addr
+		remoteAddr      netip.Addr
 		wantOutgoingNIC tcpip.NICID
 	}{
 		{
@@ -4993,7 +5059,7 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 		},
 		{
 			name:            "forwarded traffic routed through NIC 2 because local address preference only applies to locally generated traffic",
-			localAddr:       tcpip.Address{},
+			localAddr:       netip.Addr{},
 			remoteAddr:      nic2Addr,
 			wantOutgoingNIC: nicID2,
 		},
@@ -5019,7 +5085,7 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 			// traffic to an address that we do not own.
 			protocolAddr1 := tcpip.ProtocolAddress{
 				Protocol:          fakeNetNumber,
-				AddressWithPrefix: tcpip.AddressWithPrefix{Address: nic1Addr, PrefixLen: fakeDefaultPrefixLen},
+				AddressWithPrefix: netip.PrefixFrom(nic1Addr, fakeDefaultPrefixLen),
 			}
 			if err := s.AddProtocolAddress(nicID1, protocolAddr1, stack.AddressProperties{}); err != nil {
 				t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", nicID1, protocolAddr1, err)
@@ -5029,14 +5095,11 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 				t.Fatalf("SetForwardingDefaultAndAllNICs(%d, %t): %s", fakeNetNumber, true, err)
 			}
 
-			unspecifiedSubnet := func() tcpip.Subnet {
-				unspecifiedSubnet, err := tcpip.NewSubnet(tcpip.AddrFrom4Slice([]byte("\x00\x00\x00\x00")), tcpip.MaskFrom("\x00\x00\x00\x00"))
-				if err != nil {
-					t.Fatal(err)
-				}
+			unspecifiedSubnet := func() netip.Prefix {
+				unspecifiedSubnet := header.IPv4EmptySubnet
 				return unspecifiedSubnet
 			}()
-			s.SetRouteTable([]tcpip.Route{{Destination: nic2Addr.WithPrefix().Subnet(), NIC: nicID2}, {Destination: unspecifiedSubnet, Gateway: gatewayAddr, NIC: nicID1}})
+			s.SetRouteTable([]tcpip.Route{{Destination: tcpip.FullPrefix(nic2Addr).Masked(), NIC: nicID2}, {Destination: unspecifiedSubnet, Gateway: gatewayAddr, NIC: nicID1}})
 
 			r, err := s.FindRoute(0, test.localAddr, test.remoteAddr, fakeNetNumber, false /* multicastLoop */)
 			if err != nil {
@@ -5053,12 +5116,93 @@ func TestFindRoutePrefersLocalAddrOnlyForLocallyGeneratedTraffic(t *testing.T) {
 	}
 }
 
+// TestCheckLocalAddressIgnoresLoopbackTemporaryAddress tests that the temporary
+// address added to loopback by a local route doesn't hide the NIC that owns it.
+func TestCheckLocalAddressIgnoresLoopbackTemporaryAddress(t *testing.T) {
+	const (
+		loopbackNICID = 1
+		externalNICID = 2
+	)
+
+	tests := []struct {
+		name         string
+		netProto     tcpip.NetworkProtocolNumber
+		localAddr    netip.Prefix
+		remoteAddr   netip.Addr
+		defaultRoute netip.Prefix
+		properties   stack.AddressProperties
+	}{
+		{
+			name:         "IPv4",
+			netProto:     ipv4.ProtocolNumber,
+			localAddr:    netip.MustParsePrefix("10.0.0.2/24"),
+			remoteAddr:   netip.AddrFrom4([4]byte{8, 8, 8, 8}),
+			defaultRoute: header.IPv4EmptySubnet,
+		},
+		{
+			// Privacy addresses have the Temporary property but are owned by the NIC.
+			name:         "IPv6 privacy address",
+			netProto:     ipv6.ProtocolNumber,
+			localAddr:    netip.MustParsePrefix("2001:db8::2/64"),
+			remoteAddr:   netip.MustParseAddr("2001:4860:4860::8888"),
+			defaultRoute: header.IPv6EmptySubnet,
+			properties:   stack.AddressProperties{Temporary: true},
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			s := stack.New(stack.Options{
+				NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+				HandleLocal:      true,
+			})
+			defer s.Destroy()
+			if err := s.CreateNIC(loopbackNICID, loopback.New()); err != nil {
+				t.Fatalf("s.CreateNIC(%d, _): %s", loopbackNICID, err)
+			}
+			if err := s.CreateNIC(externalNICID, channel.New(0, defaultMTU, "")); err != nil {
+				t.Fatalf("s.CreateNIC(%d, _): %s", externalNICID, err)
+			}
+			protocolAddr := tcpip.ProtocolAddress{Protocol: test.netProto, AddressWithPrefix: test.localAddr}
+			if err := s.AddProtocolAddress(externalNICID, protocolAddr, test.properties); err != nil {
+				t.Fatalf("s.AddProtocolAddress(%d, %+v, %+v): %s", externalNICID, protocolAddr, test.properties, err)
+			}
+			s.SetRouteTable([]tcpip.Route{{Destination: test.defaultRoute, NIC: externalNICID}})
+			localAddr := test.localAddr.Addr()
+
+			// Holding a route to a local address keeps a temporary copy on loopback.
+			r, err := s.FindRoute(0, netip.Addr{}, localAddr, test.netProto, false /* multicastLoop */)
+			if err != nil {
+				t.Fatalf("s.FindRoute(0, '', %s, %d, false): %s", localAddr, test.netProto, err)
+			}
+			defer r.Release()
+			if got := r.OutgoingNIC(); got != loopbackNICID {
+				t.Fatalf("got r.OutgoingNIC() = %d, want = %d", got, loopbackNICID)
+			}
+
+			// NIC iteration order is random.
+			for i := 0; i < 100; i++ {
+				nicID := s.CheckLocalAddress(0, test.netProto, localAddr)
+				if nicID != externalNICID {
+					t.Fatalf("got s.CheckLocalAddress(0, %d, %s) = %d, want = %d", test.netProto, localAddr, nicID, externalNICID)
+				}
+				// As sendto() on a bound, unconnected UDP endpoint does.
+				r, err := s.FindRoute(nicID, localAddr, test.remoteAddr, test.netProto, false /* multicastLoop */)
+				if err != nil {
+					t.Fatalf("s.FindRoute(%d, %s, %s, %d, false): %s", nicID, localAddr, test.remoteAddr, test.netProto, err)
+				}
+				r.Release()
+			}
+		})
+	}
+}
+
 func TestAddMulticastRoute(t *testing.T) {
 	const (
 		incomingNICID = 1
 		outgoingNICID = 2
 	)
-	address := testutil.MustParse4("192.168.1.1")
+	address := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	outgoingInterfaces := []stack.MulticastRouteOutgoingInterface{{ID: outgoingNICID, MinTTL: 3}}
 	addresses := stack.UnicastSourceAndMulticastDestination{Source: address, Destination: address}
 
@@ -5108,7 +5252,7 @@ func TestAddMulticastRoute(t *testing.T) {
 				fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
 
 				expectedAddMulticastRouteData := addMulticastRouteData{addresses, route}
-				if !cmp.Equal(fakeNet.addMulticastRouteData, expectedAddMulticastRouteData, cmp.AllowUnexported(addMulticastRouteData{}, stack.MulticastRoute{})) {
+				if !cmp.Equal(fakeNet.addMulticastRouteData, expectedAddMulticastRouteData, cmp.AllowUnexported(addMulticastRouteData{}, stack.MulticastRoute{}), cmpopts.EquateComparable(netip.Addr{})) {
 					t.Errorf("fakeNet.addMulticastRouteData = %#v, want = %#v", fakeNet.addMulticastRouteData, expectedAddMulticastRouteData)
 				}
 			}
@@ -5118,7 +5262,7 @@ func TestAddMulticastRoute(t *testing.T) {
 
 func TestRemoveMulticastRoute(t *testing.T) {
 	const nicID = 1
-	address := testutil.MustParse4("192.168.1.1")
+	address := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	addresses := stack.UnicastSourceAndMulticastDestination{Source: address, Destination: address}
 
 	tests := []struct {
@@ -5160,7 +5304,7 @@ func TestRemoveMulticastRoute(t *testing.T) {
 
 			if test.wantErr == nil {
 				fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
-				if !cmp.Equal(fakeNet.removeMulticastRouteData, addresses) {
+				if fakeNet.removeMulticastRouteData != addresses {
 					t.Errorf("fakeNet.removeMulticastRouteData = %#v, want = %#v", fakeNet.removeMulticastRouteData, addresses)
 				}
 			}
@@ -5169,7 +5313,7 @@ func TestRemoveMulticastRoute(t *testing.T) {
 }
 
 func TestMulticastRouteLastUsedTime(t *testing.T) {
-	address := testutil.MustParse4("192.168.1.1")
+	address := netip.AddrFrom4([4]byte{192, 168, 1, 1})
 	addresses := stack.UnicastSourceAndMulticastDestination{Source: address, Destination: address}
 
 	tests := []struct {
@@ -5212,7 +5356,7 @@ func TestMulticastRouteLastUsedTime(t *testing.T) {
 			if test.wantErr == nil {
 				fakeNet := s.NetworkProtocolInstance(fakeNetNumber).(*fakeNetworkProtocol)
 
-				if !cmp.Equal(fakeNet.multicastRouteLastUsedTimeData, addresses) {
+				if fakeNet.multicastRouteLastUsedTimeData != addresses {
 					t.Errorf("fakeNet.multicastRouteLastUsedTimeData = %#v, want = %#v", fakeNet.multicastRouteLastUsedTimeData, addresses)
 				}
 			}
@@ -5533,8 +5677,8 @@ func TestClearNeighborCacheOnNICDisable(t *testing.T) {
 	)
 
 	var (
-		ipv4Addr = testutil.MustParse4("1.2.3.4")
-		ipv6Addr = testutil.MustParse6("102:304:102:304:102:304:102:304")
+		ipv4Addr = netip.AddrFrom4([4]byte{1, 2, 3, 4})
+		ipv6Addr = netip.MustParseAddr("102:304:102:304:102:304:102:304")
 	)
 
 	clock := faketime.NewManualClock()
@@ -5550,7 +5694,7 @@ func TestClearNeighborCacheOnNICDisable(t *testing.T) {
 
 	addrs := []struct {
 		proto tcpip.NetworkProtocolNumber
-		addr  tcpip.Address
+		addr  netip.Addr
 	}{
 		{
 			proto: ipv4.ProtocolNumber,
@@ -5571,6 +5715,7 @@ func TestClearNeighborCacheOnNICDisable(t *testing.T) {
 		} else if diff := cmp.Diff(
 			[]stack.NeighborEntry{{Addr: addr.addr, LinkAddr: linkAddr, State: stack.Static, UpdatedAt: clock.NowMonotonic()}},
 			neighbors,
+			cmpopts.EquateComparable(netip.Addr{}),
 			cmp.AllowUnexported(tcpip.MonotonicTime{}),
 		); diff != "" {
 			t.Fatalf("proto=%d neighbors mismatch (-want +got):\n%s", addr.proto, diff)
@@ -5616,13 +5761,13 @@ func TestGetLinkAddressErrors(t *testing.T) {
 	}
 
 	{
-		err := s.GetLinkAddress(unknownNICID, tcpip.Address{}, tcpip.Address{}, ipv4.ProtocolNumber, nil)
+		err := s.GetLinkAddress(unknownNICID, netip.Addr{}, netip.Addr{}, ipv4.ProtocolNumber, nil)
 		if _, ok := err.(*tcpip.ErrUnknownNICID); !ok {
 			t.Errorf("got s.GetLinkAddress(%d, '', '', %d, nil) = %s, want = %s", unknownNICID, ipv4.ProtocolNumber, err, &tcpip.ErrUnknownNICID{})
 		}
 	}
 	{
-		err := s.GetLinkAddress(nicID, tcpip.Address{}, tcpip.Address{}, ipv4.ProtocolNumber, nil)
+		err := s.GetLinkAddress(nicID, netip.Addr{}, netip.Addr{}, ipv4.ProtocolNumber, nil)
 		if _, ok := err.(*tcpip.ErrNotSupported); !ok {
 			t.Errorf("got s.GetLinkAddress(%d, '', '', %d, nil) = %s, want = %s", unknownNICID, ipv4.ProtocolNumber, err, &tcpip.ErrNotSupported{})
 		}
@@ -5646,7 +5791,7 @@ func TestStaticGetLinkAddress(t *testing.T) {
 	tests := []struct {
 		name             string
 		proto            tcpip.NetworkProtocolNumber
-		addr             tcpip.Address
+		addr             netip.Addr
 		expectedLinkAddr tcpip.LinkAddress
 	}{
 		{
@@ -5666,7 +5811,7 @@ func TestStaticGetLinkAddress(t *testing.T) {
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			ch := make(chan stack.LinkResolutionResult, 1)
-			if err := s.GetLinkAddress(nicID, test.addr, tcpip.Address{}, test.proto, func(r stack.LinkResolutionResult) {
+			if err := s.GetLinkAddress(nicID, test.addr, netip.Addr{}, test.proto, func(r stack.LinkResolutionResult) {
 				ch <- r
 			}); err != nil {
 				t.Fatalf("s.GetLinkAddress(%d, %s, '', %d, _): %s", nicID, test.addr, test.proto, err)
@@ -5863,11 +6008,8 @@ func TestFindRoute(t *testing.T) {
 				}
 				for _, addr := range nic.addresses {
 					protocolAddr := tcpip.ProtocolAddress{
-						Protocol: header.IPv4ProtocolNumber,
-						AddressWithPrefix: tcpip.AddressWithPrefix{
-							Address:   testutil.MustParse4(addr),
-							PrefixLen: prefixLen,
-						},
+						Protocol:          header.IPv4ProtocolNumber,
+						AddressWithPrefix: netip.PrefixFrom(netip.MustParseAddr(addr), prefixLen),
 					}
 					if err := stk.AddProtocolAddress(nic.id, protocolAddr, stack.AddressProperties{}); err != nil {
 						t.Fatalf("AddProtocolAddress(%d, %+v, {}): %s", 1, protocolAddr, err)
@@ -5883,10 +6025,10 @@ func TestFindRoute(t *testing.T) {
 					NIC:         route.nic,
 				}
 				if len(route.gateway) > 0 {
-					rt.Gateway = testutil.MustParse4(route.gateway)
+					rt.Gateway = netip.MustParseAddr(route.gateway)
 				}
 				if len(route.srcHint) > 0 {
-					rt.SourceHint = testutil.MustParse4(route.srcHint)
+					rt.SourceHint = netip.MustParseAddr(route.srcHint)
 				}
 				routeTable = append(routeTable, rt)
 			}
@@ -5896,8 +6038,8 @@ func TestFindRoute(t *testing.T) {
 				t.Run(query.name, func(t *testing.T) {
 					route, err := stk.FindRoute(
 						0,
-						tcpip.Address{},
-						testutil.MustParse4(query.remote),
+						netip.Addr{},
+						netip.MustParseAddr(query.remote),
 						header.IPv4ProtocolNumber,
 						false, /* multicastLoop */
 					)
@@ -5910,12 +6052,12 @@ func TestFindRoute(t *testing.T) {
 					if got, want := route.OutgoingNIC(), query.wantID; got != want {
 						t.Errorf("got outgoing NIC %d, but wanted %d", got, want)
 					}
-					if got, want := route.LocalAddress(), testutil.MustParse4(query.wantLocal); got != want {
+					if got, want := route.LocalAddress(), netip.MustParseAddr(query.wantLocal); got != want {
 						t.Errorf("got local address %s, but wanted %s", got, want)
 					}
-					var nextHop tcpip.Address
+					var nextHop netip.Addr
 					if len(query.wantNextHop) > 0 {
-						nextHop = testutil.MustParse4(query.wantNextHop)
+						nextHop = netip.MustParseAddr(query.wantNextHop)
 					}
 					if got, want := route.NextHop(), nextHop; got != want {
 						t.Errorf("got next hop %s, but wanted %s", got, want)
@@ -5923,5 +6065,200 @@ func TestFindRoute(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+// TestNetworkProtocolEnabled verifies the global, default, and per-NIC network
+// protocol enable/disable state.
+func TestNetworkProtocolEnabled(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	defer s.Destroy()
+
+	checkState := func(wantGlobal, wantDefault bool, wantNICs map[tcpip.NICID]bool) {
+		t.Helper()
+		if got, err := s.GlobalNetworkProtocolEnabled(ipv6.ProtocolNumber); err != nil || got != wantGlobal {
+			t.Errorf("GlobalNetworkProtocolEnabled(ipv6) = (%t, %v), want (%t, nil)", got, err, wantGlobal)
+		}
+		if got, err := s.DefaultNetworkProtocolEnabled(ipv6.ProtocolNumber); err != nil || got != wantDefault {
+			t.Errorf("DefaultNetworkProtocolEnabled(ipv6) = (%t, %v), want (%t, nil)", got, err, wantDefault)
+		}
+		for id, want := range wantNICs {
+			if got, err := s.NICNetworkProtocolEnabled(id, ipv6.ProtocolNumber); err != nil || got != want {
+				t.Errorf("NICNetworkProtocolEnabled(%d, ipv6) = (%t, %v), want (%t, nil)", id, got, err, want)
+			}
+		}
+	}
+
+	const (
+		nicID1 = 1
+		nicID2 = 2
+	)
+	if err := s.CreateNIC(nicID1, loopback.New()); err != nil {
+		t.Fatalf("CreateNIC(%d): %s", nicID1, err)
+	}
+	checkState(true /* wantGlobal */, true /* wantDefault */, map[tcpip.NICID]bool{nicID1: true})
+
+	// Disabling default IPv6 affects newly created NICs, but not existing NICs or global.
+	if err := s.SetDefaultNetworkProtocolEnabled(ipv6.ProtocolNumber, false); err != nil {
+		t.Fatalf("SetDefaultNetworkProtocolEnabled(ipv6, false): %s", err)
+	}
+	if err := s.CreateNIC(nicID2, channel.New(1, defaultMTU, "")); err != nil {
+		t.Fatalf("CreateNIC(%d): %s", nicID2, err)
+	}
+	checkState(true /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: true, nicID2: false})
+
+	// Disabling global IPv6 disables default and all existing NICs.
+	if err := s.SetGlobalNetworkProtocolEnabled(ipv6.ProtocolNumber, false); err != nil {
+		t.Fatalf("SetGlobalNetworkProtocolEnabled(ipv6, false): %s", err)
+	}
+	checkState(false /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: false, nicID2: false})
+
+	// Re-enabling a single NIC leaves global and default disabled.
+	if err := s.SetNICNetworkProtocolEnabled(nicID1, ipv6.ProtocolNumber, true); err != nil {
+		t.Fatalf("SetNICNetworkProtocolEnabled(%d, ipv6, true): %s", nicID1, err)
+	}
+	checkState(false /* wantGlobal */, false /* wantDefault */, map[tcpip.NICID]bool{nicID1: true, nicID2: false})
+}
+
+// TestSetNICNameConcurrentPacketDelivery verifies SetNICName does not race
+// with concurrent inbound packet delivery and NIC name lookups.
+func TestSetNICNameConcurrentPacketDelivery(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol, ipv6.NewProtocol},
+	})
+	defer s.Destroy()
+
+	const (
+		nicID     = 1
+		iters     = 500
+		finalName = "final0"
+	)
+	ep := channel.New(0 /* size */, defaultMTU, "" /* linkAddr */)
+	if err := s.CreateNICWithOptions(nicID, ep, stack.NICOptions{Name: "eth0"}); err != nil {
+		t.Fatalf("CreateNICWithOptions(%d): %s", nicID, err)
+	}
+
+	// Build minimal valid IPv4/IPv6 packets to exercise inbound nic.Name() reads.
+	rawV4Pkt := make([]byte, header.IPv4MinimumSize)
+	ip4 := header.IPv4(rawV4Pkt)
+	ip4.Encode(&header.IPv4Fields{
+		TotalLength: header.IPv4MinimumSize,
+		TTL:         64,
+		Protocol:    uint8(header.UDPProtocolNumber),
+		SrcAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 1}),
+		DstAddr:     netip.AddrFrom4([4]byte{10, 0, 0, 2}),
+	})
+	ip4.SetChecksum(^ip4.CalculateChecksum())
+
+	rawV6Pkt := make([]byte, header.IPv6MinimumSize)
+	header.IPv6(rawV6Pkt).Encode(&header.IPv6Fields{
+		TransportProtocol: header.UDPProtocolNumber,
+		HopLimit:          64,
+		SrcAddr:           netip.MustParseAddr("fe80::1"),
+		DstAddr:           netip.MustParseAddr("fe80::2"),
+	})
+
+	names := []string{"eth0", "renamed-eth0"}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(3)
+	// Rename the NIC repeatedly, ending on finalName.
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			if err := s.SetNICName(nicID, names[i%len(names)]); err != nil {
+				t.Errorf("SetNICName: %s", err)
+				return
+			}
+		}
+		if err := s.SetNICName(nicID, finalName); err != nil {
+			t.Errorf("SetNICName(final): %s", err)
+		}
+	}()
+	// Deliver inbound IPv4 and IPv6 packets concurrently.
+	go func() {
+		defer wg.Done()
+		<-start
+		for i := 0; i < iters; i++ {
+			v4Pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(rawV4Pkt)})
+			ep.InjectInbound(ipv4.ProtocolNumber, v4Pkt)
+			v4Pkt.DecRef()
+			v6Pkt := stack.NewPacketBuffer(stack.PacketBufferOptions{Payload: buffer.MakeWithData(rawV6Pkt)})
+			ep.InjectInbound(ipv6.ProtocolNumber, v6Pkt)
+			v6Pkt.DecRef()
+		}
+	}()
+	// Read NIC name and info concurrently.
+	go func() {
+		defer wg.Done()
+		<-start
+		isValid := func(name string) bool {
+			return name == names[0] || name == names[1] || name == finalName
+		}
+		for i := 0; i < iters; i++ {
+			if got := s.FindNICNameFromID(nicID); !isValid(got) {
+				t.Errorf("FindNICNameFromID(%d) = %q, want one of %v or %q", nicID, got, names, finalName)
+				return
+			}
+			if info, ok := s.SingleNICInfo(nicID); !ok || !isValid(info.Name) {
+				t.Errorf("SingleNICInfo(%d) = (%v, %t), want valid name", nicID, info, ok)
+				return
+			}
+		}
+	}()
+	close(start)
+	wg.Wait()
+
+	// Verify the final name after all goroutines finish.
+	if got := s.FindNICNameFromID(nicID); got != finalName {
+		t.Errorf("FindNICNameFromID(%d) = %q, want %q", nicID, got, finalName)
+	}
+	if info, ok := s.SingleNICInfo(nicID); !ok {
+		t.Fatalf("SingleNICInfo(%d) returned ok=false, want true", nicID)
+	} else if info.Name != finalName {
+		t.Errorf("SingleNICInfo(%d).Name = %q, want %q", nicID, info.Name, finalName)
+	}
+}
+
+// TestSetNICNameSaveRestore verifies a renamed preserved NIC keeps its name
+// across save and restore.
+func TestSetNICNameSaveRestore(t *testing.T) {
+	s := stack.New(stack.Options{
+		NetworkProtocols: []stack.NetworkProtocolFactory{ipv4.NewProtocol},
+	})
+	defer s.Destroy()
+
+	const (
+		nicID       = 1
+		renamedName = "tun-renamed"
+	)
+	// Create and rename a preserved tun NIC.
+	ep := channel.New(0 /* size */, defaultMTU, "" /* linkAddr */)
+	ep.LinkEPCapabilities |= stack.CapabilitySaveRestore
+	if err := s.CreateNICWithOptions(nicID, ep, stack.NICOptions{Name: "tun0", Kind: "tun"}); err != nil {
+		t.Fatalf("CreateNICWithOptions(%d): %s", nicID, err)
+	}
+	if err := s.SetNICName(nicID, renamedName); err != nil {
+		t.Fatalf("SetNICName(%d, %q): %s", nicID, renamedName, err)
+	}
+
+	// Save and restore the stack.
+	var buf bytes.Buffer
+	if _, err := state.Save(context.Background(), &buf, s); err != nil {
+		t.Fatalf("state.Save: %s", err)
+	}
+	restored := stack.New(stack.Options{})
+	defer restored.Destroy()
+	if _, err := state.Load(context.Background(), &buf, restored); err != nil {
+		t.Fatalf("state.Load: %s", err)
+	}
+	restored.Restore()
+
+	// Verify the restored NIC kept the updated name.
+	if got := restored.FindNICNameFromID(nicID); got != renamedName {
+		t.Errorf("restored FindNICNameFromID(%d) = %q, want %q", nicID, got, renamedName)
 	}
 }

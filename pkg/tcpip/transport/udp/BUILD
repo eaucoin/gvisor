@@ -64,10 +64,24 @@ go_test(
         "//pkg/tcpip/network/ipv4",
         "//pkg/tcpip/network/ipv6",
         "//pkg/tcpip/stack",
-        "//pkg/tcpip/testutil",
         "//pkg/tcpip/transport",
         "//pkg/tcpip/transport/icmp",
         "//pkg/tcpip/transport/testing/context",
         "//pkg/waiter",
+    ],
+)
+
+go_test(
+    name = "udp_test",
+    size = "small",
+    srcs = ["codec_queue_benchmark_test.go"],
+    embed = [":udp"],
+    deps = [
+        "//pkg/buffer",
+        "//pkg/state",
+        "//pkg/state/wire",
+        "//pkg/tcpip",
+        "//pkg/tcpip/header",
+        "//pkg/tcpip/stack",
     ],
 )

@@ -35,47 +35,47 @@ import (
 
 // CheckPrerouting checks at the Prerouting hook if the packet should continue traversing the stack.
 func (nf *NFTables) CheckPrerouting(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFPrerouting)
+	return nf.checkHook(pkt, route, 0 /* outNICID */, af, stack.NFPrerouting)
 }
 
 // CheckInput checks at the Input hook if the packet should continue traversing the stack.
 func (nf *NFTables) CheckInput(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFInput)
+	return nf.checkHook(pkt, route, 0 /* outNICID */, af, stack.NFInput)
 }
 
 // CheckForward checks at the Forward hook if the packet should continue traversing the stack.
-func (nf *NFTables) CheckForward(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFForward)
+func (nf *NFTables) CheckForward(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, af stack.AddressFamily) bool {
+	return nf.checkHook(pkt, route, outNICID, af, stack.NFForward)
 }
 
 // CheckOutput checks at the Output hook if the packet should continue traversing the stack.
-func (nf *NFTables) CheckOutput(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFOutput)
+func (nf *NFTables) CheckOutput(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, af stack.AddressFamily) bool {
+	return nf.checkHook(pkt, route, outNICID, af, stack.NFOutput)
 }
 
 // CheckPostrouting checks at the Postrouting hook if the packet should continue traversing the stack.
-func (nf *NFTables) CheckPostrouting(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFPostrouting)
+func (nf *NFTables) CheckPostrouting(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, af stack.AddressFamily) bool {
+	return nf.checkHook(pkt, route, outNICID, af, stack.NFPostrouting)
 }
 
 // CheckIngress checks at the Ingress hook if the packet should continue traversing the stack.
 func (nf *NFTables) CheckIngress(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFIngress)
+	return nf.checkHook(pkt, route, 0 /* outNICID */, af, stack.NFIngress)
 }
 
 // CheckEgress checks at the Egress hook if the packet should continue traversing the stack.
-func (nf *NFTables) CheckEgress(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily) bool {
-	return nf.checkHook(pkt, route, af, stack.NFEgress)
+func (nf *NFTables) CheckEgress(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, af stack.AddressFamily) bool {
+	return nf.checkHook(pkt, route, outNICID, af, stack.NFEgress)
 }
 
 // checkHook returns true if the packet should continue traversing the stack or false
 // if the packet should be dropped.
 // If NFTables is not enabled, the packet is always allowed to continue traversing the stack.
-func (nf *NFTables) checkHook(pkt *stack.PacketBuffer, route *stack.Route, af stack.AddressFamily, hook stack.NFHook) bool {
+func (nf *NFTables) checkHook(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, af stack.AddressFamily, hook stack.NFHook) bool {
 	if !IsNFTablesEnabled() {
 		return true
 	}
-	v, err := nf.EvaluateHook(af, hook, pkt, route)
+	v, err := nf.EvaluateHook(af, hook, pkt, route, outNICID)
 
 	if err != nil {
 		return false
@@ -102,7 +102,7 @@ func isTerminalCode(code uint32) bool {
 // if NAT has not been configured for this packet.
 // Reserves a no-op NAT if no rules matched.
 // Returns error and whether NAT is/was configured.
-func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.Route, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) (*syserr.AnnotatedError, bool) {
+func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) (*syserr.AnnotatedError, bool) {
 	natType := stack.NfHookToNATType(hook)
 	if natType == stack.NATUnknown {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid hook: %s for NATType: %s", hook, natType)), false
@@ -119,6 +119,7 @@ func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.
 	evalCtx := opEvalCtx{
 		pkt:      pkt,
 		route:    route,
+		outNICID: outNICID,
 		hook:     hook,
 		nftState: nf,
 	}
@@ -150,13 +151,13 @@ func (nf *NFTables) evaluateNATBaseChains(pkt *stack.PacketBuffer, route *stack.
 }
 
 // evaluateNAT evaluates then applies NAT to the packet.
-func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) *syserr.AnnotatedError {
+func (nf *NFTables) evaluateNAT(pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, hook stack.NFHook, family stack.AddressFamily, regs *registerSet) *syserr.AnnotatedError {
 	if !pkt.IsConnTrackConfigured() {
 		log.Warningf("ConnTrack should be configured before NAT")
 		return nil
 	}
 
-	err, natConfigured := nf.evaluateNATBaseChains(pkt, route, hook, family, regs)
+	err, natConfigured := nf.evaluateNATBaseChains(pkt, route, outNICID, hook, family, regs)
 	if err != nil {
 		return err
 	}
@@ -179,7 +180,7 @@ type extraEvaluator struct {
 }
 
 // getExtraEvaluators returns a list of extra evaluators beside the nft chains.
-func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route, regs *registerSet) []*extraEvaluator {
+func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID, regs *registerSet) []*extraEvaluator {
 	var e []*extraEvaluator
 	// Get ConnTrack evaluator.
 	connTrackHookPriority, connTrackOk := stack.NfConnTrackPriority(hook)
@@ -204,7 +205,7 @@ func (nf *NFTables) getExtraEvaluators(family stack.AddressFamily, hook stack.NF
 		e = append(e, &extraEvaluator{
 			priority: natHookPriority,
 			handle: func() *syserr.AnnotatedError {
-				return nf.evaluateNAT(pkt, route, hook, family, regs)
+				return nf.evaluateNAT(pkt, route, outNICID, hook, family, regs)
 			},
 		})
 	}
@@ -243,10 +244,11 @@ func (nf *NFTables) getBaseChainsForEvaluation(family stack.AddressFamily, hook 
 
 // EvaluateHook evaluates a packet using the rules of the given hook for the
 // given address family, returning a netfilter verdict and modifying the packet
-// in place.
+// in place. outNICID is the output interface, as in
+// stack.NFTablesInterface; it is 0 at hooks without one.
 // Returns an error if address family or hook is invalid or they don't match.
 // TODO(b/345684870): Consider removing error case if we never return an error.
-func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route) (Verdict, *syserr.AnnotatedError) {
+func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, pkt *stack.PacketBuffer, route *stack.Route, outNICID tcpip.NICID) (Verdict, *syserr.AnnotatedError) {
 	// Note: none of the other evaluate functions are public because they require
 	// jumping to different chains in the same table, so all chains, rules, and
 	// operations must be tied to a table. Thus, calling evaluate for standalone
@@ -270,7 +272,7 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 	// Create a new register set for the evaluation.
 	regs := newRegisterSet()
 	// Evaluates packet through all base chains for given hook in priority order.
-	extraEvaluators := nf.getExtraEvaluators(family, hook, pkt, route, &regs)
+	extraEvaluators := nf.getExtraEvaluators(family, hook, pkt, route, outNICID, &regs)
 	ei := 0 // Extra evaluator iterator.
 	numExtraHooks := len(extraEvaluators)
 	ci := 0 // Base chain iterator.
@@ -284,6 +286,7 @@ func (nf *NFTables) EvaluateHook(family stack.AddressFamily, hook stack.NFHook, 
 	evalCtx := opEvalCtx{
 		pkt:      pkt,
 		route:    route,
+		outNICID: outNICID,
 		hook:     hook,
 		nftState: nf,
 	}
@@ -472,6 +475,67 @@ func (nf *NFTables) CanCommitChains(newChains []*Chain) *syserr.AnnotatedError {
 		}
 	}
 	return nil
+}
+
+// CanCommitTables checks ops reachable from base chains in modified tables.
+func (nf *NFTables) CanCommitTables() *syserr.AnnotatedError {
+	for _, filter := range nf.filters {
+		if filter == nil {
+			continue
+		}
+		for _, tab := range filter.tables {
+			if err := tab.canCommit(); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+// CanCommitTable checks ops reachable from base chains in one table.
+func (nf *NFTables) CanCommitTable(family stack.AddressFamily, name string) *syserr.AnnotatedError {
+	tab, err := nf.GetTable(family, name, 0 /* portID */)
+	if err != nil {
+		return nil
+	}
+	return tab.canCommit()
+}
+
+// canCommit checks dirty table t and clears its dirty flag on success.
+func (t *Table) canCommit() *syserr.AnnotatedError {
+	if !t.dirty {
+		return nil
+	}
+	if err := t.checkJumpCompatibility(); err != nil {
+		return err
+	}
+	t.dirty = false
+	return nil
+}
+
+// HasActiveBaseChains reports whether any base chain needs hook evaluation.
+func (nf *NFTables) HasActiveBaseChains() bool {
+	for _, filter := range nf.filters {
+		if filter == nil {
+			continue
+		}
+		for _, tab := range filter.tables {
+			if tab.IsDormant() {
+				continue
+			}
+			for _, chain := range tab.chains {
+				if chain.isActiveBaseChain() {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// isActiveBaseChain reports whether c needs packet evaluation on its hook.
+func (c *Chain) isActiveBaseChain() bool {
+	return c.IsBaseChain() && (c.RuleCount() > 0 || c.baseChainInfo.PolicyDrop || c.counter != nil)
 }
 
 // Flush clears all data for all address families or
@@ -753,7 +817,7 @@ func (nf *NFTables) AddChainToTable(tab *Table, chainName string, bcInfo *BaseCh
 		// No locks are needed as each update happens
 		// in a new copy.
 		if bcInfo.BcType == BaseChainTypeNat {
-			nf.InitConnTrackOnce()
+			nf.connTrackNeeded = true
 			nf.SetNATState(true /*enabled*/)
 		}
 	}
@@ -838,6 +902,14 @@ func (nf *NFTables) addChainToCache(c *Chain) *syserr.AnnotatedError {
 func (nf *NFTables) InitConnTrackOnce() {
 	if nf.connTrack == nil {
 		nf.connTrack, nf.connTrackReaper = stack.NewConnTrackWithReaper(nf.clock, &nf.rng, nil /* seed */)
+	}
+	nf.connTrackNeeded = false
+}
+
+// InitConnTrackIfNeeded initializes conntrack if required by committed rules.
+func (nf *NFTables) InitConnTrackIfNeeded() {
+	if nf.connTrackNeeded {
+		nf.InitConnTrackOnce()
 	}
 }
 
@@ -1135,6 +1207,7 @@ func (t *Table) destroy() {
 	t.handle = 0
 	t.handleCounter.Store(0)
 	t.owner = 0
+	t.dirty = false
 }
 
 // ChainCount returns the number of chains in the table.
@@ -1341,7 +1414,6 @@ func (c *Chain) SetCounter(counter *ChainCounter) {
 // This also checks that the operations in the rule comply with the chain.
 // Checks done:
 // - All jump and goto operations have a valid target chain.
-// - Loop checking for jump and goto operations.
 // - TODO(b/345684870): Add more checks as more operations are supported.
 // TODO - b/434244017: Update rules to be in a linked list for faster insertion and deletion.
 func (c *Chain) RegisterRule(rule *Rule, index int) *syserr.AnnotatedError {
@@ -1356,20 +1428,18 @@ func (c *Chain) RegisterRule(rule *Rule, index int) *syserr.AnnotatedError {
 		return syserr.NewAnnotatedError(syserr.ErrInvalidArgument, fmt.Sprintf("invalid index %d for rule registration with %d rule(s)", index, c.RuleCount()))
 	}
 
-	// Checks if there are loops from all jump and goto operations in the rule.
+	dirty := !c.IsBaseChain()
 	for _, op := range rule.ops {
 		if err := op.checkCompatibility(&opCompatCtx{chain: c}); err != nil {
 			return err
 		}
-		isJumpOrGoto, nextChain := isJumpOrGotoOperation(op)
-		if !isJumpOrGoto {
-			continue
-		}
-		if nextChain == nil {
-			return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, "jump or goto operation does not have a target chain")
-		}
-		if err := nextChain.checkLoops(c, 0); err != nil {
-			return err
+		if isJumpOrGoto, nextChain := isJumpOrGotoOperation(op); isJumpOrGoto {
+			if nextChain == nil {
+				return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, "jump or goto operation does not have a target chain")
+			}
+			dirty = true
+		} else if lookup, ok := op.(*lookupOp); ok && lookup.isVerdictMapLookup() {
+			dirty = true
 		}
 	}
 
@@ -1383,6 +1453,9 @@ func (c *Chain) RegisterRule(rule *Rule, index int) *syserr.AnnotatedError {
 		c.rules = append(c.rules, rule)
 	} else {
 		c.rules = slices.Insert(c.rules, index, rule)
+	}
+	if dirty {
+		c.table.dirty = true
 	}
 	return nil
 }
@@ -1464,6 +1537,14 @@ func (c *Chain) RuleCount() int {
 // Loop Checking Helper Functions
 //
 
+// isJumpOrGotoVerdict reports whether v jumps or goes to a chain.
+func isJumpOrGotoVerdict(v Verdict) (bool, *Chain) {
+	if v.Code != VC(linux.NFT_JUMP) && v.Code != VC(linux.NFT_GOTO) {
+		return false, nil
+	}
+	return true, v.Chain
+}
+
 // isJumpOrGotoOperation returns whether the operation is an
 // immediate operation that sets the verdict register
 // to a jump or goto verdict, returns pointer to the target chain if so.
@@ -1475,52 +1556,86 @@ func isJumpOrGotoOperation(op operation) (bool, *Chain) {
 	if imm.dataType != linux.NFT_DATA_VERDICT {
 		return false, nil
 	}
-	verdict := imm.verdict
-	if verdict.Code != VC(linux.NFT_JUMP) && verdict.Code != VC(linux.NFT_GOTO) {
-		return false, nil
-	}
-	return true, verdict.Chain
+	return isJumpOrGotoVerdict(imm.verdict)
 }
 
-// checkLoops detects if there are any loops via jumps and gotos between chains
-// by tracing all immediate operations starting from the destination chain
-// of a jump or goto operation and checking that no jump or goto operations lead
-// back to the original source chain.
-// Note: this loop checking is done whenever a rule is registered to a chain.
-func (c *Chain) checkLoops(source *Chain, depth int) *syserr.AnnotatedError {
-	// Depth is checked here to prevent invalid rules from being registered. This implicitly
-	// checks if we revisit the same chain more than once in a loop.
-	// From linux/net/netfilter/nf_tables_api.c:nft_chain_validate
-	if depth >= nestedJumpLimit {
-		return syserr.NewAnnotatedError(syserr.ErrTooManyLinks, fmt.Sprintf("chain %s has exceeded the nested jump limit of %d", c.name, nestedJumpLimit))
-	}
+type chainCheckKey struct {
+	chain  *Chain
+	bcType BaseChainType
+	hook   stack.NFHook
+}
 
-	// Jumping to the same chain is not allowed and although implicitly checked, we explicitly
-	// check it here for clarity.
-	if c == source {
-		return syserr.NewAnnotatedError(syserr.ErrTooManyLinks, fmt.Sprintf("chain %s cannot jump to itself", c.name))
-	}
+type chainChecker struct {
+	// visited caches the max visited depth per (chain, type, hook).
+	visited map[chainCheckKey]int
+}
 
-	for _, rule := range c.rules {
-		for _, op := range rule.ops {
-			isJumpOrGoto, nextChain := isJumpOrGotoOperation(op)
-			if !isJumpOrGoto {
-				continue
+// checkJumpCompatibility checks jump limits and op compatibility across jumps.
+func (t *Table) checkJumpCompatibility() *syserr.AnnotatedError {
+	var cc chainChecker
+	for _, chain := range t.chains {
+		if !chain.IsBaseChain() {
+			continue
+		}
+		ctx := &opCompatCtx{chain: chain}
+		for _, rule := range chain.rules {
+			for _, op := range rule.ops {
+				if err := cc.checkOpJumps(op, ctx, 1 /* depth */); err != nil {
+					return err
+				}
 			}
-			if nextChain == nil {
-				return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, "jump or goto operation does not have a target chain")
-			}
-
-			// Depth is incremented regardless if the verdict is a NFT_JUMP or NFT_GOTO.
-			// From net/netfilter/nft_immediate.c:nft_immediate_validate
-			depth++
-			if err := nextChain.checkLoops(source, depth); err != nil {
-				return err
-			}
-			depth--
 		}
 	}
 	return nil
+}
+
+// checkOpJumps checks chains reached from op via jump, goto, or verdict map.
+func (cc *chainChecker) checkOpJumps(op operation, ctx *opCompatCtx, depth int) *syserr.AnnotatedError {
+	if isJump, nextChain := isJumpOrGotoOperation(op); isJump {
+		return cc.checkJumpTarget(nextChain, ctx, depth)
+	}
+	if lookup, ok := op.(*lookupOp); ok {
+		return lookup.checkJumpTargets(cc, ctx, depth)
+	}
+	return nil
+}
+
+// checkChain checks jumped chain c and transitively reachable chains.
+func (cc *chainChecker) checkChain(c *Chain, ctx *opCompatCtx, depth int) *syserr.AnnotatedError {
+	if depth >= nestedJumpLimit {
+		return syserr.NewAnnotatedError(syserr.ErrTooManyLinks, fmt.Sprintf("chain %s has exceeded the nested jump limit of %d", c.name, nestedJumpLimit))
+	}
+	if c.IsBaseChain() {
+		return syserr.NewAnnotatedError(syserr.ErrLinkLoop, fmt.Sprintf("cannot jump to base chain %s", c.name))
+	}
+	bcInfo := ctx.chain.baseChainInfo
+	key := chainCheckKey{chain: c, bcType: bcInfo.BcType, hook: bcInfo.Hook}
+	if prevDepth, ok := cc.visited[key]; ok && prevDepth >= depth {
+		return nil
+	}
+	for _, rule := range c.rules {
+		for _, op := range rule.ops {
+			if err := op.checkCompatibility(ctx); err != nil {
+				return err
+			}
+			if err := cc.checkOpJumps(op, ctx, depth+1); err != nil {
+				return err
+			}
+		}
+	}
+	if cc.visited == nil {
+		cc.visited = make(map[chainCheckKey]int)
+	}
+	cc.visited[key] = depth
+	return nil
+}
+
+// checkJumpTarget checks that nextChain exists and checks it at depth.
+func (cc *chainChecker) checkJumpTarget(nextChain *Chain, ctx *opCompatCtx, depth int) *syserr.AnnotatedError {
+	if nextChain == nil {
+		return syserr.NewAnnotatedError(syserr.ErrNoFileOrDir, "jump or goto operation does not have a target chain")
+	}
+	return cc.checkChain(nextChain, ctx, depth)
 }
 
 //
@@ -1612,7 +1727,7 @@ func (r *Rule) AddOpFromExprInfo(nf *NFTables, tab *Table, exprInfo ExprInfo) *s
 
 	if exprOpType == OpTypeCT || exprOpType == OpTypeNAT || exprOpType == OpTypeMasq || exprOpType == OpTypeMatch || exprOpType == OpTypeTarget {
 		// NAT, Masq, and xtables operations require connection tracking.
-		nf.InitConnTrackOnce()
+		nf.connTrackNeeded = true
 	}
 
 	return r.addOperation(op)

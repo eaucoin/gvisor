@@ -145,7 +145,11 @@ type inode struct {
 	// restore, it must be remapped using restoreKey and
 	// vfs.CtxRestoreFilesystemFDMap from the restore context.
 	//
-	// This field is initialized at creation time and is immutable.
+	// This field is initialized at creation time. It changes only on restore
+	// and when the inode is released. It is -1 after the inode is released,
+	// and after a restore that does not restore it. The Sentry's seccomp
+	// filters do not allow some syscalls, such as ioctl(2) and statx(2), on a
+	// negative FD, so code that makes these syscalls must check for -1 first.
 	hostFD int `state:"nosave"`
 
 	// restoreKey is used to identify the `hostFD` after a restore is performed.
@@ -234,6 +238,19 @@ type inode struct {
 	//
 	// +checklocks:termiosMu
 	termios linux.KernelTermios
+
+	ttyNodeMu sync.Mutex `state:"nosave"`
+
+	// If the inode corresponds to a TTY, ttyNode is the node in another
+	// filesystem that exposes the TTY, or nil if there is none.
+	//
+	// +checklocks:ttyNodeMu
+	ttyNode TTYNode
+
+	// If the inode is a socket, hostSender is the endpoint that uses hostFD, or
+	// nil if the inode was not opened. It is set when the inode is opened,
+	// which happens only once for a socket, and does not change after that.
+	hostSender *transport.HostSender `state:"wait"`
 }
 
 func newInode(ctx context.Context, fs *filesystem, hostFD int, savable bool, restoreKey checkpoint.ResourceID, fileType linux.FileMode, isTTY bool, readonly bool) (*inode, error) {
@@ -260,8 +277,9 @@ func newInode(ctx context.Context, fs *filesystem, hostFD int, savable bool, res
 	}
 
 	if isTTY {
-		// Allocate a new TTY for this inode. TTY number does not
-		// matter, since this inode is not reachable via devpts.
+		// Allocate a new TTY for this inode. Its index is unused: if
+		// the TTY is exposed in devpts (see TTYNode), the TTY's device
+		// number names the devpts node.
 		i.tty = kernel.NewTTY(0, i)
 		i.termios = linux.DefaultReplicaTermios
 	}
@@ -460,6 +478,9 @@ func (i *inode) CheckPermissions(ctx context.Context, creds *auth.Credentials, a
 
 // Mode implements kernfs.Inode.Mode.
 func (i *inode) Mode() linux.FileMode {
+	if i.hostFD < 0 {
+		return linux.FileMode(i.ftype)
+	}
 	var s unix.Stat_t
 	if err := i.stat(&s); err != nil {
 		// Retrieving the mode from the host fd using fstat(2) should not fail.
@@ -487,11 +508,15 @@ func (i *inode) Stat(ctx context.Context, vfsfs *vfs.Filesystem, opts vfs.StatOp
 	if opts.Sync&linux.AT_STATX_SYNC_TYPE == linux.AT_STATX_SYNC_TYPE {
 		return linux.Statx{}, linuxerr.EINVAL
 	}
+	fd := i.hostFD
+	if fd < 0 {
+		return linux.Statx{}, linuxerr.EBADF
+	}
 
 	// Limit our host call only to known flags.
 	mask := opts.Mask & linux.STATX_ALL
 	var s unix.Statx_t
-	err := unix.Statx(i.hostFD, "", int(unix.AT_EMPTY_PATH|opts.Sync), int(mask), &s)
+	err := unix.Statx(fd, "", int(unix.AT_EMPTY_PATH|opts.Sync), int(mask), &s)
 	if linuxerr.Equals(linuxerr.ENOSYS, err) {
 		// Fallback to fstat(2), if statx(2) is not supported on the host.
 		//
@@ -715,17 +740,31 @@ func (i *inode) SetStat(ctx context.Context, fs *vfs.Filesystem, creds *auth.Cre
 // +checklocksexclude:i.queue.mu
 func (i *inode) DecRef(ctx context.Context) {
 	i.inodeRefs.DecRef(func() {
-		if i.hostFD >= 0 {
-			if i.epollable {
-				fdnotifier.RemoveFD(int32(i.hostFD))
-			}
-			// i.hostFD will be closed by i.mmapFile.
+		i.ttyNodeMu.Lock()
+		node := i.ttyNode
+		i.ttyNode = nil
+		i.ttyNodeMu.Unlock()
+		if node != nil {
+			node.Remove(ctx)
 		}
+		if i.hostFD >= 0 && i.epollable {
+			fdnotifier.RemoveFD(int32(i.hostFD))
+		}
+		// i.mmapFile closes the host FD.
+		i.invalidateHostFD()
 		// We can't rely on fdnotifier when closing the fd, because the event may race
 		// with fdnotifier.RemoveFD. Instead, notify the queue explicitly.
 		i.queue.Notify(waiter.EventHUp | waiter.ReadableEvents | waiter.WritableEvents)
 		i.mmapFile.MappableRelease()
 	})
+}
+
+// invalidateHostFD stops i and i.hostSender from using the host FD.
+func (i *inode) invalidateHostFD() {
+	if i.hostSender != nil {
+		i.hostSender.Sever()
+	}
+	i.hostFD = -1
 }
 
 // Open implements kernfs.Inode.Open.
@@ -756,10 +795,11 @@ func (i *inode) open(ctx context.Context, d *kernfs.Dentry, mnt *vfs.Mount, file
 			return nil, linuxerr.ENOTTY
 		}
 
-		ep, err := newEndpoint(ctx, i.hostFD, &i.queue)
+		hs, ep, err := newEndpoint(ctx, i.hostFD, &i.queue)
 		if err != nil {
 			return nil, err
 		}
+		i.hostSender = hs
 		// Currently, we only allow Unix sockets to be imported.
 		return unixsocket.NewFileDescription(ep, ep.Type(), flags, nil, mnt, d.VFSDentry(), &i.locks, auth.CredentialsFromContext(ctx))
 
@@ -791,15 +831,24 @@ func (i *inode) OpenTTY(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, opts
 	}
 
 	flags := opts.Flags & supportedOpenFlags
-	// Every TTYFileDescription holds an explicit reference on the inode.
-	i.IncRef()
+	// Every TTYFileDescription holds an explicit reference on the inode. The
+	// caller may not hold one (see TTYNode), so the inode may already be
+	// released.
+	if !i.TryIncRef() {
+		return nil, linuxerr.EIO
+	}
 	fd := &TTYFileDescription{
 		fileDescription: fileDescription{inode: i},
 	}
 	fd.LockFD.Init(&i.locks)
 	vfsfd := &fd.vfsfd
+	_, isHostMount := mnt.Filesystem().Impl().(*filesystem)
 	if err := vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), mnt, d, &vfs.FileDescriptionOptions{
 		SpecialFile: true,
+		// If the TTY is opened through a node in another filesystem,
+		// its metadata is that of the node, as for device special
+		// files.
+		UseDentryMetadata: !isHostMount,
 	}); err != nil {
 		i.DecRef(ctx)
 		return nil, err
@@ -808,16 +857,17 @@ func (i *inode) OpenTTY(ctx context.Context, mnt *vfs.Mount, d *vfs.Dentry, opts
 }
 
 // Create a new host-backed endpoint from the given fd and its corresponding
-// notification queue.
-func newEndpoint(ctx context.Context, hostFD int, queue *waiter.Queue) (transport.Endpoint, error) {
+// notification queue. It returns the HostSender that uses the fd, and the
+// endpoint.
+func newEndpoint(ctx context.Context, hostFD int, queue *waiter.Queue) (*transport.HostSender, transport.Endpoint, error) {
 	// Set up an external transport.Endpoint using the host fd.
 	addr := fmt.Sprintf("hostfd:[%d]", hostFD)
 	e, err := transport.NewHostSender(hostFD, addr)
 	if err != nil {
-		return nil, err.ToError()
+		return nil, nil, err.ToError()
 	}
 	ep := transport.NewExternal(e.SockType(), uniqueid.GlobalProviderFromContext(ctx), queue, e, e)
-	return ep, nil
+	return e, ep, nil
 }
 
 // fileDescription is embedded by host fd implementations of FileDescriptionImpl.
@@ -1166,9 +1216,9 @@ func (i *inode) Translate(ctx context.Context, required, optional memmap.Mappabl
 
 // InvalidateUnsavable implements memmap.Mappable.InvalidateUnsavable.
 func (i *inode) InvalidateUnsavable(ctx context.Context) error {
-	// If i.hostFD becomes -1 after restore, mappings of i.mmapFile will fail
-	// all accesses but otherwise be valid, so we don't need to invalidate them
-	// before saving.
+	// If i.mmapFile has no host FD after restore, mappings of i.mmapFile will
+	// fail all accesses but otherwise be valid, so we don't need to invalidate
+	// them before saving.
 	return nil
 }
 
@@ -1200,7 +1250,13 @@ func (f *fileDescription) EventUnregister(e *waiter.Entry) {
 
 // Readiness uses the poll() syscall to check the status of the underlying FD.
 func (f *fileDescription) Readiness(mask waiter.EventMask) waiter.EventMask {
-	return fdnotifier.NonBlockingPoll(int32(f.inode.hostFD), mask)
+	fd := f.inode.hostFD
+	if fd < 0 {
+		// Report the file as ready and hung up, so that a waiter tries its
+		// operation and gets an error. There is no priority data.
+		return (waiter.ReadableEvents | waiter.WritableEvents | waiter.EventHUp | waiter.EventErr) & mask
+	}
+	return fdnotifier.NonBlockingPoll(int32(fd), mask)
 }
 
 // Epollable implements FileDescriptionImpl.Epollable.

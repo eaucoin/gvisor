@@ -36,7 +36,7 @@ go_test(
         "fuzz_test.go",
         "rewrite_test.go",
     ],
-    library = ":checkpointimage",
+    embed = [":checkpointimage"],
     deps = [
         "//pkg/sentry/pgalloc:pgalloc_metadata_go_proto",
         "//pkg/sentry/state/checkpointfiles",

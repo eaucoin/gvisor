@@ -22,9 +22,14 @@ import (
 	"runtime"
 
 	"golang.org/x/sys/unix"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/hostsyscall"
 	"gvisor.dev/gvisor/pkg/sentry/arch"
 )
+
+// syscallStubMessageOffset is the offset of the stub message in the syscall
+// thread message. It is hardcoded in stub_amd64.s.
+const syscallStubMessageOffset = hostarch.PageSize
 
 func (t *syscallThread) detach() {
 	p := t.thread
@@ -37,7 +42,7 @@ func (t *syscallThread) detach() {
 	regs.Rsp = 0
 	regs.R12 = uint64(t.stubAddr)
 	regs.R13 = uint64(t.sentryMessage.state + 1)
-	if t.seccompNotify != nil {
+	if t.seccompNotify.Load() >= 0 {
 		regs.Rbx = _RUN_SECCOMP_LOOP
 	} else {
 		regs.Rbx = _RUN_SYSCALL_LOOP
@@ -53,7 +58,7 @@ func (t *syscallThread) detach() {
 	}
 	runtime.UnlockOSThread()
 
-	if t.seccompNotify != nil {
+	if t.seccompNotify.Load() >= 0 {
 		if err := t.waitForSeccompNotify(); err != nil {
 			panic(fmt.Sprintf("%s", err))
 		}

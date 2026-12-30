@@ -68,7 +68,7 @@ func (ownerMarshaler) marshal(mr matcher) []byte {
 }
 
 // unmarshal implements matchMaker.unmarshal.
-func (ownerMarshaler) unmarshal(mapper IDMapper, buf []byte, filter stack.IPHeaderFilter) (stack.Matcher, error) {
+func (ownerMarshaler) unmarshal(mapper IDMapper, _ *stack.Stack, buf []byte, filter stack.IPHeaderFilter) (stack.Matcher, error) {
 	if len(buf) < linux.SizeOfIPTOwnerInfo {
 		return nil, fmt.Errorf("buf has insufficient size for owner match: %d", len(buf))
 	}
@@ -121,8 +121,7 @@ func (*OwnerMatcher) revision() uint8 {
 
 // Match implements Matcher.Match.
 func (om *OwnerMatcher) Match(hook stack.Hook, pkt *stack.PacketBuffer, _, _ string) (bool, bool) {
-	// Support only for OUTPUT chain.
-	if hook != stack.Output {
+	if !ownerSupportsHook(hook) {
 		return false, true
 	}
 
@@ -155,4 +154,8 @@ func (om *OwnerMatcher) Match(hook stack.Hook, pkt *stack.PacketBuffer, _, _ str
 	}
 
 	return true, false
+}
+
+func ownerSupportsHook(hook stack.Hook) bool {
+	return hook == stack.Output || hook == stack.Postrouting
 }

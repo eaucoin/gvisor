@@ -1,6 +1,7 @@
 """Defines a rule for syscall test targets."""
 
-load("//tools:defs.bzl", "default_platform", "platform_capabilities", "platforms", "save_restore_platforms")
+load("@bazel_skylib//rules:native_binary.bzl", "native_test")
+load("//tools:defs.bzl", "default_platform", "kcfi_executable", "platform_capabilities", "platforms", "save_restore_platforms", "with_test_requirements")
 
 # Maps platform names to a GVISOR_PLATFORM_SUPPORT environment variable consumed by platform_util.cc
 _platform_support_env_vars = {
@@ -10,69 +11,6 @@ _platform_support_env_vars = {
     ]))
     for platform, support in platform_capabilities.items()
 }
-
-def _runner_test_impl(ctx):
-    # Generate a runner binary.
-    runner = ctx.actions.declare_file(ctx.label.name)
-    setup = ""
-    if ctx.attr.requires_atime:
-        setup = "%s --require-atime " % ctx.executable._setup_container.short_path
-    runner_content = "\n".join([
-        "#!/bin/bash",
-        "set -euf -x -o pipefail",
-        "if [[ -n \"${TEST_UNDECLARED_OUTPUTS_DIR}\" ]]; then",
-        "  mkdir -p \"${TEST_UNDECLARED_OUTPUTS_DIR}\"",
-        "  chmod a+rwx \"${TEST_UNDECLARED_OUTPUTS_DIR}\"",
-        "fi",
-        "exec %s%s %s \"$@\" %s\n" % (
-            setup,
-            ctx.files.runner[0].short_path,
-            " ".join(ctx.attr.runner_args),
-            ctx.files.test[0].short_path,
-        ),
-    ])
-    ctx.actions.write(runner, runner_content, is_executable = True)
-
-    # Return with all transitive files.
-    runfiles = ctx.runfiles(
-        transitive_files = depset(transitive = [
-            target.data_runfiles.files
-            for target in (ctx.attr.runner, ctx.attr.test)
-            if hasattr(target, "data_runfiles")
-        ]),
-        files = ctx.files.runner + ctx.files.test,
-        collect_default = True,
-        collect_data = True,
-    )
-    if ctx.attr.requires_atime:
-        runfiles = runfiles.merge(ctx.attr._setup_container[DefaultInfo].default_runfiles)
-        runfiles = runfiles.merge(ctx.runfiles(files = [ctx.executable._setup_container]))
-    return [DefaultInfo(executable = runner, runfiles = runfiles)]
-
-_runner_test = rule(
-    attrs = {
-        "runner": attr.label(
-            default = "//test/runner:runner",
-        ),
-        "test": attr.label(
-            mandatory = True,
-        ),
-        "runner_args": attr.string_list(),
-        "requires_atime": attr.bool(
-            doc = "Enable host-backed atime updates; requires CAP_SYS_ADMIN on noatime mounts.",
-        ),
-        "_setup_container": attr.label(
-            default = "//test/runner/setup_container",
-            executable = True,
-            cfg = "target",
-        ),
-        "data": attr.label_list(
-            allow_files = True,
-        ),
-    },
-    test = True,
-    implementation = _runner_test_impl,
-)
 
 def _syscall_test(
         test,
@@ -107,6 +45,9 @@ def _syscall_test(
         kvm_use_cpu_nums = True,
         in_sandbox_cgroup = "v1",
         requires_atime = False,
+        add_host_random = False,
+        requirements = None,
+        args = [],
         **kwargs):
     limit_ephemeral_ports = limit_ephemeral_ports and (network == "host" or platform == "native")
     if limit_ephemeral_ports:
@@ -215,6 +156,7 @@ def _syscall_test(
         "--add-host-uds=" + str(add_host_uds),
         "--add-host-connector=" + str(add_host_connector),
         "--add-host-fifo=" + str(add_host_fifo),
+        "--add-host-random=" + str(add_host_random),
         "--add-host-tty=" + str(add_host_tty),
         "--strace=" + str(debug),
         "--debug=" + str(debug),
@@ -246,15 +188,39 @@ def _syscall_test(
     if platform == "ptrace":
         runner_args.append("--trace")
 
-    # Call the rule above.
-    _runner_test(
+    # Run the test binary built through kcfi_transition. All variants of a test
+    # share one kcfi_executable target.
+    kcfi_name = test.split(":")[1] + "_kcfi"
+    if not native.existing_rule(kcfi_name):
+        kcfi_executable(
+            name = kcfi_name,
+            binary = test,
+            testonly = True,
+        )
+    kcfi_test = ":" + kcfi_name
+
+    # Native, ptrace and systrap tests create namespaces.
+    kwargs = with_test_requirements(
+        kwargs,
+        requirements = requirements,
+        privileged = platform in ("native", "ptrace", "systrap"),
+    )
+
+    runner = Label("//test/runner:runner")
+    launch_args = ["--syscall-test", "$(rootpath %s)" % runner, "$(rootpath %s)" % kcfi_test]
+
+    # Native always uses a host directory; FUSE variants use guest tmpfs.
+    if requires_atime and (platform == "native" or not use_tmpfs):
+        launch_args.append("--require-atime")
+
+    native_test(
         name = name,
-        test = test,
-        # Native always uses a host directory; FUSE variants use guest tmpfs.
-        requires_atime = requires_atime and (platform == "native" or not use_tmpfs),
-        runner_args = runner_args,
+        src = Label("//test/runner/setup_container"),
+        out = name,
+        args = launch_args + runner_args + args,
+        data = [runner, kcfi_test],
         tags = tags,
-        **kwargs
+        **kwargs,
     )
 
 def dirty_sources(platform):
@@ -325,6 +291,8 @@ def syscall_test_variants(
       kvm_use_cpu_nums: use cpu numbers in kvm platform.
       in_sandbox_cgroup: cgroup version to use inside the sandbox.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
+        add_host_random binds the host random device at /dev/random.
+        requirements is the result of test_requirements.
     """
     for platform, platform_tags in all_platforms():
         # Add directfs to the default platform variant.
@@ -352,7 +320,7 @@ def syscall_test_variants(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
     if add_overlay:
@@ -378,7 +346,7 @@ def syscall_test_variants(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
     # Connected host sockets do not survive restore, so the save tests are
@@ -406,7 +374,7 @@ def syscall_test_variants(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
     if not use_tmpfs:
         # Also test shared gofer access.
@@ -432,7 +400,7 @@ def syscall_test_variants(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
     if add_fusefs:
         _syscall_test(
@@ -456,7 +424,7 @@ def syscall_test_variants(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
 def syscall_test(
@@ -519,6 +487,8 @@ def syscall_test(
         of one of its test cases finds pages written without being captured by
         that path, and the other test cases pass.
       **kwargs: Additional test arguments; requires_atime enables host atime updates.
+        add_host_random binds the host random device at /dev/random.
+        requirements is the result of test_requirements.
     """
     if not tags:
         tags = []
@@ -549,7 +519,7 @@ def syscall_test(
             one_sandbox = one_sandbox,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
     syscall_test_variants(
@@ -577,11 +547,15 @@ def syscall_test(
         nftables = nftables,
         kvm_use_cpu_nums = kvm_use_cpu_nums,
         in_sandbox_cgroup = in_sandbox_cgroup,
-        **kwargs
+        **kwargs,
     )
 
     # Add save and save_resume variants to all other variants generated above.
     if save:
+        # Saving the sandbox needs at least a large worker. Keep a higher
+        # estimate when the test itself needs more memory.
+        save_size = "enormous" if size == "enormous" else "large"
+
         # Disable go sanitizers for save tests.
         tags.append("nogotsan")
         syscall_test_variants(
@@ -604,12 +578,12 @@ def syscall_test(
             tags,
             True,  # save, generate all tests with save variant.
             False,  # save_resume, generate all tests without save_resume variant.
-            "large",  # size, use size as large by default for all S/R tests.
+            save_size,
             "long",  # timeout, use long timeout for S/R tests.
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
         # Restore lazily, loading memory while the test runs, on the default
@@ -635,7 +609,7 @@ def syscall_test(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
         # Add a save variant on every platform, and dirty source it supports,
@@ -666,7 +640,7 @@ def syscall_test(
                     nftables = nftables,
                     kvm_use_cpu_nums = kvm_use_cpu_nums,
                     in_sandbox_cgroup = in_sandbox_cgroup,
-                    **kwargs
+                    **kwargs,
                 )
 
         # And at the smallest tracking unit, a page, at which writes split
@@ -694,7 +668,7 @@ def syscall_test(
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )
 
         # Add a save variant on every platform, and dirty source it supports,
@@ -729,7 +703,7 @@ def syscall_test(
                     nftables = nftables,
                     kvm_use_cpu_nums = kvm_use_cpu_nums,
                     in_sandbox_cgroup = in_sandbox_cgroup,
-                    **kwargs
+                    **kwargs,
                 )
 
         # Add a save-resume variant on systrap and kvm in which saves are
@@ -763,7 +737,7 @@ def syscall_test(
                 nftables = nftables,
                 kvm_use_cpu_nums = kvm_use_cpu_nums,
                 in_sandbox_cgroup = in_sandbox_cgroup,
-                **kwargs
+                **kwargs,
             )
             if cow_negative_control and platform == "systrap":
                 _syscall_test(
@@ -791,7 +765,7 @@ def syscall_test(
                     in_sandbox_cgroup = in_sandbox_cgroup,
                     # One shard: the control passes if any of its test
                     # cases' saves find escapes.
-                    **dict(kwargs, shard_count = 1)
+                    **dict(kwargs, shard_count = 1),
                 )
 
         # Add save resume variant to all other variants generated above.
@@ -815,10 +789,10 @@ def syscall_test(
             tags,
             False,  # save, generate all tests without save variant.
             True,  # save_resume, generate all tests with save_resume variant.
-            "large",  # size, use size as large by default for all S/R tests.
+            save_size,
             "long",  # timeout, use long timeout for S/R tests.
             nftables = nftables,
             kvm_use_cpu_nums = kvm_use_cpu_nums,
             in_sandbox_cgroup = in_sandbox_cgroup,
-            **kwargs
+            **kwargs,
         )

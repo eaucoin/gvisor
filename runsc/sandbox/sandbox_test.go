@@ -26,8 +26,12 @@ import (
 
 	specs "github.com/opencontainers/runtime-spec/specs-go"
 	"golang.org/x/sys/unix"
+
+	controlserver "gvisor.dev/gvisor/pkg/control/server"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
 	"gvisor.dev/gvisor/pkg/sentry/state/summary"
+	"gvisor.dev/gvisor/pkg/urpc"
+	"gvisor.dev/gvisor/runsc/boot/sentryapi"
 	"gvisor.dev/gvisor/runsc/cgroup"
 	"gvisor.dev/gvisor/runsc/config"
 	"gvisor.dev/gvisor/runsc/specutils"
@@ -816,6 +820,11 @@ func TestSentryGODEBUG(t *testing.T) {
 			want: []string{"containermaxprocs=0"},
 		},
 		{
+			name: "all heap allocations",
+			conf: config.Config{Platform: "systrap", ProfileEnable: true, ProfileHeapRate: 1},
+			want: []string{"containermaxprocs=0", "memprofilerate=1"},
+		},
+		{
 			name: "kvm",
 			conf: config.Config{Platform: "kvm"},
 			want: []string{"containermaxprocs=0", "asyncpreemptoff=1", "memprofilerate=0"},
@@ -825,10 +834,165 @@ func TestSentryGODEBUG(t *testing.T) {
 			conf: config.Config{Platform: "systrap", Network: config.NetworkPlugin, ProfileEnable: true},
 			want: []string{"containermaxprocs=0", "cgocheck=0"},
 		},
+		{
+			name: "gctrace without profile",
+			conf: config.Config{Platform: "systrap", GCTrace: 1},
+			want: []string{"containermaxprocs=0", "memprofilerate=0", "gctrace=1"},
+		},
+		{
+			name: "gctrace with profile",
+			conf: config.Config{Platform: "systrap", ProfileEnable: true, GCTrace: 2},
+			want: []string{"containermaxprocs=0", "gctrace=2"},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := sentryGODEBUG(&tc.conf); !slices.Equal(got, tc.want) {
 				t.Errorf("sentryGODEBUG() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func (cm *containerManager) Mount(args *sentryapi.MountArgs, _ *struct{}) error {
+	defer args.Close()
+	cm.mountFiles <- len(args.Files)
+	return nil
+}
+
+// TestMountDirectory checks that runsc sends a regular file to the sandbox
+// control server, and refuses to send a directory.
+func TestMountDirectory(t *testing.T) {
+	socketPath := filepath.Join(t.TempDir(), "control.sock")
+	server, err := controlserver.Create(socketPath)
+	if err != nil {
+		t.Fatalf("controlserver.Create(%q) failed: %v", socketPath, err)
+	}
+	t.Cleanup(func() { server.Stop(0) })
+	mountFiles := make(chan int, 2)
+	server.Register(&containerManager{mountFiles: mountFiles})
+	server.StartServing()
+	s := &Sandbox{ControlSocketPath: socketPath}
+
+	image := filepath.Join(t.TempDir(), "image")
+	if err := os.WriteFile(image, nil, 0644); err != nil {
+		t.Fatalf("os.WriteFile(%q) failed: %v", image, err)
+	}
+	if err := s.Mount("cid", "erofs", image, "/mnt"); err != nil {
+		t.Fatalf("Mount(%q) failed: %v", image, err)
+	}
+	select {
+	case n := <-mountFiles:
+		if n != 1 {
+			t.Errorf("control server got %d files for Mount(%q), want 1", n, image)
+		}
+	default:
+		t.Errorf("control server got no Mount call for %q", image)
+	}
+
+	dir := t.TempDir()
+	err = s.Mount("cid", "erofs", dir, "/mnt")
+	if want := "not a regular file"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("Mount(%q) = %v, want an error containing %q", dir, err, want)
+	}
+	// Mount refuses the directory before the control client does, so send
+	// one to the control client directly.
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		t.Fatalf("os.Open(%q) failed: %v", dir, err)
+	}
+	defer dirFile.Close()
+	args := sentryapi.MountArgs{ContainerID: "cid", Source: dir, Destination: "/mnt", FsType: "erofs", FilePayload: urpc.FilePayload{Files: []*os.File{dirFile}}}
+	err = s.call(sentryapi.ContMgrMount, &args, nil)
+	if want := "cannot pass directory"; err == nil || !strings.Contains(err.Error(), want) {
+		t.Errorf("control call with directory %q = %v, want an error containing %q", dir, err, want)
+	}
+	select {
+	case n := <-mountFiles:
+		t.Errorf("control server got a Mount call with %d files for directory %q, want none", n, dir)
+	default:
+	}
+}
+
+func TestSandboxNetworkNamespace(t *testing.T) {
+	specWithPath := &specs.Spec{
+		Linux: &specs.Linux{
+			Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"}},
+		},
+	}
+	for _, tc := range []struct {
+		name     string
+		conf     config.Config
+		spec     *specs.Spec
+		usePasst bool
+		wantNS   specs.LinuxNamespace
+		wantOK   bool
+		wantErr  bool
+	}{
+		{
+			name:     "passt rejects spec network namespace path",
+			conf:     config.Config{Network: config.NetworkSandbox},
+			spec:     specWithPath,
+			usePasst: true,
+			wantErr:  true,
+		},
+		{
+			name:     "passt creates empty network namespace",
+			conf:     config.Config{Network: config.NetworkSandbox},
+			spec:     &specs.Spec{Linux: &specs.Linux{Namespaces: []specs.LinuxNamespace{{Type: specs.NetworkNamespace}}}},
+			usePasst: true,
+			wantNS:   specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK:   true,
+		},
+		{
+			name:     "passt without spec network namespace creates empty netns",
+			conf:     config.Config{Network: config.NetworkSandbox},
+			spec:     &specs.Spec{},
+			usePasst: true,
+			wantNS:   specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK:   true,
+		},
+		{
+			name:     "rootful sandbox joins spec network namespace path",
+			conf:     config.Config{Network: config.NetworkSandbox},
+			spec:     specWithPath,
+			usePasst: false,
+			wantNS:   specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"},
+			wantOK:   true,
+		},
+		{
+			name:   "network none creates empty network namespace",
+			conf:   config.Config{Network: config.NetworkNone},
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace},
+			wantOK: true,
+		},
+		{
+			name:   "network host with spec path joins spec path",
+			conf:   config.Config{Network: config.NetworkHost},
+			spec:   specWithPath,
+			wantNS: specs.LinuxNamespace{Type: specs.NetworkNamespace, Path: "/var/run/netns/cni0"},
+			wantOK: true,
+		},
+		{
+			name:   "network host without spec namespace uses host netns",
+			conf:   config.Config{Network: config.NetworkHost},
+			spec:   &specs.Spec{},
+			wantOK: false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gotNS, gotOK, err := sandboxNetworkNamespace(&tc.conf, tc.spec, tc.usePasst)
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "/var/run/netns/cni0") {
+					t.Errorf("sandboxNetworkNamespace() error = %v, want an error that names the spec path", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("sandboxNetworkNamespace() failed: %v", err)
+			}
+			if gotOK != tc.wantOK || gotNS != tc.wantNS {
+				t.Errorf("sandboxNetworkNamespace() = (%+v, %t), want (%+v, %t)", gotNS, gotOK, tc.wantNS, tc.wantOK)
 			}
 		})
 	}

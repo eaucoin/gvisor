@@ -18,8 +18,8 @@
 package socket
 
 import (
-	"bytes"
 	"fmt"
+	"net/netip"
 	"time"
 
 	"golang.org/x/sys/unix"
@@ -99,14 +99,14 @@ func sockErrCmsgToLinux(sockErr *tcpip.SockError) linux.SockErrCMsg {
 	switch sockErr.NetProto {
 	case header.IPv4ProtocolNumber:
 		errMsg := &linux.SockErrCMsgIPv4{SockExtendedErr: ee}
-		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
+		if sockErr.Offender.Addr.IsValid() {
 			addr, _ := ConvertAddress(linux.AF_INET, sockErr.Offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet)
 		}
 		return errMsg
 	case header.IPv6ProtocolNumber:
 		errMsg := &linux.SockErrCMsgIPv6{SockExtendedErr: ee}
-		if len(sockErr.Offender.Addr.AsSlice()) > 0 {
+		if sockErr.Offender.Addr.IsValid() {
 			addr, _ := ConvertAddress(linux.AF_INET6, sockErr.Offender)
 			errMsg.Offender = *addr.(*linux.SockAddrInet6)
 		}
@@ -415,33 +415,35 @@ func (to *SendReceiveTimeout) SendTimeout() int64 {
 // UnmarshalSockAddr unmarshals memory representing a struct sockaddr to one of
 // the ABI socket address types.
 //
-// Precondition: data must be long enough to represent a socket address of the
-// given family.
+// data may be shorter than the address type: the host kernel can return a
+// shorter address than the full struct (for example, older kernels return an
+// 18-byte sockaddr_ll for a 6-byte hardware address instead of the 20-byte
+// struct). The missing trailing bytes are treated as zero, as if the address
+// had been copied into a zeroed struct. Bytes beyond the address type are
+// ignored.
 func UnmarshalSockAddr(family int, data []byte) linux.SockAddr {
+	var addr linux.SockAddr
 	switch family {
 	case unix.AF_INET:
-		var addr linux.SockAddrInet
-		addr.UnmarshalUnsafe(data)
-		return &addr
+		addr = &linux.SockAddrInet{}
 	case unix.AF_INET6:
-		var addr linux.SockAddrInet6
-		addr.UnmarshalUnsafe(data)
-		return &addr
+		addr = &linux.SockAddrInet6{}
 	case unix.AF_UNIX:
-		var addr linux.SockAddrUnix
-		addr.UnmarshalUnsafe(data)
-		return &addr
+		addr = &linux.SockAddrUnix{}
 	case unix.AF_NETLINK:
-		var addr linux.SockAddrNetlink
-		addr.UnmarshalUnsafe(data)
-		return &addr
+		addr = &linux.SockAddrNetlink{}
 	case unix.AF_PACKET:
-		var addr linux.SockAddrLink
-		addr.UnmarshalUnsafe(data)
-		return &addr
+		addr = &linux.SockAddrLink{}
 	default:
 		panic(fmt.Sprintf("Unsupported socket family %v", family))
 	}
+	if size := addr.SizeBytes(); len(data) < size {
+		padded := make([]byte, size)
+		copy(padded, data)
+		data = padded
+	}
+	addr.UnmarshalUnsafe(data)
+	return addr
 }
 
 var sockAddrLinkSize = (&linux.SockAddrLink{}).SizeBytes()
@@ -463,9 +465,8 @@ func Htons(v uint16) uint16 {
 // isLinkLocal determines if the given IPv6 address is link-local. This is the
 // case when it has the fe80::/10 prefix. This check is used to determine when
 // the NICID is relevant for a given IPv6 address.
-func isLinkLocal(addr tcpip.Address) bool {
-	addrBytes := addr.AsSlice()
-	return len(addrBytes) >= 2 && addrBytes[0] == 0xfe && addrBytes[1]&0xc0 == 0x80
+func isLinkLocal(addr netip.Addr) bool {
+	return addr.Is6() && !addr.Is4In6() && addr.IsLinkLocalUnicast()
 }
 
 // ConvertAddress converts the given address to a native format.
@@ -481,7 +482,7 @@ func ConvertAddress(family int, addr tcpip.FullAddress) (linux.SockAddr, uint32)
 	case linux.AF_INET6:
 		var out linux.SockAddrInet6
 		addrBytes := addr.Addr.AsSlice()
-		if len(addrBytes) == header.IPv4AddressSize {
+		if addr.Addr.Is4() {
 			// Copy address in v4-mapped format.
 			copy(out.Addr[12:], addrBytes)
 			out.Addr[10] = 0xff
@@ -511,11 +512,12 @@ func ConvertAddress(family int, addr tcpip.FullAddress) (linux.SockAddr, uint32)
 
 // BytesToIPAddress converts an IPv4 or IPv6 address from the user to the
 // netstack representation taking any addresses into account.
-func BytesToIPAddress(addr []byte) tcpip.Address {
-	if bytes.Equal(addr, make([]byte, 4)) || bytes.Equal(addr, make([]byte, 16)) {
-		return tcpip.Address{}
+func BytesToIPAddress(addr []byte) netip.Addr {
+	address, ok := netip.AddrFromSlice(addr)
+	if !ok || address.IsUnspecified() {
+		return netip.Addr{}
 	}
-	return tcpip.AddrFromSlice(addr)
+	return address
 }
 
 // AddressAndFamily reads an sockaddr struct from the given address and

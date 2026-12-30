@@ -69,21 +69,17 @@ type Inotify struct {
 	// becomes readable or writable.
 	queue waiter.Queue
 
-	// evMu protects the events list and serialization scratch buffer. A
-	// separate lock is needed while queuing events: using mu may violate lock
-	// ordering, since the calling goroutine may already hold Watches.mu.
+	// evMu protects the events list. A separate lock is needed while queuing
+	// events: using mu may violate lock ordering, since the calling goroutine
+	// may already hold Watches.mu. The calling goroutine may also hold
+	// filesystem locks that are ordered after memory manager locks, so do not
+	// access application memory while holding evMu.
 	evMu inotifyEventMutex `state:"nosave"`
 
 	// A list of pending events for this inotify instance.
 	//
 	// +checklocks:evMu
 	events eventList
-
-	// A scratch buffer, used to serialize inotify events. Allocate this
-	// ahead of time for the sake of performance.
-	//
-	// +checklocks:evMu
-	scratch []byte
 
 	mu inotifyMutex `state:"nosave"`
 
@@ -114,7 +110,6 @@ func NewInotifyFD(ctx context.Context, vfsObj *VirtualFilesystem, flags uint32) 
 	defer vd.DecRef(ctx)
 	fd := &Inotify{
 		id:      id,
-		scratch: make([]byte, inotifyEventBaseSize),
 		watches: make(map[int32]*Watch),
 	}
 	if err := fd.vfsfd.Init(fd, flags, auth.CredentialsFromContext(ctx), vd.Mount(), vd.Dentry(), &FileDescriptionOptions{
@@ -147,8 +142,7 @@ func (i *Inotify) Release(ctx context.Context) {
 		if ws == nil {
 			panic("Cannot remove watch from an unwatchable dentry")
 		}
-		ws.Remove(i.id)
-		if ws.Size() == 0 {
+		if ws.remove(i) == 0 {
 			ds = append(ds, d)
 		}
 	}
@@ -217,47 +211,37 @@ func (i *Inotify) Read(ctx context.Context, dst usermem.IOSequence, opts ReadOpt
 		return 0, linuxerr.EINVAL
 	}
 
-	i.evMu.Lock()
-	defer i.evMu.Unlock()
-
-	if i.events.Empty() {
-		// Nothing to read yet, tell caller to block.
-		return 0, linuxerr.ErrWouldBlock
-	}
-
 	var writeLen int64
-	for it := i.events.Front(); it != nil; {
-		// Advance `it` before the element is removed from the list, or else
-		// it.Next() will always be nil.
-		event := it
-		it = it.Next()
-
-		// Does the buffer have enough remaining space to hold the event we're
-		// about to write out?
-		if dst.NumBytes() < int64(event.sizeOf()) {
-			if writeLen > 0 {
-				// Buffer wasn't big enough for all pending events, but we did
-				// write some events out.
+	for {
+		// Dequeue one event at a time and release evMu before copying it out.
+		i.evMu.Lock()
+		event := i.events.Front()
+		if event == nil || dst.NumBytes() < int64(event.sizeOf()) {
+			i.evMu.Unlock()
+			switch {
+			case writeLen > 0:
 				return writeLen, nil
+			case event == nil:
+				// Nothing to read yet, tell caller to block.
+				return 0, linuxerr.ErrWouldBlock
+			default:
+				// The first event does not fit in dst.
+				return 0, linuxerr.EINVAL
 			}
-			return 0, linuxerr.EINVAL
 		}
-
 		// Linux always dequeues an available event as long as there's enough
 		// buffer space to copy it out, even if the copy below fails. Emulate
 		// this behaviour.
 		i.events.Remove(event)
+		i.evMu.Unlock()
 
-		// Buffer has enough space, copy event to the read buffer.
-		n, err := event.CopyTo(ctx, i.scratch, dst)
+		n, err := event.CopyTo(ctx, dst)
 		if err != nil {
 			return 0, err
 		}
-
 		writeLen += n
 		dst = dst.DropFirst64(n)
 	}
-	return writeLen, nil
 }
 
 // Ioctl implements FileDescriptionImpl.Ioctl.
@@ -309,6 +293,7 @@ func (i *Inotify) queueEvent(ev *Event) {
 // Precondition: ws must be the watch set for target d.
 //
 // +checklocks:i.mu
+// +checklocks:ws.mu
 func (i *Inotify) newWatchLocked(d *Dentry, ws *Watches, mask uint32) *Watch {
 	w := &Watch{
 		owner:  i,
@@ -320,7 +305,10 @@ func (i *Inotify) newWatchLocked(d *Dentry, ws *Watches, mask uint32) *Watch {
 	// Hold the watch in this inotify instance as well as the watch set on the
 	// target.
 	i.watches[w.wd] = w
-	ws.Add(w)
+	if ws.ws == nil {
+		ws.ws = make(map[uint64]*Watch)
+	}
+	ws.ws[i.id] = w
 	return w
 }
 
@@ -332,21 +320,24 @@ func (i *Inotify) nextWatchIDLocked() int32 {
 	return i.nextWatchMinusOne
 }
 
-// AddWatch constructs a new inotify watch and adds it to the target. It
-// returns the watch descriptor returned by inotify_add_watch(2).
+// AddWatch adds or updates an inotify watch on target. It returns the watch
+// descriptor returned by inotify_add_watch(2).
 //
 // The caller must hold a reference on target.
-func (i *Inotify) AddWatch(target *Dentry, mask uint32) int32 {
-	// Note: Locking this inotify instance protects the result returned by
-	// Lookup() below. With the lock held, we know for sure the lookup result
-	// won't become stale because it's impossible for *this* instance to
-	// add/remove watches on target.
+func (i *Inotify) AddWatch(target *Dentry, mask uint32) (int32, error) {
 	i.mu.Lock()
 	defer i.mu.Unlock()
 
 	ws := target.Watches()
-	// Does the target already have a watch from this inotify instance?
-	if existing := ws.Lookup(i.id); existing != nil {
+	ws.mu.Lock()
+	defer ws.mu.Unlock()
+	// Check and update both watch indexes under the same locks.
+	if existing := ws.ws[i.id]; existing != nil {
+		// IN_MASK_CREATE requires a new watch, even if the original watch
+		// was added through a different pathname.
+		if mask&linux.IN_MASK_CREATE != 0 {
+			return 0, linuxerr.EEXIST
+		}
 		newmask := mask
 		if mask&linux.IN_MASK_ADD != 0 {
 			// "Add (OR) events to watch mask for this pathname if it already
@@ -354,12 +345,12 @@ func (i *Inotify) AddWatch(target *Dentry, mask uint32) int32 {
 			newmask |= existing.mask.Load()
 		}
 		existing.mask.Store(newmask)
-		return existing.wd
+		return existing.wd, nil
 	}
 
 	// No existing watch, create a new watch.
-	w := i.newWatchLocked(target, ws, mask)
-	return w.wd
+	w := i.newWatchLocked(target, ws, mask&^linux.IN_MASK_CREATE)
+	return w.wd, nil
 }
 
 // RmWatch looks up an inotify watch for the given 'wd' and configures the
@@ -383,8 +374,7 @@ func (i *Inotify) RmWatch(ctx context.Context, wd int32) error {
 	if ws == nil {
 		panic("Watched dentry cannot have nil watch set")
 	}
-	ws.Remove(w.OwnerID())
-	remaining := ws.Size()
+	remaining := ws.remove(i)
 	i.mu.Unlock()
 
 	if remaining == 0 {
@@ -417,59 +407,15 @@ func (w *Watches) Size() int {
 	return len(w.ws)
 }
 
-// Lookup returns the watch owned by an inotify instance with the given id.
-// Returns nil if no such watch exists.
+// remove detaches this instance's watch and returns the number left. The
+// target may already have detached all watches in HandleDeletion.
 //
-// Precondition: the inotify instance with the given id must be locked to
-// prevent the returned watch from being concurrently modified or replaced in
-// Inotify.watches.
-func (w *Watches) Lookup(id uint64) *Watch {
+// +checklocks:i.mu
+func (w *Watches) remove(i *Inotify) int {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.ws[id]
-}
-
-// Add adds watch into this set of watches.
-//
-// Precondition: the inotify instance with the given id must be locked.
-func (w *Watches) Add(watch *Watch) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	owner := watch.OwnerID()
-	// Sanity check, we should never have two watches for one owner on the
-	// same target.
-	if _, exists := w.ws[owner]; exists {
-		panic(fmt.Sprintf("Watch collision with ID %+v", owner))
-	}
-	if w.ws == nil {
-		w.ws = make(map[uint64]*Watch)
-	}
-	w.ws[owner] = watch
-}
-
-// Remove removes a watch with the given id from this set of watches and
-// releases it. The caller is responsible for generating any watch removal
-// event, as appropriate. The provided id must match an existing watch in this
-// collection.
-//
-// Precondition: the inotify instance with the given id must be locked.
-func (w *Watches) Remove(id uint64) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
-	if w.ws == nil {
-		// This watch set is being destroyed. The thread executing the
-		// destructor is already in the process of deleting all our watches. We
-		// got here with no references on the target because we raced with the
-		// destructor notifying all the watch owners of destruction. See the
-		// comment in Watches.HandleDeletion for why this race exists.
-		return
-	}
-
-	// It is possible for w.Remove() to be called for the same watch multiple
-	// times. See the treatment of one-shot watches in Watches.Notify().
-	delete(w.ws, id)
+	delete(w.ws, i.id)
+	return len(w.ws)
 }
 
 // Notify queues a new event with watches in this set. Watches with
@@ -575,11 +521,6 @@ type Watch struct {
 	expired atomicbitops.Int32
 }
 
-// OwnerID returns the id of the inotify instance that owns this watch.
-func (w *Watch) OwnerID() uint64 {
-	return w.owner.id
-}
-
 // ExcludeUnlinked indicates whether the watched object should continue to be
 // notified of events originating from a path that has been unlinked.
 //
@@ -618,20 +559,16 @@ func (w *Watch) Notify(name string, events uint32, cookie uint32) bool {
 	return false
 }
 
-// Event represents a struct inotify_event from linux.
+// Event represents a struct inotify_event from linux. All fields except
+// for eventEntry are immutable.
 //
 // +stateify savable
 type Event struct {
 	eventEntry
 
-	wd     int32
-	mask   uint32
-	cookie uint32
-
-	// len is computed based on the name field is set automatically by
-	// Event.setName. It should be 0 when no name is set; otherwise it is the
-	// length of the name slice.
-	len uint32
+	// hdr is the serialized struct inotify_event, excluding the name. setName
+	// sets its len field.
+	hdr [inotifyEventBaseSize]byte
 
 	// The name field has special padding requirements and should only be set by
 	// calling Event.setName.
@@ -639,14 +576,13 @@ type Event struct {
 }
 
 func newEvent(wd int32, name string, events, cookie uint32) *Event {
-	e := &Event{
-		wd:     wd,
-		mask:   events,
-		cookie: cookie,
-	}
+	e := &Event{}
 	if name != "" {
 		e.setName(name)
 	}
+	hostarch.ByteOrder.PutUint32(e.hdr[0:], uint32(wd))
+	hostarch.ByteOrder.PutUint32(e.hdr[4:], events)
+	hostarch.ByteOrder.PutUint32(e.hdr[8:], cookie)
 	return e
 }
 
@@ -672,41 +608,31 @@ func (e *Event) setName(name string) {
 	// multiple of inotifyEventBaseSize.
 	unpaddedLen := len(name) + 1
 	// Round up to nearest multiple of inotifyEventBaseSize.
-	e.len = uint32((unpaddedLen + inotifyEventBaseSize - 1) & ^(inotifyEventBaseSize - 1))
+	paddedLen := uint32((unpaddedLen + inotifyEventBaseSize - 1) & ^(inotifyEventBaseSize - 1))
 	// Make sure we haven't overflowed and wrapped around when rounding.
-	if unpaddedLen > int(e.len) {
+	if unpaddedLen > int(paddedLen) {
 		panic("Overflow when rounding inotify event size, the 'name' field was too big.")
 	}
-	e.name = paddedBytes(name, e.len)
+	e.name = paddedBytes(name, paddedLen)
+	hostarch.ByteOrder.PutUint32(e.hdr[12:], paddedLen)
 }
 
 func (e *Event) sizeOf() int {
-	s := inotifyEventBaseSize + int(e.len)
-	if s < inotifyEventBaseSize {
-		panic("Overflowed event size")
-	}
-	return s
+	return inotifyEventBaseSize + len(e.name)
 }
 
-// CopyTo serializes this event to dst. buf is used as a scratch buffer to
-// construct the output. We use a buffer allocated ahead of time for
-// performance. buf must be at least inotifyEventBaseSize bytes.
-func (e *Event) CopyTo(ctx context.Context, buf []byte, dst usermem.IOSequence) (int64, error) {
-	hostarch.ByteOrder.PutUint32(buf[0:], uint32(e.wd))
-	hostarch.ByteOrder.PutUint32(buf[4:], e.mask)
-	hostarch.ByteOrder.PutUint32(buf[8:], e.cookie)
-	hostarch.ByteOrder.PutUint32(buf[12:], e.len)
-
+// CopyTo copies this event to dst.
+func (e *Event) CopyTo(ctx context.Context, dst usermem.IOSequence) (int64, error) {
 	writeLen := 0
 
-	n, err := dst.CopyOut(ctx, buf)
+	n, err := dst.CopyOut(ctx, e.hdr[:])
 	if err != nil {
 		return 0, err
 	}
 	writeLen += n
 	dst = dst.DropFirst(n)
 
-	if e.len > 0 {
+	if len(e.name) > 0 {
 		n, err = dst.CopyOut(ctx, e.name)
 		if err != nil {
 			return 0, err
@@ -723,11 +649,7 @@ func (e *Event) CopyTo(ctx context.Context, buf []byte, dst usermem.IOSequence) 
 }
 
 func (e *Event) equals(other *Event) bool {
-	return e.wd == other.wd &&
-		e.mask == other.mask &&
-		e.cookie == other.cookie &&
-		e.len == other.len &&
-		bytes.Equal(e.name, other.name)
+	return e.hdr == other.hdr && bytes.Equal(e.name, other.name)
 }
 
 // InotifyEventFromStatMask generates the appropriate events for an operation

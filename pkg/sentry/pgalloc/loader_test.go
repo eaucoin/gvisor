@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//go:build !pagesize_64k
-
 package pgalloc
 
 import (
@@ -174,14 +172,14 @@ func TestAsyncLoadFaultWait(t *testing.T) {
 			// The background reads in flight, at most a read and
 			// aplQueueDelay, then the fault's own read.
 			maxWait: testDisk.transferTime(testDisk.maxReadBytes) + aplQueueDelay +
-				testDisk.transferTime(hostarch.PageSize) + 2*testDisk.latency,
+				testDisk.transferTime(checkpointimage.PageSize) + 2*testDisk.latency,
 		},
 		{
 			name:    "object store",
 			opts:    testObjectStore,
 			size:    64 << 20,
 			at:      60 * time.Millisecond,
-			maxWait: testObjectStore.transferTime(hostarch.PageSize) + testObjectStore.latency,
+			maxWait: testObjectStore.transferTime(checkpointimage.PageSize) + testObjectStore.latency,
 		},
 		{
 			// Every slot but the fault's holds a background read from
@@ -190,7 +188,7 @@ func TestAsyncLoadFaultWait(t *testing.T) {
 			opts:    testParallelObjectStore,
 			size:    64 << 20,
 			at:      60 * time.Millisecond,
-			maxWait: testParallelObjectStore.transferTime(hostarch.PageSize) + testParallelObjectStore.latency,
+			maxWait: testParallelObjectStore.transferTime(checkpointimage.PageSize) + testParallelObjectStore.latency,
 		},
 		{
 			// While probing raises the reads in flight, which slows each
@@ -200,7 +198,7 @@ func TestAsyncLoadFaultWait(t *testing.T) {
 			opts:    testContendedObjectStore,
 			size:    64 << 20,
 			at:      60 * time.Millisecond,
-			maxWait: testContendedObjectStore.transferTime(4*hostarch.PageSize) + testContendedObjectStore.latency,
+			maxWait: testContendedObjectStore.transferTime(4*checkpointimage.PageSize) + testContendedObjectStore.latency,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -216,7 +214,7 @@ func TestAsyncLoadFaultWait(t *testing.T) {
 			for r.advanceToNext().completed < tc.at {
 			}
 			r.waitPending()
-			last := memmap.FileRange{fr.End - hostarch.PageSize, fr.End}
+			last := memmap.FileRange{fr.End - checkpointimage.PageSize, fr.End}
 			lastOff := int64(last.Start - fr.Start)
 			if _, ok := r.readAt(lastOff); ok {
 				t.Fatalf("the last page was read before the fault; load a larger image")
@@ -238,7 +236,7 @@ func TestAsyncLoadFaultWait(t *testing.T) {
 			if awaited.submitted != faultAt {
 				t.Errorf("awaited read submitted at %v, want at once, at the fault's %v", awaited.submitted, faultAt)
 			}
-			if awaited.len != hostarch.PageSize {
+			if awaited.len != checkpointimage.PageSize {
 				t.Errorf("awaited read is %d bytes, want one page", awaited.len)
 			}
 			waited := awaited.completed - faultAt
@@ -270,7 +268,7 @@ func TestAsyncLoadFaultWaitWithoutWaitOr(t *testing.T) {
 	t.Cleanup(func() { releaseAll(t, restored) })
 
 	next := r.waitPending()
-	last := memmap.FileRange{fr.End - hostarch.PageSize, fr.End}
+	last := memmap.FileRange{fr.End - checkpointimage.PageSize, fr.End}
 	lastOff := int64(last.Start - fr.Start)
 	done := awaitAsync(restored, last)
 	waitForWaiters(t, l.apfl, 1)
@@ -429,9 +427,9 @@ func TestAsyncLoadParallelReads(t *testing.T) {
 // the queue, so that it does not delay later waiters), and that a waiter
 // wakes only when all of its range is loaded.
 func TestAsyncLoadAwaitedReadsInArrivalOrder(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 64*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 64*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -442,7 +440,7 @@ func TestAsyncLoadAwaitedReadsInArrivalOrder(t *testing.T) {
 	r.waitInflight(1)
 
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 	// Three waiters, in this order: page 50; pages 30-31; page 40.
 	first := awaitAsync(restored, page(50))
@@ -465,7 +463,7 @@ func TestAsyncLoadAwaitedReadsInArrivalOrder(t *testing.T) {
 		{31, second},
 	} {
 		rd := r.advanceToNext()
-		if got := uint64(rd.off) / hostarch.PageSize; got != want.page {
+		if got := uint64(rd.off) / checkpointimage.PageSize; got != want.page {
 			t.Fatalf("read page %d, want page %d", got, want.page)
 		}
 		if want.done == nil {
@@ -494,9 +492,9 @@ func TestAsyncLoadAwaitedReadsInArrivalOrder(t *testing.T) {
 // unloaded offset, which lets MapInternal skip locking for loaded pages, and
 // its completion of MemoryFile loading.
 func TestAsyncLoadCompletionAccounting(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 4*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 4*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -512,7 +510,7 @@ func TestAsyncLoadCompletionAccounting(t *testing.T) {
 	amfl := loads.amfls[0]
 	for i := uint64(0); i < 4; i++ {
 		r.waitPending()
-		if got, want := amfl.minUnloaded.Load(), fr.Start+i*hostarch.PageSize; got != want {
+		if got, want := amfl.minUnloaded.Load(), fr.Start+i*checkpointimage.PageSize; got != want {
 			t.Errorf("before loading page %d: minUnloaded = %#x, want %#x", i, got, want)
 		}
 		r.advanceToNext()
@@ -542,8 +540,8 @@ func TestAsyncLoadCompletionAccounting(t *testing.T) {
 // are never read.
 func TestAsyncLoadCancelWasteLoad(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	kept := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
-	freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	kept := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
+	freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() {
 		f.DecRef(kept)
 		f.DecRef(freed)
@@ -554,7 +552,7 @@ func TestAsyncLoadCancelWasteLoad(t *testing.T) {
 	img := saveImage(t, SaveOpts{}, f)
 
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -586,8 +584,8 @@ func TestAsyncLoadCancelWasteLoad(t *testing.T) {
 // completes.
 func TestAsyncLoadCanceledBytes(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	kept := allocate(t, f, 16*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
-	freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	kept := allocate(t, f, 16*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
+	freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() {
 		f.DecRef(kept)
 		f.DecRef(freed)
@@ -598,7 +596,7 @@ func TestAsyncLoadCanceledBytes(t *testing.T) {
 	img := saveImage(t, SaveOpts{}, f)
 
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -616,12 +614,12 @@ func TestAsyncLoadCanceledBytes(t *testing.T) {
 	// decommits page 8 of kept and frees the second allocation, whose reads
 	// have not started.
 	r.waitInflight(1)
-	page8 := memmap.FileRange{kept.Start + 8*hostarch.PageSize, kept.Start + 9*hostarch.PageSize}
+	page8 := memmap.FileRange{kept.Start + 8*checkpointimage.PageSize, kept.Start + 9*checkpointimage.PageSize}
 	restored.Decommit(page8)
 	gens.set(page8, 0)
 	restored.DecRef(freed)
-	if total, _, canceled := totals(); total != 15*hostarch.PageSize || canceled != 9*hostarch.PageSize {
-		t.Errorf("after the decommit and the free: %d bytes to load, %d canceled; want %d and %d", total, canceled, 15*hostarch.PageSize, 9*hostarch.PageSize)
+	if total, _, canceled := totals(); total != 15*checkpointimage.PageSize || canceled != 9*checkpointimage.PageSize {
+		t.Errorf("after the decommit and the free: %d bytes to load, %d canceled; want %d and %d", total, canceled, 15*checkpointimage.PageSize, 9*checkpointimage.PageSize)
 	}
 	checkInvariants(t, restored)
 
@@ -640,20 +638,20 @@ func TestAsyncLoadCanceledBytes(t *testing.T) {
 // every waiter for pages that are not loaded, now and later, while loaded
 // pages stay usable.
 func TestAsyncLoadErrorIsSticky(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
-	r.failAt(8 * hostarch.PageSize)
+	r.failAt(8 * checkpointimage.PageSize)
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoad(t, img, r, restored)
 	t.Cleanup(func() { releaseAll(t, restored) })
 	r.waitInflight(1)
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 	failed := awaitAsync(restored, page(8))
 	waitForWaiters(t, l.apfl, 1)
@@ -687,9 +685,9 @@ func TestAsyncLoadErrorIsSticky(t *testing.T) {
 // waiter withdrawn, while other goroutines' awaits of the same pages, and the
 // loading of the pages, go on as before.
 func TestAsyncLoadAwaitCanceled(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -699,7 +697,7 @@ func TestAsyncLoadAwaitCanceled(t *testing.T) {
 	t.Cleanup(func() { releaseAll(t, restored) })
 	r.waitInflight(1)
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 
 	// A goroutine awaiting a page, cut short, and its later awaits.
@@ -773,9 +771,9 @@ func TestAsyncLoadAwaitCanceled(t *testing.T) {
 // earlier await used may still be woken for that one, by the loader or by
 // CancelAwaits, whichever came second.
 func TestAsyncLoadLateWakeups(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -785,7 +783,7 @@ func TestAsyncLoadLateWakeups(t *testing.T) {
 	t.Cleanup(func() { releaseAll(t, restored) })
 	r.waitInflight(1)
 
-	page := memmap.FileRange{fr.Start + 8*hostarch.PageSize, fr.Start + 9*hostarch.PageSize}
+	page := memmap.FileRange{fr.Start + 8*checkpointimage.PageSize, fr.Start + 9*checkpointimage.PageSize}
 	var amfl *asyncMemoryFileLoad
 	for _, amfl = range restored.asyncPageLoad.Load().amfls {
 		if amfl != nil {
@@ -835,8 +833,8 @@ func TestAsyncLoadLateWakeups(t *testing.T) {
 // become waste while they are read into.
 func TestAsyncLoadAwaitCanceledPagesFreed(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	kept := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
-	freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	kept := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
+	freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() {
 		f.DecRef(kept)
 		f.DecRef(freed)
@@ -847,7 +845,7 @@ func TestAsyncLoadAwaitCanceledPagesFreed(t *testing.T) {
 	img := saveImage(t, SaveOpts{}, f)
 
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -860,7 +858,7 @@ func TestAsyncLoadAwaitCanceledPagesFreed(t *testing.T) {
 
 	// A goroutine awaits a page of freed; its read is in flight when its
 	// await is cut short.
-	awaited := memmap.FileRange{Start: freed.Start + 4*hostarch.PageSize, End: freed.Start + 5*hostarch.PageSize}
+	awaited := memmap.FileRange{Start: freed.Start + 4*checkpointimage.PageSize, End: freed.Start + 5*checkpointimage.PageSize}
 	gid := make(chan int64, 1)
 	result := make(chan error, 1)
 	go func() {
@@ -910,8 +908,8 @@ func checkReleased(t *testing.T, f *MemoryFile) {
 // inflight read").
 func TestAsyncLoadAwaitCanceledPagesFreedReadFails(t *testing.T) {
 	f := newTestMemoryFile(t, testMemoryFileOpts{})
-	kept := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
-	freed := allocate(t, f, 8*hostarch.PageSize, AllocOpts{Kind: usage.Anonymous})
+	kept := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
+	freed := allocate(t, f, 8*checkpointimage.PageSize, AllocOpts{Kind: usage.Anonymous})
 	t.Cleanup(func() {
 		f.DecRef(kept)
 		f.DecRef(freed)
@@ -922,13 +920,13 @@ func TestAsyncLoadAwaitCanceledPagesFreedReadFails(t *testing.T) {
 	img := saveImage(t, SaveOpts{}, f)
 
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
 	// The read of the awaited page fails.
-	awaited := memmap.FileRange{Start: freed.Start + 4*hostarch.PageSize, End: freed.Start + 5*hostarch.PageSize}
+	awaited := memmap.FileRange{Start: freed.Start + 4*checkpointimage.PageSize, End: freed.Start + 5*checkpointimage.PageSize}
 	r.failAt(int64(awaited.Start - kept.Start))
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoad(t, img, r, restored)
@@ -971,9 +969,9 @@ func TestAsyncLoadAwaitCanceledPagesFreedReadFails(t *testing.T) {
 // those reads hold on their pages are dropped, so that pages freed while they
 // were read into are released.
 func TestAsyncLoadWaitErrorDropsReadReferences(t *testing.T) {
-	fr, _, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, _, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -1013,9 +1011,9 @@ func TestFailAsyncPageLoads(t *testing.T) {
 		{name: "with every slot busy", awaited: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fr, _, img := loaderTestImage(t, 16*hostarch.PageSize)
+			fr, _, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 			r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-				maxReadBytes: hostarch.PageSize,
+				maxReadBytes: checkpointimage.PageSize,
 				maxParallel:  2,
 				latency:      time.Millisecond,
 				manual:       true,
@@ -1026,7 +1024,7 @@ func TestFailAsyncPageLoads(t *testing.T) {
 			r.waitInflight(1)
 			var waited <-chan error
 			if tc.awaited {
-				waited = awaitAsync(restored, memmap.FileRange{fr.Start + 8*hostarch.PageSize, fr.Start + 9*hostarch.PageSize})
+				waited = awaitAsync(restored, memmap.FileRange{fr.Start + 8*checkpointimage.PageSize, fr.Start + 9*checkpointimage.PageSize})
 				waitForWaiters(t, l.apfl, 1)
 				r.waitInflight(2)
 			}
@@ -1057,7 +1055,7 @@ func TestFailAsyncPageLoads(t *testing.T) {
 	}
 
 	t.Run("once loaded", func(t *testing.T) {
-		fr, gens, img := loaderTestImage(t, 4*hostarch.PageSize)
+		fr, gens, img := loaderTestImage(t, 4*checkpointimage.PageSize)
 		r := newTestPagesFile(t, img.pages, testPagesFileOpts{latency: time.Millisecond})
 		restored := newTestMemoryFile(t, testMemoryFileOpts{})
 		l := startLoad(t, img, r, restored)
@@ -1099,9 +1097,9 @@ func (r *staleWakeReader) WaitOr(cs []stateio.Completion, wake <-chan struct{}) 
 // ends does, waits again rather than add a read it has no slot for, and loads
 // every page.
 func TestAsyncLoadStaleWake(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 8*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 8*checkpointimage.PageSize)
 	r := &staleWakeReader{testPagesFile: newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 	})}
@@ -1121,9 +1119,9 @@ func TestAsyncLoadStaleWake(t *testing.T) {
 // CurrentAsyncPageLoadProgress says it of every load in progress, from its
 // start until it ends.
 func TestAsyncPageLoadProgress(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  2,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -1150,7 +1148,7 @@ func TestAsyncPageLoadProgress(t *testing.T) {
 	check("retrying with no waiter", AsyncPageLoadProgress{Loading: true})
 
 	// A waiter, as the reader retries: stalled.
-	waited := awaitAsync(restored, memmap.FileRange{fr.Start + 8*hostarch.PageSize, fr.Start + 9*hostarch.PageSize})
+	waited := awaitAsync(restored, memmap.FileRange{fr.Start + 8*checkpointimage.PageSize, fr.Start + 9*checkpointimage.PageSize})
 	waitForWaiters(t, l.apfl, 1)
 	check("retrying with a waiter", AsyncPageLoadProgress{Loading: true, Stalled: true})
 	// The reader no more retrying, the waiter still waiting: no stall.
@@ -1181,22 +1179,22 @@ func TestAsyncPageLoadProgress(t *testing.T) {
 // TestAsyncLoadErrorWakesLoadedWaiters checks that when a read fails, the
 // waiters for pages loaded by reads completed in the same batch are woken.
 func TestAsyncLoadErrorWakesLoadedWaiters(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 2*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 2*checkpointimage.PageSize)
 	// Both reads complete at the same virtual time, so that the loader gets
 	// both completions from one Wait: first page 0's, then page 1's, which
 	// fails. (Background reads leave one of the three slots free.)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  3,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
-	r.failAt(hostarch.PageSize)
+	r.failAt(checkpointimage.PageSize)
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoad(t, img, r, restored)
 	t.Cleanup(func() { releaseAll(t, restored) })
 	r.waitInflight(2)
-	page0 := memmap.FileRange{fr.Start, fr.Start + hostarch.PageSize}
+	page0 := memmap.FileRange{fr.Start, fr.Start + checkpointimage.PageSize}
 	loaded := awaitAsync(restored, page0)
 	waitForWaiters(t, l.apfl, 1)
 
@@ -1216,9 +1214,9 @@ func TestAsyncLoadErrorWakesLoadedWaiters(t *testing.T) {
 // longer loaded, and their waiters are woken at once; pages whose read is in
 // flight are decommitted again as the read completes.
 func TestAsyncLoadDecommit(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -1227,7 +1225,7 @@ func TestAsyncLoadDecommit(t *testing.T) {
 	l := startLoad(t, img, r, restored)
 	t.Cleanup(func() { releaseAll(t, restored) })
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 	// A background read of the first four pages takes the only slot.
 	r.waitInflight(1)
@@ -1286,16 +1284,16 @@ func (r *deliveredHookReader) WaitOr(cs []stateio.Completion, wake <-chan struct
 // its read has written it, but before the loader has processed the read's
 // completion, reads as zeros once loading has completed.
 func TestAsyncLoadDecommitAfterReadDelivered(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 8*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 8*checkpointimage.PageSize)
 	pf := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 	// Only the loader's goroutine calls delivered.
 	decommitted := false
@@ -1328,20 +1326,20 @@ func TestAsyncLoadDecommitAfterReadDelivered(t *testing.T) {
 // loading ends with it, while the other pages of the read, not decommitted,
 // fail: the read wrote the page before it failed, and nothing will load it.
 func TestAsyncLoadDecommitFailedRead(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 8*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 8*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
 	// The read of pages 0-3 writes pages 0 and 1, then fails.
-	r.failAt(2 * hostarch.PageSize)
+	r.failAt(2 * checkpointimage.PageSize)
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoad(t, img, r, restored)
 	t.Cleanup(func() { releaseAll(t, restored) })
 	page := func(i uint64) memmap.FileRange {
-		return memmap.FileRange{fr.Start + i*hostarch.PageSize, fr.Start + (i+1)*hostarch.PageSize}
+		return memmap.FileRange{fr.Start + i*checkpointimage.PageSize, fr.Start + (i+1)*checkpointimage.PageSize}
 	}
 	r.waitInflight(1)
 	// A goroutine awaits page 1, which the read in flight loads.
@@ -1368,9 +1366,9 @@ func TestAsyncLoadDecommitFailedRead(t *testing.T) {
 // TestSaveDuringAsyncLoad checks that saving a MemoryFile whose pages are
 // still loading waits for them and saves them all.
 func TestSaveDuringAsyncLoad(t *testing.T) {
-	fr, gens, img := loaderTestImage(t, 32*hostarch.PageSize)
+	fr, gens, img := loaderTestImage(t, 32*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: 4 * hostarch.PageSize,
+		maxReadBytes: 4 * checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
@@ -1422,7 +1420,7 @@ func TestAsyncLoadWaitMetrics(t *testing.T) {
 	t.Cleanup(func() { releaseAll(t, restored) })
 
 	r.waitPending()
-	last := memmap.FileRange{fr.End - hostarch.PageSize, fr.End}
+	last := memmap.FileRange{fr.End - checkpointimage.PageSize, fr.End}
 	faultAt := time.Duration(r.nanotime())
 	done := awaitAsync(restored, last)
 	waitForWaiters(t, l.apfl, 1)
@@ -1437,8 +1435,8 @@ func TestAsyncLoadWaitMetrics(t *testing.T) {
 	if got := asyncLoadWaits.Value() - waits; got != 1 {
 		t.Errorf("waits = %d, want 1", got)
 	}
-	if got := asyncLoadWaitBytes.Value() - waitBytes; got != hostarch.PageSize {
-		t.Errorf("bytes waited for = %d, want %d", got, hostarch.PageSize)
+	if got := asyncLoadWaitBytes.Value() - waitBytes; got != checkpointimage.PageSize {
+		t.Errorf("bytes waited for = %d, want %d", got, checkpointimage.PageSize)
 	}
 	if got, want := time.Duration(asyncLoadWaitNanoseconds.Value()-waitNanoseconds), awaited.completed-faultAt; got != want {
 		t.Errorf("time waited = %v, want %v", got, want)
@@ -1475,7 +1473,7 @@ func TestAsyncLoadScatteredLayer(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// One range per page of a read, as readers of pages files
 			// provision (stateio.NewPagesFileFDReader).
-			tc.opts.maxRanges = int(tc.opts.maxReadBytes / hostarch.PageSize)
+			tc.opts.maxRanges = int(tc.opts.maxReadBytes / checkpointimage.PageSize)
 			// The parent holds every page but every third, which is zero; the
 			// delta writes every fourth page and zeroes the page after it,
 			// leaving the parent the third and fourth of every four.
@@ -1549,14 +1547,14 @@ func TestAsyncLoadScatteredLayer(t *testing.T) {
 // deadline past: the pages will never load, and the save is not one to try
 // again.
 func TestLoadWaitAfterFailure(t *testing.T) {
-	fr, _, img := loaderTestImage(t, 16*hostarch.PageSize)
+	fr, _, img := loaderTestImage(t, 16*checkpointimage.PageSize)
 	r := newTestPagesFile(t, img.pages, testPagesFileOpts{
-		maxReadBytes: hostarch.PageSize,
+		maxReadBytes: checkpointimage.PageSize,
 		maxParallel:  1,
 		latency:      time.Millisecond,
 		manual:       true,
 	})
-	r.failAt(8 * hostarch.PageSize)
+	r.failAt(8 * checkpointimage.PageSize)
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoad(t, img, r, restored)
 	t.Cleanup(func() { releaseAll(t, restored) })
@@ -1566,7 +1564,7 @@ func TestLoadWaitAfterFailure(t *testing.T) {
 		t.Fatalf("async page loading: got %v, want EIO", err)
 	}
 	restored.EnableDirtyTracking()
-	restored.MarkDirty(memmap.FileRange{Start: fr.Start + 8*hostarch.PageSize, End: fr.Start + 9*hostarch.PageSize})
+	restored.MarkDirty(memmap.FileRange{Start: fr.Start + 8*checkpointimage.PageSize, End: fr.Start + 9*checkpointimage.PageSize})
 	past := time.Now().Add(-time.Second)
 	// The deadline passed, the wait's own expiry races the failure it finds:
 	// tried again and again, the failure must win every time.

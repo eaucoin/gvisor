@@ -18,6 +18,7 @@ Used by tools/gen_compile_commands.py to avoid compiling the whole test suite
 to generate compile_commands.json for clangd.
 """
 
+load("@rules_cc//cc:find_cc_toolchain.bzl", "find_cc_toolchain", "use_cc_toolchain")
 load("@rules_cc//cc/common:cc_info.bzl", "CcInfo")
 
 # Source extensions that end up in the compile commands database.
@@ -31,6 +32,10 @@ def _cc_compile_inputs_impl(target, ctx):
     if CcInfo in target:
         inputs.append(target[CcInfo].compilation_context.headers)
 
+        # Materialize the toolchain file set, including generated system
+        # headers absent from the target's compilation context.
+        inputs.append(find_cc_toolchain(ctx).all_files)
+
     # Generated sources are compiled, so they are entries in the database in
     # their own right; the header set above does not include them.
     inputs.append(depset([
@@ -39,11 +44,21 @@ def _cc_compile_inputs_impl(target, ctx):
         if not f.is_source and f.path.endswith(_CC_SRC_EXTENSIONS)
     ]))
 
+    # Bazel builds this output group only for top-level targets. An executable
+    # that a rule builds through a transition is not one, so merge its inputs.
+    binary = getattr(ctx.rule.attr, "binary", None)
+    for dep in binary if type(binary) == "list" else [binary]:
+        if type(dep) == "Target" and OutputGroupInfo in dep and hasattr(dep[OutputGroupInfo], "cc_compile_inputs"):
+            inputs.append(dep[OutputGroupInfo].cc_compile_inputs)
+
     return [OutputGroupInfo(cc_compile_inputs = depset(transitive = inputs))]
 
 # Propagates over deps so that a generated source belonging to a dependency is
 # built too; headers alone would already be complete at the top-level target.
+# Propagates over binary to reach executables that a rule builds through a
+# transition, which compiles their sources in another configuration.
 cc_compile_inputs = aspect(
     implementation = _cc_compile_inputs_impl,
-    attr_aspects = ["deps"],
+    attr_aspects = ["deps", "binary"],
+    toolchains = use_cc_toolchain(),
 )
