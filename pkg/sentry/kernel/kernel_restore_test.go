@@ -151,8 +151,14 @@ func TestWaitForNextCheckpoint(t *testing.T) {
 
 type countingInvalidateMappable struct {
 	*mm.SpecialMappable
-	calls int
-	err   error
+	calls        int
+	runningCalls int
+	err          error
+}
+
+// InvalidateBeforeSave implements memmap.RunningInvalidator.InvalidateBeforeSave.
+func (m *countingInvalidateMappable) InvalidateBeforeSave(ctx context.Context) {
+	m.runningCalls++
 }
 
 func (m *countingInvalidateMappable) InvalidateUnsavable(ctx context.Context) error {
@@ -284,6 +290,14 @@ func TestInvalidateUnsavableMappingsDeduplicates(t *testing.T) {
 				},
 			},
 		},
+	}
+
+	// Ahead of the save, with tasks running, each is invalidated once too, but
+	// for those only mapped by a task in the middle of execve.
+	k.InvalidateMappingsBeforeSave(ctx)
+	if mShared.runningCalls != 1 || mOnly1.runningCalls != 1 || mOnly2.runningCalls != 1 || mOnlyExec.runningCalls != 0 {
+		t.Fatalf("calls while tasks run = (shared=%d, only1=%d, only2=%d, exec=%d), want (1, 1, 1, 0)",
+			mShared.runningCalls, mOnly1.runningCalls, mOnly2.runningCalls, mOnlyExec.runningCalls)
 	}
 
 	if err := k.invalidateUnsavableMappings(ctx); err != nil {

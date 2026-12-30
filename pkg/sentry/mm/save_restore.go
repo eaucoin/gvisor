@@ -19,6 +19,7 @@ import (
 	"fmt"
 
 	"gvisor.dev/gvisor/pkg/context"
+	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/checkpoint"
 	"gvisor.dev/gvisor/pkg/sentry/memmap"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
@@ -54,6 +55,37 @@ func (mm *MemoryManager) InvalidateUnsavable(ctx context.Context, invalidated ma
 		invalidated[m] = struct{}{}
 	}
 	return nil
+}
+
+// InvalidateBeforeSave invokes memmap.RunningInvalidator.InvalidateBeforeSave
+// on all Mappables mapped by mm that implement it and are not already in
+// invalidated, recording each in invalidated. Tasks may run meanwhile: it
+// unlocks mm between Mappables, and may miss mappings made since it began.
+//
+// +checklocksexclude:mm.mappingMu
+func (mm *MemoryManager) InvalidateBeforeSave(ctx context.Context, invalidated map[memmap.Mappable]struct{}) {
+	// next is where the next vma to look at starts, at least.
+	next := hostarch.Addr(0)
+	invalidateNext := func() bool {
+		mm.mappingMu.RLock()
+		defer mm.mappingMu.RUnlock()
+		for vseg := mm.vmas.LowerBoundSegment(next); vseg.Ok(); vseg = vseg.NextSegment() {
+			m, ok := vseg.ValuePtr().mappable.(memmap.RunningInvalidator)
+			if !ok {
+				continue
+			}
+			if _, ok := invalidated[vseg.ValuePtr().mappable]; ok {
+				continue
+			}
+			invalidated[vseg.ValuePtr().mappable] = struct{}{}
+			m.InvalidateBeforeSave(ctx)
+			next = vseg.End()
+			return true
+		}
+		return false
+	}
+	for invalidateNext() {
+	}
 }
 
 // afterLoad is invoked by stateify.

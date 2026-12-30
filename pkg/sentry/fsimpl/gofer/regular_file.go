@@ -873,6 +873,13 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	return nil
 }
 
+// InvalidateBeforeSave implements memmap.RunningInvalidator.InvalidateBeforeSave.
+func (d *dentry) InvalidateBeforeSave(ctx context.Context) {
+	d.inode.mapsMu.Lock()
+	defer d.inode.mapsMu.Unlock()
+	d.inode.mappings.InvalidateAll(memmap.InvalidateOpts{})
+}
+
 // Evict implements pgalloc.EvictableMemoryUser.Evict.
 func (i *inode) Evict(ctx context.Context, er pgalloc.EvictableRange) {
 	mr := memmap.MappableRange{er.Start, er.End}

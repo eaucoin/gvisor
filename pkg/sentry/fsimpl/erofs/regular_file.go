@@ -161,6 +161,13 @@ func (i *inode) AddMapping(ctx context.Context, ms memmap.MappingSpace, ar hosta
 	return nil
 }
 
+// InvalidateBeforeSave implements memmap.RunningInvalidator.InvalidateBeforeSave.
+func (i *inode) InvalidateBeforeSave(ctx context.Context) {
+	i.mapsMu.Lock()
+	defer i.mapsMu.Unlock()
+	i.mappings.InvalidateAll(memmap.InvalidateOpts{})
+}
+
 // RemoveMapping implements memmap.Mappable.RemoveMapping.
 func (i *inode) RemoveMapping(ctx context.Context, ms memmap.MappingSpace, ar hostarch.AddrRange, offset uint64, writable bool) {
 	i.mapsMu.Lock()

@@ -106,6 +106,17 @@ type Mappable interface {
 	InvalidateUnsavable(ctx context.Context) error
 }
 
+// RunningInvalidator is an optional extension of Mappable, for Mappables whose
+// InvalidateUnsavable invalidates Translations.
+type RunningInvalidator interface {
+	// InvalidateBeforeSave invalidates the Translations that
+	// InvalidateUnsavable would, ahead of a save, while tasks run, so that
+	// InvalidateUnsavable has only those returned since left to invalidate
+	// once tasks are paused. It may race with calls to any other Mappable
+	// method but InvalidateUnsavable, which must not depend on it.
+	InvalidateBeforeSave(ctx context.Context)
+}
+
 // Translations are returned by Mappable.Translate.
 type Translation struct {
 	// Source is the translated range in the Mappable.

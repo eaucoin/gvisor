@@ -548,3 +548,13 @@ func (d *dentry) InvalidateUnsavable(ctx context.Context) error {
 	defer d.mapsMu.NestedUnlock(mapsIdx)
 	return d.wrappedMappable.InvalidateUnsavable(ctx)
 }
+
+// InvalidateBeforeSave implements memmap.RunningInvalidator.InvalidateBeforeSave.
+func (d *dentry) InvalidateBeforeSave(ctx context.Context) {
+	mapsIdx := d.mapsLockIndex()
+	d.mapsMu.NestedLock(mapsIdx)
+	defer d.mapsMu.NestedUnlock(mapsIdx)
+	if m, ok := d.wrappedMappable.(memmap.RunningInvalidator); ok {
+		m.InvalidateBeforeSave(ctx)
+	}
+}

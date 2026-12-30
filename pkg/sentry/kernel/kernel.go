@@ -1459,6 +1459,22 @@ func (k *Kernel) invalidateUnsavableMappings(ctx context.Context) error {
 	return nil
 }
 
+// InvalidateMappingsBeforeSave invalidates, while tasks run, the mappings that
+// a save must invalidate once they are paused (invalidateUnsavableMappings),
+// so that its pause has only those left that tasks use in between. Unmapping a
+// large file that is mapped whole, or the libraries of many processes, takes
+// hundreds of milliseconds. Tasks fault in what they use again, as they do
+// after the save.
+func (k *Kernel) InvalidateMappingsBeforeSave(ctx context.Context) {
+	start := time.Now()
+	invalidated := make(map[memmap.Mappable]struct{})
+	for _, memMgr := range k.memoryManagersRunning() {
+		memMgr.InvalidateBeforeSave(ctx, invalidated)
+		memMgr.DecUsers(ctx)
+	}
+	log.Infof("Invalidated the mappings of %d files before the save, while tasks run, in %v.", len(invalidated), time.Since(start))
+}
+
 // LoadFrom restores k from r.
 //
 // If sum is not nil, LoadFrom records in it how long it took to load the CPU

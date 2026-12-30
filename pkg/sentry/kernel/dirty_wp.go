@@ -82,23 +82,7 @@ const preArmStep = 8 << 20
 // in how many steps, the longest that a step held a MemoryManager's locks,
 // and how long the steps waited for them in all.
 func (s *WriteProtectDirtySource) preArm(ctx context.Context) (n, steps int, longest, waited time.Duration) {
-	seen := make(map[*mm.MemoryManager]struct{})
-	var mms []*mm.MemoryManager
-	s.k.tasks.mu.RLock()
-	for t := range s.k.tasks.Root.tids {
-		t.WithMuLocked(func(t *Task) {
-			m := t.image.MemoryManager
-			if m == nil {
-				return
-			}
-			if _, ok := seen[m]; ok || !m.IncUsers() {
-				return
-			}
-			seen[m] = struct{}{}
-			mms = append(mms, m)
-		})
-	}
-	s.k.tasks.mu.RUnlock()
+	mms := s.k.memoryManagersRunning()
 	for _, m := range mms {
 		mSteps, mLongest, mWaited := m.ArmDirtyTrackingInSteps(s.unit, preArmStep)
 		steps += mSteps
@@ -113,6 +97,33 @@ func (s *WriteProtectDirtySource) preArm(ctx context.Context) (n, steps int, lon
 // fault, so there is nothing to harvest.
 func (*WriteProtectDirtySource) Harvest(context.Context) error {
 	return nil
+}
+
+// memoryManagersRunning returns the MemoryManagers of k's tasks, which may run,
+// but for those that tasks in the middle of execve will switch to. The caller
+// must drop the user that each has for it (mm.MemoryManager.DecUsers).
+func (k *Kernel) memoryManagersRunning() []*mm.MemoryManager {
+	seen := make(map[*mm.MemoryManager]struct{})
+	var mms []*mm.MemoryManager
+	k.tasks.mu.RLock()
+	defer k.tasks.mu.RUnlock()
+	if k.tasks.Root == nil {
+		return nil
+	}
+	for t := range k.tasks.Root.tids {
+		t.WithMuLocked(func(t *Task) {
+			m := t.image.MemoryManager
+			if m == nil {
+				return
+			}
+			if _, ok := seen[m]; ok || !m.IncUsers() {
+				return
+			}
+			seen[m] = struct{}{}
+			mms = append(mms, m)
+		})
+	}
+	return mms
 }
 
 // memoryManagersPaused returns every MemoryManager of k's tasks, including
