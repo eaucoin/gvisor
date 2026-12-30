@@ -58,7 +58,12 @@ series/56-shorter-pauses
 
 # Two of upstream's tests expect what this tree does otherwise: it checks the
 # sizes of an image's files first, and names a hook's exit status
-# (runsc/container).
+# (runsc/container). Tests that boot a kernel are skipped under the race
+# detector (control).
 series/57-upstream-tests
+
+# A restore's page loader maps memory only as the Sentry's seccomp filters
+# allow, which it may start under (pgalloc, stateio, stateipc).
+series/58-loader-under-filters
 
 series/fork-infra

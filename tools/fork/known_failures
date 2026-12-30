@@ -89,3 +89,12 @@
 //test/syscalls:ping_socket_test_runsc_systrap_directfs_save_verify_incremental
 //test/syscalls:ping_socket_test_runsc_systrap_directfs_save_verify_uffd_incremental
 //test/syscalls:ping_socket_test_runsc_systrap_save_resume_verify_cow
+
+# landlock_v1.cc:946, now and then: LandlockV1Test.RuleSurvivesUnlinkOfOneHardLink
+# finds the rule of a file gone when the save falls between its unlinking one
+# of the file's hard links and its opening the other. A save drops the rules of
+# the gofer files that it finds deleted by the name the rule was made through
+# (vfs.detachDeletedLandlockObjects), whatever other links they have. Upstream
+# has no variant that saves at such a time; failed in fork-nightly run
+# 52721785395, and passed in all 8 runs of fork-repeat run 52731552825.
+//test/syscalls:landlock_v1_test_runsc_systrap_save_background
