@@ -1,0 +1,4 @@
+base release-20261230.0
+from series/upstream-20261230 7535fec22a169c24df51b701993b7857952e3018
+series/56-shorter-pauses 8291e1cb9338c05b53fe7a88baf517aaef516b34 2
+series/57-upstream-tests 8caf4335b1c2e792f694653c5adf8cca0950e061 1
