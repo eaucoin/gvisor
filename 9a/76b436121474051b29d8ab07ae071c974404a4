@@ -1,0 +1,6 @@
+base release-20261230.0
+from series/upstream-20261230 7535fec22a169c24df51b701993b7857952e3018
+series/56-shorter-pauses 8291e1cb9338c05b53fe7a88baf517aaef516b34 2
+series/57-upstream-tests 503b907e5bcb701395713ee68490a6341dc11c68 2
+series/58-loader-under-filters b86f2effc3c07fa648e48ea136b9e5fb676f1e8e 1
+series/fork-infra 7224f78257f40db5f14f97ca5e56ebc22b654af7 61
