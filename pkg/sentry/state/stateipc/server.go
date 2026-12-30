@@ -572,7 +572,7 @@ func (f *readFile) registerClientFD(req *RegisterClientFileRequest, fd int32, ma
 	}
 	var discard []byte
 	if req.Discard > 0 {
-		discard, err = unix.Mmap(-1, 0 /* offset */, int(req.Discard), unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_NORESERVE)
+		discard, err = unix.Mmap(-1, 0 /* offset */, int(req.Discard), unix.PROT_READ|unix.PROT_WRITE, stateio.DiscardMmapFlags)
 		if err != nil {
 			return 0, fmt.Errorf("failed to map %d bytes to discard: %w", req.Discard, err)
 		}

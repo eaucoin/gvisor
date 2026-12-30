@@ -2443,7 +2443,7 @@ func StartAsyncPagesFileLoad(ar stateio.AsyncReader, doneCallback func(error), t
 	// Cap maxParallel due to the uint32 range of bitmap.Bitmap.
 	maxParallel := min(ar.MaxParallel(), 1<<30)
 	discardSlot := min(aplDiscardSlotBytes, maxReadBytes)
-	discard, err := unix.Mmap(-1, 0 /* offset */, int(discardSlot)*maxParallel, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_PRIVATE|unix.MAP_ANONYMOUS|unix.MAP_NORESERVE)
+	discard, err := unix.Mmap(-1, 0 /* offset */, int(discardSlot)*maxParallel, unix.PROT_READ|unix.PROT_WRITE, stateio.DiscardMmapFlags)
 	if err != nil {
 		ar.Close()
 		return nil, fmt.Errorf("failed to map memory for the bytes of gaps between pages: %w", err)
