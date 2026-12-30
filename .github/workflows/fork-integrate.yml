@@ -88,8 +88,11 @@ jobs:
           done
           # main carries the longest prefix of SERIES whose series all passed
           # tier 1 and still sit on the series they are declared on.
+          # The branch it starts from, if any, must have passed too.
           green=0
+          from="$(git show origin/series/fork-infra:SERIES | awk '$1 == "from" {print $2}')"
           while read -r ref; do
+            [[ -z "${from}" || "${state[${from}]:-none}" == success ]] || break
             [[ "${state[${ref}]:-none}" == success ]] || break
             tools/fork/series.sh check "${ref}" >/dev/null || break
             green=$((green + 1))
@@ -111,9 +114,11 @@ jobs:
           new="$(cat "${RUNNER_TEMP}/main")"
           old="$(git rev-parse --verify --quiet refs/remotes/origin/main || true)"
           # A note on main's tip records what it was built from, for the
-          # release notes: the base, then "BRANCH TIP COMMITS" per series.
+          # release notes: the base, "from BRANCH TIP" if main starts from one,
+          # then "BRANCH TIP COMMITS" per series.
           {
             echo "base $(tools/fork/series.sh base)"
+            tools/fork/series.sh from
             tools/fork/series.sh list | sed -n "1,${GREEN}p"
           } >"${RUNNER_TEMP}/note"
           git fetch --quiet origin refs/notes/series:refs/notes/series || true
