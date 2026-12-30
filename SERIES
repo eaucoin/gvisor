@@ -56,4 +56,9 @@ from series/upstream-20261230
 # invalidates few file mappings (state, kernel, mm).
 series/56-shorter-pauses
 
+# Two of upstream's tests expect what this tree does otherwise: it checks the
+# sizes of an image's files first, and names a hook's exit status
+# (runsc/container).
+series/57-upstream-tests
+
 series/fork-infra
