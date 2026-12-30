@@ -182,29 +182,10 @@ jobs:
           make test OPTIONS="${TEST_OPTIONS} --test_tag_filters=-requires-kvm,-manual --build_tag_filters=-network_plugins --test_env=CGROUPV2=true --test_env=GVISOR_REQUIRE_UFFD_WP=1" \
             TARGETS="$(tr '\n' ' ' <"${RUNNER_TEMP}/tests")"
       - name: Test logs
+        # Those of the tests that failed, kept as an artifact.
         if: failure()
         working-directory: src
-        run: |
-          # The logs and outputs (runsc's own logs among them) of the tests
-          # that failed, kept as an artifact.
-          mkdir -p "${RUNNER_TEMP}/testlogs"
-          make testlogs | while read -r label log; do
-            dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
-            # Each shard and run of a target logs apart.
-            run="$(basename "$(dirname "${log}")")"
-            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
-              dir+="/${run}"
-            fi
-            mkdir -p "${dir}"
-            cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
-            echo "${label}"
-          done
-          # Artifacts refuse file names with characters that some file systems
-          # do not allow, such as the colons of runsc's logs of subtests.
-          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
-            while IFS= read -r -d '' f; do
-              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
-            done
+        run: ../fork/tools/fork/test_logs.sh "${RUNNER_TEMP}/testlogs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:

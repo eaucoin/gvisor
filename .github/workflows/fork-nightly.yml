@@ -230,6 +230,11 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fork
+          sparse-checkout: tools/fork
+          persist-credentials: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/bazel/disk
@@ -247,28 +252,9 @@ jobs:
           echo "$(wc -w <<<"${targets}") tests" >>"${GITHUB_STEP_SUMMARY}"
           make syscall-tests OPTIONS="${TEST_OPTIONS}" TARGETS="${targets}"
       - name: Test logs
+        # Those of the tests that failed, kept as an artifact.
         if: failure()
-        run: |
-          # The logs and outputs (runsc's own logs among them) of the tests
-          # that failed, kept as an artifact.
-          mkdir -p "${RUNNER_TEMP}/testlogs"
-          make testlogs | while read -r label log; do
-            dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
-            # Each shard and run of a target logs apart.
-            run="$(basename "$(dirname "${log}")")"
-            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
-              dir+="/${run}"
-            fi
-            mkdir -p "${dir}"
-            cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
-            echo "${label}"
-          done
-          # Artifacts refuse file names with characters that some file systems
-          # do not allow, such as the colons of runsc's logs of subtests.
-          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
-            while IFS= read -r -d '' f; do
-              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
-            done
+        run: fork/tools/fork/test_logs.sh "${RUNNER_TEMP}/testlogs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -312,6 +298,11 @@ jobs:
           fetch-depth: 0
           filter: blob:none
           persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fork
+          sparse-checkout: tools/fork
+          persist-credentials: false
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: /home/runner/.cache/bazel/disk
@@ -330,26 +321,9 @@ jobs:
           make syscall-tests OPTIONS="--test_timeout=120,600,1800,7200 ${TEST_OPTIONS}" \
             TARGETS="$(tr '\n' ' ' <"${RUNNER_TEMP}/targets/kvm")"
       - name: Test logs
+        # Those of the tests that failed, kept as an artifact.
         if: failure()
-        run: |
-          mkdir -p "${RUNNER_TEMP}/testlogs"
-          make testlogs | while read -r label log; do
-            dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
-            # Each shard and run of a target logs apart.
-            run="$(basename "$(dirname "${log}")")"
-            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
-              dir+="/${run}"
-            fi
-            mkdir -p "${dir}"
-            cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
-            echo "${label}"
-          done
-          # Artifacts refuse file names with characters that some file systems
-          # do not allow, such as the colons of runsc's logs of subtests.
-          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
-            while IFS= read -r -d '' f; do
-              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
-            done
+        run: fork/tools/fork/test_logs.sh "${RUNNER_TEMP}/testlogs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -421,27 +395,10 @@ jobs:
           make test OPTIONS="--config=race --test_timeout=300,1500,4500,18000 ${TEST_OPTIONS} --test_tag_filters=-nogo,-requires-kvm,-manual --build_tag_filters=-nogo,-network_plugins --test_env=CGROUPV2=true" \
             TARGETS="$(tr '\n' ' ' <"${RUNNER_TEMP}/tests")"
       - name: Test logs
+        # Those of the tests that failed, kept as an artifact.
         if: failure()
         working-directory: src
-        run: |
-          mkdir -p "${RUNNER_TEMP}/testlogs"
-          make testlogs | while read -r label log; do
-            dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
-            # Each shard and run of a target logs apart.
-            run="$(basename "$(dirname "${log}")")"
-            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
-              dir+="/${run}"
-            fi
-            mkdir -p "${dir}"
-            cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
-            echo "${label}"
-          done
-          # Artifacts refuse file names with characters that some file systems
-          # do not allow, such as the colons of runsc's logs of subtests.
-          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
-            while IFS= read -r -d '' f; do
-              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
-            done
+        run: ../fork/tools/fork/test_logs.sh "${RUNNER_TEMP}/testlogs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
@@ -537,6 +494,8 @@ jobs:
           make test OPTIONS="${TEST_OPTIONS}" TARGETS=//test/hostmm:uffd_wp_test
       - name: Pod checkpoint and restore through the shim
         if: ${{ !matrix.thp }}
+        # About a minute; a runner that died in it once held the job for hours.
+        timeout-minutes: 20
         run: fork/tools/fork/pod_restore_test.sh "${RUNNER_TEMP}/release" --platform=${{ matrix.platform }}
       - name: Restores into standby sandboxes through the shim
         # Grouped, one shim per pod, and ungrouped, one per container, as
@@ -575,29 +534,10 @@ jobs:
           make test TARGETS=//runsc/container:container_test \
             OPTIONS="${TEST_OPTIONS} --test_env=CGROUPV2=true --test_env=GVISOR_REQUIRE_UFFD_WP=1 '--test_filter=Checkpoint|Restore|Resume|Save' --test_arg=--test_platforms=${{ matrix.platform }} --test_arg=-test.skip=${SKIP}"
       - name: Test logs
+        # Those of the tests that failed, kept as an artifact.
         if: failure()
         working-directory: src
-        run: |
-          # The logs and outputs (runsc's own logs among them) of the tests
-          # that failed, kept as an artifact.
-          mkdir -p "${RUNNER_TEMP}/testlogs"
-          make testlogs | while read -r label log; do
-            dir="${RUNNER_TEMP}/testlogs/$(tr '/:' '__' <<<"${label#//}")"
-            # Each shard and run of a target logs apart.
-            run="$(basename "$(dirname "${log}")")"
-            if [[ "${run}" == shard_* || "${run}" == run_* ]]; then
-              dir+="/${run}"
-            fi
-            mkdir -p "${dir}"
-            cp -r --no-preserve=mode "$(dirname "${log}")/." "${dir}/"
-            echo "${label}"
-          done
-          # Artifacts refuse file names with characters that some file systems
-          # do not allow, such as the colons of runsc's logs of subtests.
-          find "${RUNNER_TEMP}/testlogs" -depth -name '*[":<>|*?]*' -print0 |
-            while IFS= read -r -d '' f; do
-              mv "${f}" "$(dirname "${f}")/$(basename "${f}" | tr '":<>|*?' '_______')"
-            done
+        run: ../fork/tools/fork/test_logs.sh "${RUNNER_TEMP}/testlogs"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
         with:
