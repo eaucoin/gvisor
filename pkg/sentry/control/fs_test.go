@@ -237,10 +237,7 @@ func TestFsMountCheckDirectFS(t *testing.T) {
 		t.Errorf("Mount with nil CheckDirectFSMount = %v, want error containing %q", err, "not permitted")
 	}
 
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
+	k := bootKernel(t)
 	defer k.Timekeeper().Destroy()
 	k.GlobalInit().Release(k.SupervisorContext())
 	k.TestOnlySetGlobalInit(nil)
@@ -308,10 +305,7 @@ func TestFsMountCheckDirectFS(t *testing.T) {
 }
 
 func TestFsRead(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
+	k := bootKernel(t)
 	defer k.Timekeeper().Destroy()
 
 	ctx := k.SupervisorContext()
