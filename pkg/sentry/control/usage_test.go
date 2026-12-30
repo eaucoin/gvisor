@@ -19,15 +19,11 @@ import (
 
 	"gvisor.dev/gvisor/pkg/hostarch"
 	"gvisor.dev/gvisor/pkg/sentry/control/controlapi"
-	"gvisor.dev/gvisor/pkg/sentry/fsimpl/testutil"
 	"gvisor.dev/gvisor/pkg/sentry/pgalloc"
 )
 
 func TestUsageCollect(t *testing.T) {
-	k, err := testutil.Boot()
-	if err != nil {
-		t.Fatalf("testutil.Boot() failed: %v", err)
-	}
+	k := bootKernel(t)
 	defer k.Timekeeper().Destroy()
 	k.GlobalInit().Release(k.SupervisorContext())
 	k.TestOnlySetGlobalInit(nil)
