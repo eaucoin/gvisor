@@ -38,6 +38,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -990,6 +991,11 @@ func TestCheckpointRestoreClocks(t *testing.T) {
 	}
 }
 
+// TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore checks that a
+// restore whose pages fail to load is reported as failed while its post-restore
+// hook still runs. The pages are in an object store that refuses their reads
+// once the restore has returned, but for the one that checks the file's size:
+// a pages file cut short fails the restore before any of it loads.
 func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T) {
 	baseDir := makeTempDir(t, "background-restore-page-load-failure")
 	tmpfsPath := filepath.Join(baseDir, "tmpfs")
@@ -1005,10 +1011,25 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 	if err := os.WriteFile(hookPath, []byte(hook), 0777); err != nil {
 		t.Fatalf("writing restore hook: %v", err)
 	}
-	imagePath := filepath.Join(baseDir, "image")
-	if err := os.Mkdir(imagePath, 0777); err != nil {
-		t.Fatalf("creating checkpoint directory: %v", err)
-	}
+	store := s3test.NewStore(t)
+	var refusing atomic.Bool
+	restoring := make(chan struct{})
+	endRestoring := sync.OnceFunc(func() { close(restoring) })
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refusing.Load() && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/"+checkpointfiles.PagesFileName) {
+			// A read of one byte checks the file's size, before the pages load.
+			var first, last int64
+			if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &first, &last); err != nil || first != last {
+				<-restoring
+				http.Error(w, "refused", http.StatusForbidden)
+				return
+			}
+		}
+		store.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+	defer endRestoring()
+	imagePath := s3OptsDir(t, srv.URL, "")
 
 	spec, conf := sleepSpecConf(t)
 	conf.HostFifo = config.HostFifoOpen
@@ -1033,19 +1054,7 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 		t.Fatalf("destroying checkpointed container: %v", err)
 	}
 
-	pagesPath := filepath.Join(imagePath, checkpointfiles.PagesFileName)
-	pagesInfo, err := os.Stat(pagesPath)
-	if err != nil {
-		t.Fatalf("stating pages file: %v", err)
-	}
-	truncatedSize := pagesInfo.Size() - int64(os.Getpagesize())
-	if truncatedSize <= 0 {
-		t.Fatalf("pages file is too small to truncate: %d bytes", pagesInfo.Size())
-	}
-	if err := os.Truncate(pagesPath, truncatedSize); err != nil {
-		t.Fatalf("truncating pages file: %v", err)
-	}
-
+	refusing.Store(true)
 	restoreSpec, _ := sleepSpecConf(t)
 	addTmpfsMount(restoreSpec, "page-load-failure", tmpfsPath, tmpfsPath)
 	restored := newContainer(t, conf, restoreSpec, setupBundle(t, conf, restoreSpec), func(args *Args) {
@@ -1054,6 +1063,7 @@ func TestBackgroundRestorePageLoadFailureDoesNotWaitForPostRestore(t *testing.T)
 	if err := restored.Restore(conf, imagePath, sandbox.RestoreOpts{DirectIO: sandbox.DirectIOOff, Background: true}); err != nil {
 		t.Fatalf("starting background restore: %v", err)
 	}
+	endRestoring()
 
 	restoreResult := make(chan error, 1)
 	go func() {
@@ -7737,7 +7747,7 @@ fi
 		t.Fatalf("Checkpoint(Resume=true) failed: %v", err)
 	}
 	err = waitResumeWithSentinel(cont, sentinelPath)
-	if err == nil || !strings.Contains(err.Error(), "exited with non-zero status") {
+	if err == nil || !strings.Contains(err.Error(), "exited with status 1") {
 		t.Fatalf("WaitResume() = %v, want non-zero exit status error", err)
 	}
 }
