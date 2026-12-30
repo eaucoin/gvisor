@@ -29,6 +29,7 @@ import (
 	"gvisor.dev/gvisor/pkg/sentry/devices/nvproxy/nvconf"
 	"gvisor.dev/gvisor/pkg/sentry/platform/kvm"
 	"gvisor.dev/gvisor/pkg/sentry/platform/systrap"
+	"gvisor.dev/gvisor/pkg/sentry/state/stateio"
 	"gvisor.dev/gvisor/pkg/tcpip/link/fdbased"
 )
 
@@ -285,6 +286,16 @@ func TestMadviseDontNeed(t *testing.T) {
 		if !filterAllows(t, compiled, unix.SYS_MADVISE, [6]uint64{0x1000, tc.length, unix.MADV_DONTNEED}) {
 			t.Errorf("madvise(MADV_DONTNEED) of %s is not allowed", tc.name)
 		}
+	}
+}
+
+// TestDiscardMmap verifies that the default filter allows the Sentry to map the
+// memory for the bytes that it reads only to drop them. A restore maps it
+// either before or after it installs the filter.
+func TestDiscardMmap(t *testing.T) {
+	compiled := compileFilter(t, Options{Platform: (&systrap.Systrap{}).SeccompInfo()})
+	if !filterAllows(t, compiled, unix.SYS_MMAP, [6]uint64{0, 64 << 10, unix.PROT_READ | unix.PROT_WRITE, stateio.DiscardMmapFlags, ^uint64(0), 0}) {
+		t.Error("mmap(2) with stateio.DiscardMmapFlags is not allowed")
 	}
 }
 

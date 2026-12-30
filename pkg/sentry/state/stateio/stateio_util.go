@@ -21,6 +21,13 @@ import (
 	"gvisor.dev/gvisor/pkg/memutil"
 )
 
+// DiscardMmapFlags are the mmap(2) flags of the memory that a reader maps for
+// the bytes that it reads only to drop them (see
+// AsyncReader.RegisterDestinationFD). The Sentry may map it after it installed
+// its seccomp filters, as a restore starts to load pages while it installs
+// them, so the filters must allow these flags.
+const DiscardMmapFlags = unix.MAP_PRIVATE | unix.MAP_ANONYMOUS
+
 // CreateMappedMemoryFD returns a host file descriptor representing a
 // memory-backed file of the given size, appropriate for use with
 // AsyncReader.RegisterDestinationFD() or AsyncWriter.RegisterSourceFD(), and a
