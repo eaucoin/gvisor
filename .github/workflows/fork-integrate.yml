@@ -89,21 +89,23 @@ jobs:
           # main carries the longest prefix of SERIES whose series all passed
           # tier 1 and still sit on the series they are declared on.
           # The branch it starts from, if any, must have passed too.
-          green=0
+          green=0 infra=false
           from="$(git show origin/series/fork-infra:SERIES | awk '$1 == "from" {print $2}')"
           while read -r ref; do
             [[ -z "${from}" || "${state[${from}]:-none}" == success ]] || break
             [[ "${state[${ref}]:-none}" == success ]] || break
             tools/fork/series.sh check "${ref}" >/dev/null || break
             green=$((green + 1))
+            [[ "${ref}" != series/fork-infra ]] || infra=true
           done < <(git show origin/series/fork-infra:SERIES | sed 's/#.*//' | awk '$1 ~ /^series\// {print $1}')
           echo "green=${green}" >>"${GITHUB_OUTPUT}"
+          echo "infra=${infra}" >>"${GITHUB_OUTPUT}"
           echo "main can carry the first ${green} series of SERIES." >>"${GITHUB_STEP_SUMMARY}"
 
       - name: Rebuild main
         id: build
         # Never without the fork's own series, which holds these workflows.
-        if: steps.series.outputs.green > 0
+        if: steps.series.outputs.infra == 'true'
         env:
           GREEN: ${{ steps.series.outputs.green }}
         run: |
