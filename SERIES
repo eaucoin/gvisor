@@ -71,7 +71,7 @@ series/58-loader-under-filters
 # set; from a disk, it reads no working set first (pgalloc).
 series/59-store-loads
 
-# Two tests no longer depend on how busy the machine is (runsc/cmd, state).
+# A test no longer depends on how busy the machine is (runsc/cmd).
 series/60-timing-tests
 
 series/fork-infra
