@@ -179,8 +179,7 @@ func TestWorkingSetMapInternal(t *testing.T) {
 	}
 }
 
-// testSlowDisk is a disk that loads a 16 MiB image in 1.6 s, long enough for
-// a working set to be read first.
+// testSlowDisk is a disk that loads a 16 MiB image in 1.6 s.
 var testSlowDisk = testPagesFileOpts{
 	maxReadBytes: 256 << 10,
 	maxParallel:  128,
@@ -188,11 +187,26 @@ var testSlowDisk = testPagesFileOpts{
 	latency:      100 * time.Microsecond,
 }
 
+// testSlowStore is testSlowDisk saying that it serves reads in parallel, as an
+// object store does: a working set is read first from it.
+var testSlowStore = func() testPagesFileOpts {
+	opts := testSlowDisk
+	opts.parallelReads = 4
+	return opts
+}()
+
+// testFastStore is testFastDisk saying that it serves reads in parallel.
+var testFastStore = func() testPagesFileOpts {
+	opts := testFastDisk
+	opts.parallelReads = 4
+	return opts
+}()
+
 // TestAsyncLoadPrefetch checks the order in which a background restore reads
 // a MemoryFile whose image holds a working set: the set first, in the pages
 // file's order rather than the set's, then the rest of the pages file, unless
-// prefetching is off or the pages file loads whole too quickly for it to
-// matter.
+// prefetching is off, or the pages file serves reads in order or loads whole
+// too quickly for it to matter.
 func TestAsyncLoadPrefetch(t *testing.T) {
 	const size = 16 << 20
 	for _, tc := range []struct {
@@ -203,9 +217,10 @@ func TestAsyncLoadPrefetch(t *testing.T) {
 		// that precede it in the pages file.
 		first bool
 	}{
-		{name: "auto", opts: testSlowDisk, prefetch: PrefetchAuto, first: true},
-		{name: "off", opts: testSlowDisk, prefetch: PrefetchOff},
-		{name: "auto on a fast disk", opts: testFastDisk, prefetch: PrefetchAuto},
+		{name: "auto", opts: testSlowStore, prefetch: PrefetchAuto, first: true},
+		{name: "off", opts: testSlowStore, prefetch: PrefetchOff},
+		{name: "auto from a fast store", opts: testFastStore, prefetch: PrefetchAuto},
+		{name: "auto on a slow disk", opts: testSlowDisk, prefetch: PrefetchAuto},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fr, gens, img := loaderTestImage(t, size)
@@ -267,7 +282,7 @@ func TestAsyncLoadPrefetchCoalesced(t *testing.T) {
 	}
 	img.img.Proto = proto.Clone(img.img.Proto).(*pgallocpb.ImageProto)
 	img.img.Proto.WorkingSet = workingSetOf(64*kib, set...)
-	r := newTestPagesFile(t, img.pages, testSlowDisk)
+	r := newTestPagesFile(t, img.pages, testSlowStore)
 	r.useClock()
 	restored := newTestMemoryFile(t, testMemoryFileOpts{})
 	l := startLoadWithPrefetch(t, img, r, PrefetchAuto, restored)
@@ -288,8 +303,47 @@ func TestAsyncLoadPrefetchCoalesced(t *testing.T) {
 			reads++
 		}
 	}
-	if want := (setEnd - setStart) / testSlowDisk.maxReadBytes; reads > int(want) {
-		t.Errorf("the working set's %d units were read in %d reads, want at most %d, of %d bytes each", len(set), reads, want, testSlowDisk.maxReadBytes)
+	if want := (setEnd - setStart) / testSlowStore.maxReadBytes; reads > int(want) {
+		t.Errorf("the working set's %d units were read in %d reads, want at most %d, of %d bytes each", len(set), reads, want, testSlowStore.maxReadBytes)
+	}
+}
+
+// TestAsyncLoadPrefetchScattered checks that the pages between those of a
+// scattered working set, which the reads of the set read through, are loaded
+// by them: no page is read twice, and the set still comes first.
+func TestAsyncLoadPrefetchScattered(t *testing.T) {
+	const size = 16 << 20
+	fr, gens, img := loaderTestImage(t, size)
+	// The working set: every other unit of 64 KiB from 8 MiB on.
+	const setStart, unit = 8 << 20, 64 * kib
+	var set []memmap.FileRange
+	for off := uint64(setStart); off < size; off += 2 * unit {
+		set = append(set, memmap.FileRange{fr.Start + off, fr.Start + off + unit})
+	}
+	img.img.Proto = proto.Clone(img.img.Proto).(*pgallocpb.ImageProto)
+	img.img.Proto.WorkingSet = workingSetOf(unit, set...)
+	r := newTestPagesFile(t, img.pages, testSlowStore)
+	r.useClock()
+	restored := newTestMemoryFile(t, testMemoryFileOpts{})
+	l := startLoadWithPrefetch(t, img, r, PrefetchAuto, restored)
+	t.Cleanup(func() { releaseAll(t, restored) })
+	if err := l.wait(t); err != nil {
+		t.Fatalf("async page loading failed: %v", err)
+	}
+	gens.checkPages(t, restored, fr)
+	if want := uint64(len(set) * unit); l.apfl.prefetched != want || l.apfl.prefetchTotal != want {
+		t.Errorf("loading read %d of %d bytes of the working set first, want all %d", l.apfl.prefetched, l.apfl.prefetchTotal, want)
+	}
+	var read uint64
+	for _, rd := range r.readsSnapshot() {
+		read += rd.len
+	}
+	if read != uint64(len(img.pages)) {
+		t.Errorf("read %d bytes, want each of the pages file's %d once", read, len(img.pages))
+	}
+	last, ok := r.readAt(int64(set[len(set)-1].Start - fr.Start))
+	if before, beforeOK := r.readAt(4 << 20); !ok || !beforeOK || last.submitted > before.submitted {
+		t.Errorf("the end of the working set was read at %v, after the pages at 4 MiB at %v; want it before", last.submitted, before.submitted)
 	}
 }
 
@@ -345,7 +399,7 @@ func TestAsyncLoadPrefetchFaultWait(t *testing.T) {
 	// A working set of 4 MiB in the middle of the pages file.
 	img.img.Proto = proto.Clone(img.img.Proto).(*pgallocpb.ImageProto)
 	img.img.Proto.WorkingSet = workingSetOf(64*kib, memmap.FileRange{fr.Start + 6<<20, fr.Start + 10<<20})
-	opts := testSlowDisk
+	opts := testSlowStore
 	opts.manual = true
 	r := newTestPagesFile(t, img.pages, opts)
 	r.useClock()
@@ -395,7 +449,7 @@ func TestAsyncLoadPrefetchDecommit(t *testing.T) {
 	set := memmap.FileRange{fr.Start + 12<<20, fr.Start + 12<<20 + 64*kib}
 	img.img.Proto = proto.Clone(img.img.Proto).(*pgallocpb.ImageProto)
 	img.img.Proto.WorkingSet = workingSetOf(64*kib, set)
-	opts := testSlowDisk
+	opts := testSlowStore
 	opts.manual = true
 	r := newTestPagesFile(t, img.pages, opts)
 	r.useClock()

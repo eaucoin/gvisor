@@ -1487,8 +1487,9 @@ type LoadOpts struct {
 type PrefetchPolicy int
 
 const (
-	// PrefetchAuto reads the working set first, unless the pages file
-	// delivers all of its pages within aplPrefetchMinLoadTime.
+	// PrefetchAuto reads the working set first from a pages file that serves
+	// reads in parallel, unless it delivers all of its pages within
+	// aplPrefetchMinLoadTime.
 	PrefetchAuto PrefetchPolicy = iota
 
 	// PrefetchOff reads the pages that no one waits for in pages file order.
@@ -1995,7 +1996,13 @@ type asyncMemoryFileLoad struct {
 	// reads their pages that are not awaited before the other pages of the
 	// sweep. prefetch is set at most once, by MemoryFile.LoadFrom() before
 	// it sets sweep; it is protected by pf.mu.
-	prefetch []memmap.FileRange
+	//
+	// Once the async page loader decided to read working sets first
+	// (AsyncPagesFileLoad.prefetch), prefetch also holds the pages between
+	// those of the set that its reads would read through and drop, and
+	// prefetchFilled is true (see fillPrefetchLocked).
+	prefetch       []aplPrefetchRange
+	prefetchFilled bool
 
 	// sweep holds the extents of the MemoryFile in this pages file, merged
 	// and sorted by pages file offset. The async page loader reads pages
@@ -2026,6 +2033,13 @@ type asyncMemoryFileLoad struct {
 type aplExtent struct {
 	memmap.FileRange
 	off uint64
+}
+
+// aplPrefetchRange is an extent to read before the sweep's; inSet is true if
+// its pages are the working set's, and false if they lie between them.
+type aplPrefetchRange struct {
+	aplExtent
+	inSet bool
 }
 
 // startAsyncLoads registers f for async page loading from pagesFiles, one per
@@ -2261,11 +2275,7 @@ func (amfl *asyncMemoryFileLoad) startSweep(extents []*pgallocpb.ExtentProto) {
 // full-size reads; first-touch order matters less once the whole working set
 // loads within seconds.
 func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, extents []*pgallocpb.ExtentProto) {
-	type ranged struct {
-		memmap.FileRange
-		off uint64
-	}
-	byLayer := make([][]ranged, len(loads.amfls))
+	byLayer := make([][]aplExtent, len(loads.amfls))
 	var bytes uint64
 	for _, r := range ws.GetExtents() {
 		fr := memmap.FileRange{Start: r.GetStart(), End: r.GetEnd()}
@@ -2274,30 +2284,29 @@ func (loads *asyncMemoryFileLoads) setPrefetch(ws *pgallocpb.WorkingSetProto, ex
 		for ; i < len(extents) && extents[i].Start < fr.End; i++ {
 			e := extents[i]
 			pfr := fr.Intersect(memmap.FileRange{Start: e.Start, End: e.End})
-			byLayer[e.Layer] = append(byLayer[e.Layer], ranged{pfr, e.Offset + (pfr.Start - e.Start)})
+			byLayer[e.Layer] = append(byLayer[e.Layer], aplExtent{pfr, e.Offset + (pfr.Start - e.Start)})
 			bytes += pfr.Length()
 		}
 	}
-	prefetch := make([][]memmap.FileRange, len(loads.amfls))
-	for layer, rs := range byLayer {
-		sort.Slice(rs, func(i, j int) bool { return rs[i].off < rs[j].off })
-		for j, r := range rs {
-			// Merge ranges contiguous in both the MemoryFile and the pages
-			// file, as amfl.unloaded merges their segments.
-			if n := len(prefetch[layer]); n != 0 && prefetch[layer][n-1].End == r.Start && rs[j-1].off+rs[j-1].Length() == r.off {
-				prefetch[layer][n-1].End = r.End
-				continue
-			}
-			prefetch[layer] = append(prefetch[layer], r.FileRange)
-		}
-	}
 	for i, amfl := range loads.amfls {
-		if amfl == nil || len(prefetch[i]) == 0 {
+		if amfl == nil || len(byLayer[i]) == 0 {
 			continue
 		}
+		rs := byLayer[i]
+		sort.Slice(rs, func(i, j int) bool { return rs[i].off < rs[j].off })
+		var prefetch []aplPrefetchRange
+		for _, r := range rs {
+			// Merge ranges contiguous in both the MemoryFile and the pages
+			// file, as amfl.unloaded merges their segments.
+			if n := len(prefetch); n != 0 && prefetch[n-1].End == r.Start && prefetch[n-1].off+prefetch[n-1].Length() == r.off {
+				prefetch[n-1].End = r.End
+				continue
+			}
+			prefetch = append(prefetch, aplPrefetchRange{r, true})
+		}
 		amfl.pf.mu.Lock()
-		amfl.prefetch = prefetch[i]
-		for _, pfr := range prefetch[i] {
+		amfl.prefetch = prefetch
+		for _, pfr := range prefetch {
 			amfl.pf.prefetchTotal += pfr.Length()
 		}
 		amfl.pf.mu.Unlock()
@@ -4194,17 +4203,26 @@ func (apfl *AsyncPagesFileLoad) readAheadLocked(ulseg aplUnloadedIterator) aplUn
 
 // decidePrefetch decides, once the first round of background reads has
 // completed, whether to read the working sets of the MemoryFiles loading from
-// the pages file before their other pages: not if the pages file, delivering
-// bandwidth bytes per second as it did to the first round, would deliver all
-// of their pages within aplPrefetchMinLoadTime. The first round measures the
-// bandwidth of as many reads as loading starts with, in parallel on an
-// object store as in order on a disk: the first read alone delivers all of
-// a disk's bandwidth, but only a fraction of an object store's.
+// the pages file before their other pages. Not if the pages file serves reads
+// in order, as a disk does: background reads yield to awaited ones there (see
+// aplYield), which read ahead, so that the application's first pages come first
+// without the set, while the set's scattered reads delay them: restoring 1.1 GB
+// from a disk of 420 MB/s, a working set of 46 MiB in 621 ranges read first
+// brought an application's first answer after 1.2 s rather than 0.84 s. Nor if
+// the pages file, delivering bandwidth bytes per second as it did to the first
+// round, would deliver all of their pages within aplPrefetchMinLoadTime. The
+// first round measures the bandwidth of as many reads as loading starts with,
+// in parallel on an object store as in order on a disk: the first read alone
+// delivers all of a disk's bandwidth, but only a fraction of an object store's.
 func (apfl *AsyncPagesFileLoad) decidePrefetch(bandwidth float64) {
 	apfl.mu.Lock()
 	remaining, prefetchTotal := apfl.bytesTotal-apfl.bytesLoaded, apfl.prefetchTotal
 	apfl.mu.Unlock()
 	if prefetchTotal == 0 {
+		return
+	}
+	if apfl.servedInOrder() {
+		log.Infof("Async page loading: not reading working sets first, since the pages file serves reads in order")
 		return
 	}
 	estimate := time.Duration(float64(remaining) / bandwidth * float64(time.Second))
@@ -4235,14 +4253,56 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetch() {
 	}
 }
 
+// fillPrefetchLocked adds to amfl.prefetch the pages between those of the
+// working set in the pages file that background reads would read through and
+// drop (see combine), for them to load instead. Dropped, they were read twice,
+// the second time in the sweep: of an image of 1.5 GB, whose working set of 471
+// MiB lay scattered over all of it, loading read 1.1 GB twice from an S3-like
+// store, and the application's first answer came after 9.7 s rather than 7.8 s.
+// Loaded, a set scattered so is read as the sweep would, and a compact one
+// first, as before.
+//
+// Preconditions: amfl.f.mu and apfl.mu must be locked.
+func (apfl *AsyncPagesFileLoad) fillPrefetchLocked(amfl *asyncMemoryFileLoad) {
+	amfl.prefetchFilled = true
+	// At most half a read, so that a read holds more of the set's pages, or
+	// of pages near them, than of one gap.
+	maxGap := min(apfl.bgBudget.gapBytes(), apfl.maxReadBytes/2)
+	filled := make([]aplPrefetchRange, 0, len(amfl.prefetch))
+	sweep := amfl.sweep
+	var end uint64
+	for i, pfr := range amfl.prefetch {
+		if i != 0 && pfr.off > end && pfr.off-end <= maxGap {
+			for len(sweep) != 0 && sweep[0].off+sweep[0].Length() <= end {
+				sweep = sweep[1:]
+			}
+			for j := 0; j < len(sweep) && sweep[j].off < pfr.off; j++ {
+				e := sweep[j]
+				from, to := max(e.off, end), min(e.off+e.Length(), pfr.off)
+				filled = append(filled, aplPrefetchRange{aplExtent{memmap.FileRange{Start: e.Start + (from - e.off), End: e.Start + (to - e.off)}, from}, false})
+			}
+		}
+		filled = append(filled, pfr)
+		end = pfr.off + pfr.Length()
+	}
+	amfl.prefetch = filled
+	// Pages being loaded already are passed over.
+	amfl.prefetchIndex, amfl.prefetchNext = 0, 0
+}
+
 // enqueuePrefetchLocked enqueues background reads of the pages of amfl's
-// working set that are not being loaded, in pages file order, and returns
-// true if it could not enqueue all of them.
+// working set, and of those that fillPrefetchLocked added, that are not being
+// loaded, in pages file order, and returns true if it could not enqueue all of
+// them.
 //
 // Preconditions:
 //   - amfl.f.mu and apfl.mu must be locked.
 //   - apfl.canEnqueue() == true.
 func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad) bool {
+	// The sweep is set after the working set (see MemoryFile.LoadFrom).
+	if apfl.prefetch && !amfl.prefetchFilled && len(amfl.prefetch) != 0 && len(amfl.sweep) != 0 {
+		apfl.fillPrefetchLocked(amfl)
+	}
 	for amfl.prefetchIndex < len(amfl.prefetch) {
 		pfr := amfl.prefetch[amfl.prefetchIndex]
 		ulseg := amfl.unloaded.LowerBoundSegment(max(pfr.Start, amfl.prefetchNext))
@@ -4252,7 +4312,7 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 				ulseg = ulseg.NextSegment()
 				continue
 			}
-			ulFR := ulseg.Range().Intersect(pfr)
+			ulFR := ulseg.Range().Intersect(pfr.FileRange)
 			ulseg = amfl.unloaded.Isolate(ulseg, ulFR)
 			// As in the sweep, take page references during reading.
 			n := apfl.enqueueRange(amfl, ulFR, ulseg.ValuePtr().off, true /* background */)
@@ -4264,7 +4324,9 @@ func (apfl *AsyncPagesFileLoad) enqueuePrefetchLocked(amfl *asyncMemoryFileLoad)
 			ulseg.ValuePtr().started = true
 			amfl.prefetchNext = ulFR.End
 			amfl.f.incAsyncLoadTempRefLocked(ulFR)
-			apfl.prefetched += n
+			if pfr.inSet {
+				apfl.prefetched += n
+			}
 			if !apfl.canEnqueue() {
 				return true
 			}

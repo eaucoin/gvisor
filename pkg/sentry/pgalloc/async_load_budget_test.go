@@ -1133,13 +1133,66 @@ func TestBackgroundBudgetParallelReadsHoldBackoffKnee(t *testing.T) {
 func TestBackgroundBudgetDrainPays(t *testing.T) {
 	b := startParallelReads(t, 15)
 	const drain = time.Second
-	b.unloaded = uint64((aplDrainShare - 0.5) * b.bandwidth() * drain.Seconds())
+	// 15 reads, each taking 1 s with as many in flight.
+	bandwidth := b.littleBandwidth(15)
+	b.unloaded = uint64((aplDrainShare - 0.5) * bandwidth * drain.Seconds())
 	if b.drainPays(drain) {
-		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v pays, want not", b.unloaded, b.bandwidth(), drain)
+		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v pays, want not", b.unloaded, bandwidth, drain)
 	}
-	b.unloaded = uint64((aplDrainShare + 0.5) * b.bandwidth() * drain.Seconds())
+	b.unloaded = uint64((aplDrainShare + 0.5) * bandwidth * drain.Seconds())
 	if !b.drainPays(drain) {
-		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v does not pay, want it to", b.unloaded, b.bandwidth(), drain)
+		t.Errorf("with %d bytes left at %.0f bytes/s, a drain of %v does not pay, want it to", b.unloaded, bandwidth, drain)
+	}
+}
+
+// TestBackgroundBudgetParallelReadsFirstWindows checks that where the first
+// windows measured a fraction of the bandwidth that the reads in flight
+// deliver, no drain starts that the load is too short for, and the floor keeps
+// the reads that the bandwidth needs.
+func TestBackgroundBudgetParallelReadsFirstWindows(t *testing.T) {
+	const reads = 15
+	b := startParallelReads(t, reads)
+	now := b.windowStart
+	// The windows measured one read a second; the reads deliver 15.
+	b.pastBytes = [aplBandwidthWindows]uint64{testBudgetRead}
+	b.pastDurations = [aplBandwidthWindows]time.Duration{time.Second}
+	b.maxBandwidth = testBudgetRead
+	if got := b.kneeReads(); got != reads {
+		t.Errorf("the bandwidth needs %d reads in flight, want %d", got, reads)
+	}
+	// A drain takes 2.8 s: the 100 reads left are more than four times what
+	// it delivers at a read a second, and less at 15.
+	b.unloaded = 100 * testBudgetRead
+	testAwaited(b, &now, []time.Duration{100 * time.Millisecond}, func() uint64 { return reads * testBudgetRead }, 3*aplAwaitedSamples, nil)
+	if b.draining || b.drains != 0 || b.floor != reads {
+		t.Errorf("draining %t, %d drains, floor %d; want no drain and %d reads (%v)", b.draining, b.drains, b.floor, reads, b)
+	}
+}
+
+// TestBackgroundBudgetDrainLatencies checks that the latencies of full-size
+// reads issued with others in flight before a drain ended do not tell the
+// bandwidth of as many reads: the drain sped them up.
+func TestBackgroundBudgetDrainLatencies(t *testing.T) {
+	const reads = 15
+	b := startParallelReads(t, reads)
+	now := b.windowStart
+	want := b.littleBandwidth(reads)
+	issued := now
+	b.startDrain(now, time.Second)
+	now += int64(500 * time.Millisecond)
+	b.readCompleted(now, testBudgetRead, issued, aplReadFullBackground, reads*testBudgetRead, 0)
+	b.endDrain(now)
+	now += int64(100 * time.Millisecond)
+	b.readCompleted(now, testBudgetRead, issued, aplReadFullBackground, reads*testBudgetRead, 0)
+	if got := b.littleBandwidth(reads); got != want {
+		t.Errorf("bandwidth %.0f bytes/s after reads that a drain sped up, want %.0f as before", got, want)
+	}
+	// One issued after it does.
+	issued = now
+	now += int64(500 * time.Millisecond)
+	b.readCompleted(now, testBudgetRead, issued, aplReadFullBackground, reads*testBudgetRead, 0)
+	if got := b.littleBandwidth(reads); got != 2*want {
+		t.Errorf("bandwidth %.0f bytes/s after a read in half the time, want %.0f", got, 2*want)
 	}
 }
 
