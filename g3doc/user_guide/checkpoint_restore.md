@@ -1051,8 +1051,11 @@ at the cost of a page fault for every page.
 Since what an application touches first after a restore varies little from
 one restore to the next, a background restore of an image that holds a working
 set (`--background`) reads the set's pages before the rest of `pages.img`,
-while faults still come first, unless `--working-set-prefetch=off`, or unless
-the image loads whole within 300 ms, when reading it first cannot help.
+while faults still come first, unless `--working-set-prefetch=off`. It does so
+only from a store that serves reads in parallel, as an object store does, and
+only if the image takes longer than 300 ms to load whole: on a disk, where
+faults go before all other reads and read ahead, reading the set first delayed
+them. Pages between the set's that its reads would skip are loaded with it.
 With `--restore-bulk-hold` (a duration, `0` by default), it reads the set at
 once, whatever the image's size, and then the rest one read at a time until
 that long after the restore, and again until that long after the first resume

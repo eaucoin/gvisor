@@ -147,7 +147,11 @@ import (
 // pages file delivers over aplDrainShare drains at the bandwidth measured, for
 // want of which the floor is not judged: a drain gives up most of the
 // bandwidth while it lasts, to set the reads in flight for the rest of the
-// load, and may cost it no more than a fraction of its time. From an S3-like
+// load, and may cost it no more than a fraction of its time. That bandwidth is
+// the one the windows measured, or, if that is more, the one that the
+// latencies of the reads issued so far give by Little's law (littleBandwidth):
+// a load's first windows, in which its first reads are still under way,
+// measure a fraction of what the pages file delivers. From an S3-like
 // store, whose awaited reads take 180 ms each, a drain took a second of the
 // five that loading 1 GiB takes at the floor's reads, and cut the floor to
 // half of them for the seconds left.
@@ -215,7 +219,8 @@ import (
 //
 // The floor grows, and probes raise the budget, only up to the reads that the
 // pages file's bandwidth needs in flight (kneeReads): the most bandwidth
-// measured over aplBandwidthWindows windows so far, times the minimum latency
+// measured over aplBandwidthWindows windows so far, or given by Little's law
+// if that is more, times the minimum latency
 // of a full-size read, rounded up, and a read more, as BBR bounds its data in
 // flight by its bottleneck bandwidth times its minimum round trip. More reads
 // in flight deliver no more; they only queue, and awaited reads with them:
@@ -228,9 +233,11 @@ import (
 // store, 3-4 from the S3 Express-like one and 5-6 from an S3-like one (16 MiB
 // in 370 ms, up to 150-185 MB/s), whose awaited reads, 6-21% slower with two
 // to eight reads in flight, keep it. Before, it only stops growth: the
-// bandwidth's first windows, before the first reads are all delivered,
-// measure less than the pages file delivers, and the minimum latency is that
-// of reads issued together.
+// minimum latency is that of reads issued together. The windows alone would
+// bound the floor by itself, as fewer reads in flight then measure less
+// bandwidth: from an S3-like store that delivered 430 MB/s to 15 reads, a drain
+// 1-2 s into a load of 1-1.5 GB left the floor at the 6-8 reads that its first
+// windows had measured, and the load took 5.5-6 s rather than 3.7-4.
 var (
 	// aplQueueDelay is the time an awaited read may wait behind the
 	// background reads in flight, beyond their own latency.
@@ -449,8 +456,10 @@ type aplBackgroundBudget struct {
 	// read, until drainEnd, so that awaited reads are issued alone. A drain
 	// that ends with too few of them defers the next one until nextDrain, by
 	// drainBackoff, which doubles each time, up to aplMaxBackoff, until a drain
-	// issues enough of them (0 for the first).
+	// issues enough of them (0 for the first). drainEnded is the time at which
+	// the last drain ended.
 	draining     bool
+	drainEnded   int64
 	drainEnd     int64
 	nextDrain    int64
 	drainBackoff time.Duration
@@ -468,7 +477,10 @@ type aplBackgroundBudget struct {
 	reads uint64
 
 	// latencies[n] is the minimum latency of full-size background reads
-	// issued with n reads in flight, or 0 if none completed.
+	// issued with n reads in flight, or 0 if none completed. Reads that a
+	// drain found in flight, or that were issued during it, are only recorded
+	// if issued alone: those issued with others lose them to the drain, and
+	// complete sooner than n reads kept in flight do.
 	latencies []time.Duration
 
 	// probe is the number of full-size reads that the budget allows while
@@ -553,7 +565,7 @@ func (b *aplBackgroundBudget) readCompleted(now int64, n uint64, issued int64, k
 	if !b.latencyKnown || latency < b.minLatency {
 		b.minLatency, b.latencyKnown = latency, true
 	}
-	if b.latencies[reads] == 0 || latency < b.latencies[reads] {
+	if kept := !b.draining && issued >= b.drainEnded; (kept || reads == 1) && (b.latencies[reads] == 0 || latency < b.latencies[reads]) {
 		b.latencies[reads] = latency
 	}
 	if b.startup {
@@ -622,6 +634,14 @@ func (b *aplBackgroundBudget) bandwidthAtMost(reads uint64) (float64, bool) {
 		}
 	}
 	return best, ok
+}
+
+// littleBandwidth returns the highest bandwidth in bytes per second, by
+// Little's law, of full-size background reads issued with at most reads in
+// flight, or 0 if none completed.
+func (b *aplBackgroundBudget) littleBandwidth(reads uint64) float64 {
+	bandwidth, _ := b.bandwidthAtMost(reads)
+	return bandwidth * float64(b.minBytes)
 }
 
 // awaitedReadCompleted records the completion at now of an awaited read of n
@@ -823,9 +843,10 @@ func (b *aplBackgroundBudget) maxFloorReads() uint64 {
 }
 
 // kneeReads returns the full-size reads that the pages file's bandwidth needs
-// in flight: the most bandwidth measured so far times the minimum latency of a
-// full-size read, rounded up, and one read more, within one read and the most
-// reads the budget allows; the most, before either was measured.
+// in flight: the most bandwidth measured so far, or given by Little's law if
+// that is more, times the minimum latency of a full-size read, rounded up, and
+// one read more, within one read and the most reads the budget allows; the
+// most, before either was measured.
 func (b *aplBackgroundBudget) kneeReads() uint64 {
 	maxReads := b.maxBytes / b.minBytes
 	if !b.latencyKnown || b.maxBandwidth == 0 {
@@ -833,7 +854,8 @@ func (b *aplBackgroundBudget) kneeReads() uint64 {
 	}
 	// Less a millionth of a read, so that a product of whole reads, in
 	// floating point, is not rounded up past them.
-	reads := uint64(math.Ceil(b.maxBandwidth*b.minLatency.Seconds()/float64(b.minBytes)-1e-6)) + 1
+	bandwidth := max(b.maxBandwidth, b.littleBandwidth(maxReads))
+	reads := uint64(math.Ceil(bandwidth*b.minLatency.Seconds()/float64(b.minBytes)-1e-6)) + 1
 	return min(max(reads, 1), maxReads)
 }
 
@@ -879,9 +901,11 @@ func (b *aplBackgroundBudget) setFloorReads(now int64, reads uint64) {
 }
 
 // drainPays returns true if so much is left to load that a drain that takes
-// drain costs only a fraction of the time that loading it takes.
+// drain costs only a fraction of the time that loading it takes with the reads
+// that the budget allows.
 func (b *aplBackgroundBudget) drainPays(drain time.Duration) bool {
-	return float64(b.unloaded) > aplDrainShare*b.bandwidth()*drain.Seconds()
+	bandwidth := max(b.bandwidth(), b.littleBandwidth(b.reads))
+	return float64(b.unloaded) > aplDrainShare*bandwidth*drain.Seconds()
 }
 
 // startDrain holds at now the floor at none and the budget at one read, so
@@ -900,6 +924,7 @@ func (b *aplBackgroundBudget) startDrain(now int64, drain time.Duration) {
 // awaited read in flight, to judge the floor by.
 func (b *aplBackgroundBudget) endDrain(now int64) {
 	b.draining = false
+	b.drainEnded = now
 	// Awaited reads issued while the floor's reads were still in flight
 	// are not judged.
 	b.loadedCount, b.awaitedSince = 0, 0
