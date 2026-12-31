@@ -66,4 +66,9 @@ series/57-upstream-tests
 # allow, which it may start under (pgalloc, stateio, stateipc).
 series/58-loader-under-filters
 
+# From a store that serves reads in parallel, a restore's page loader keeps the
+# reads in flight that the store serves, and reads no page twice for a working
+# set; from a disk, it reads no working set first (pgalloc).
+series/59-store-loads
+
 series/fork-infra
