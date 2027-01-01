@@ -1,0 +1,8 @@
+base release-20261230.0
+from series/upstream-20261230 7535fec22a169c24df51b701993b7857952e3018
+series/56-shorter-pauses 8291e1cb9338c05b53fe7a88baf517aaef516b34 2
+series/57-upstream-tests 503b907e5bcb701395713ee68490a6341dc11c68 2
+series/58-loader-under-filters b86f2effc3c07fa648e48ea136b9e5fb676f1e8e 1
+series/59-store-loads 8cce31bf3a81baf619560887000683423222eec2 1
+series/60-timing-tests 438c1cd71b04d58c93a2f7f7970a657e06b7a4a2 1
+series/fork-infra a625742aff275772d6a264f7f943fd8b9a57d210 64
